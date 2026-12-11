@@ -4,7 +4,7 @@
 //! thread, whose bounded channel pushes back on a flooding program rather than buffering it, and
 //! a writer thread, so a program that stops reading stalls only its own pane.
 use crate::{
-    AgentState, Frame, Key, KeyAction, Mouse, PaneView, Pointer, Select, Session, Size, Snapshot,
+    AgentState, Frame, Key, KeyAction, Mouse, PaneLink, PaneView, Pointer, Select, Session, Size, Snapshot,
     Split, Tab, Wake, host::selection_step, plain,
 };
 use ghostty_vt::{
@@ -387,11 +387,10 @@ impl Local {
                         focused: w.focused == block,
                         title: st.title(&block),
                         size: Size::Here,
-                        live: frame.is_some(),
+                        link: if frame.is_some() { PaneLink::Live } else { PaneLink::Loading },
                         state: AgentState::Idle,
                         guess: String::new(),
                         zoomed: w.zoomed.as_ref() == Some(&block),
-                        status: String::new(),
                         rect,
                         frame,
                         block,
@@ -1162,12 +1161,14 @@ mod tests {
         let mut s = local.snapshot();
         assert_eq!(s.sessions.len(), 1, "shown boxes open one session");
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !s.panes.first().is_some_and(|p| p.live) && Instant::now() < deadline {
+        while !s.panes.first().is_some_and(|p| p.live()) && Instant::now() < deadline {
             s = next(&local);
         }
         let block = s.panes[0].block.clone();
-        assert!(s.panes[0].live && s.panes[0].size == Size::Here);
-        local.paste(&block, "echo cosmic-$((6*7))\n".into());
+        assert!(s.panes[0].live() && s.panes[0].size == Size::Here);
+        // Portable across sh/bash/zsh/fish. Send Enter separately since bracketed paste varies on newlines.
+        local.paste(&block, r"printf 'cosmic-%s\n' 42".into());
+        local.key(&block, &press("enter", "", "\n"));
         let deadline = Instant::now() + Duration::from_secs(10);
         while !screen(&s).contains("cosmic-42") && Instant::now() < deadline {
             s = next(&local);

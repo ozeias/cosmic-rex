@@ -28,6 +28,8 @@ Rules kept from the current crate: no rex-rune type in the public API; all progr
 
 > **Update (main session, same day): solved without a core patch.** `Host::type_into` in `crates/backend/src/host.rs` now sends all input on our own pipelined, observe-only connection (`input.rs`), which cannot claim. An unclaimed pane is asked for with `request` on first key. Verified live against API 18 (2026-11-25), as is `attach_all` being enough to type, so in-place answers (G5) are possible. `disown_block` ("give size back") is still missing.
 
+> **Update (2026-12):** `Host::give_size_back` sends `session.disown_block` for a single pane over the core's attached connection (the server rejects it on observe-only connections like `input.rs`) and is exposed in the pane menu when this window owns the pane's size. Verified live against `rex 1.0.1` (API 31): ownership returns to the previous client in the queue.
+
 Finding [V `src/connection.rs` near line 3444]: for every key press, paste and mouse press on a pane this client does not own, the core first sends `session.own_block` with `mode: "take"`. So today the first keystroke in cosmic-rex re-wraps the pane on the Mac and phone. `Host::resize` is then honoured because this client is the owner.
 
 Needed:
@@ -135,6 +137,7 @@ pub enum LinkQuestion { UnknownHostKey { fingerprint: String }, ChangedHostKey, 
 - [core?] connecting without attaching a session: `spawn(endpoint, None, None, None, false, None)` plus the core's status sweep. What it attaches by default on first connect needs reading or a trial.
 - [new] the store (the core's `settings::Settings` carries rex-rune's whole UI settings; keep our own small file under the COSMIC config directory), `BoxId`, monogram and tint, typed `Link` (the core exposes a status string and a bool; `Resuming` versus `Reconnecting`, attempt count and next retry time are internal to its worker), round-trip time, last-known sessions with `as_of`, `recheck_all`.
 - `Session` gains `box_id: BoxId` and `needing: u8` (panes blocked or failed).
+- **Done (2026-12):** `Boxes::recheck_all` reconnects all active Rex boxes (leaving local shells and paused boxes untouched), triggered by systemd-logind's `PrepareForSleep(false)` signal via `zbus` (`crates/cosmic/src/sleep.rs`). Verified live: the pane immediately drops out of live state and restores once reconnected.
 
 ## G3. Pane truth
 
@@ -172,6 +175,7 @@ pub struct ClientInfo { pub id: String, pub label: String, pub kind: String, pub
 - [core] `terminal::Model.connected`, `control_connected`, `owner: bool`, `status`, `notice`; the session view carries each block's `owner` client id; `HostModel.titles`; frame `cols`/`rows`.
 - [new] owner label needs `client.list` or `session.list_clients` (neither is called by the core [V by search]); `Paused.since`; `wanted`.
 - Replace `PaneView.status: String` with `PaneLink`: the frontend must not parse prose to decide whether to paint the paused overlay.
+- **Done (2026-12):** Replaced `PaneView.status` and `live` with `PaneLink { Live, Loading, Paused, NotTerminal }` (keeping `PaneView::live()`). Blocks whose `creator_name` is not `com.superlogical.terminal` map to `NotTerminal`, and the grid only shows "Paused" when a previous frame exists. `cosmic-rex --demo --links` renders all states.
 
 ## G4. Inbox
 
@@ -207,7 +211,7 @@ impl Boxes {
 
 - [core] `HostModel.activity` (block → record id → `StatusRecord` with `state`, `kind`, `app`, `title`, `msg`, `progress`, `live`, `age`), status sweep for unopened sessions, urgency order (already used by `model.rs`).
 - [new] cross-box merge and ordering (blocked by longest wait, then error, then done), `revision`, `seen`, `stale`, record id in the key (today `agents()` keeps only the worst record per block and drops its id).
-- Open question carried from `protocol.md`: whether `msg`/`title` reach clients on the user's server build.
+- Open question carried from `protocol.md`: whether `msg`/`title` reach clients on the user's server build. Confirmed on `rex 1.0.1` (API 31): both arrive decoded by the server from base64 OSC 7501, and title-only records display the title (`examples/live.rs`).
 
 ## G5. Guarded reply and excerpt
 

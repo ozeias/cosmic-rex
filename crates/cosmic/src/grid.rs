@@ -17,7 +17,7 @@ use cosmic::{
     },
 };
 use rex_backend::{
-    Button, CellRef, CursorShape, Frame, Key, KeyAction, Mouse, PaneView, Pointer, Select, Size as Owner, Underline,
+    Button, CellRef, CursorShape, Frame, Key, KeyAction, Mouse, PaneLink, PaneView, Pointer, Select, Size as Owner, Underline,
 };
 use std::{
     cell::RefCell,
@@ -614,7 +614,7 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
         // Only for panes this client owns. Forgetting the rest means a pane is sized as soon as
         // it becomes ours.
         let mut sizes = HashMap::new();
-        for pane in self.panes.iter().filter(|p| p.live && p.size == Owner::Here) {
+        for pane in self.panes.iter().filter(|p| p.live() && p.size == Owner::Here) {
             let grid = self.metrics.grid(self.rect(pane, bounds).size());
             if state.sizes.get(&pane.block) != Some(&grid) {
                 shell.publish((self.on)(Action::Resize(pane.block.clone(), grid.0, grid.1)));
@@ -623,8 +623,8 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
         }
         state.sizes = sizes;
         let now = Instant::now();
-        state.down_since.retain(|b, _| self.panes.iter().any(|p| &p.block == b && !p.live));
-        for pane in self.panes.iter().filter(|p| !p.live) {
+        state.down_since.retain(|b, _| self.panes.iter().any(|p| &p.block == b && !p.live()));
+        for pane in self.panes.iter().filter(|p| !p.live()) {
             let since = *state.down_since.entry(pane.block.clone()).or_insert(now);
             if now < since + PAUSE_GRACE {
                 shell.request_redraw_at(since + PAUSE_GRACE);
@@ -840,10 +840,21 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
             let rect = self.rect(pane, bounds);
             let Some(clip) = rect.intersection(viewport) else { continue };
             let hover = over.as_ref().filter(|(b, _)| *b == pane.block).map(|(_, s)| *s);
+            let down = state.down_since.get(&pane.block).map_or(Duration::ZERO, Instant::elapsed);
+            let notice = notice(pane.link, down);
             // A layer per pane keeps a wider server-sized grid from spilling into neighbours.
-            let paused = !pane.live && state.down_since.get(&pane.block).is_some_and(|t| t.elapsed() >= PAUSE_GRACE);
-            renderer.with_layer(clip, |r| self.draw_pane(r, pane, rect, clip, theme, hover, paused));
+            renderer.with_layer(clip, |r| self.draw_pane(r, pane, rect, clip, theme, hover, notice));
         }
+    }
+}
+
+fn notice(link: PaneLink, down: Duration) -> Option<&'static str> {
+    match link {
+        PaneLink::Live => None,
+        PaneLink::NotTerminal => Some("Not a terminal · this app can't show it"),
+        _ if down < PAUSE_GRACE => None,
+        PaneLink::Paused => Some("Paused · last screen seen · keys are not sent"),
+        PaneLink::Loading => Some("Connecting · no screen yet · keys are not sent"),
     }
 }
 
@@ -858,8 +869,7 @@ impl<M> Grid<'_, M> {
         theme: &Theme,
         // Over this pane, and over which of its buttons.
         hover: Option<Option<Shortcut>>,
-        // Down for longer than a reconnect takes.
-        paused: bool,
+        notice: Option<&str>,
     ) {
         let m = self.pane_metrics(pane, rect);
         let c = theme.cosmic();
@@ -999,7 +1009,7 @@ impl<M> Grid<'_, M> {
                 }
             }
         }
-        if pane.live
+        if pane.live()
             && let Some((x, y)) = frame.cursor()
             && (first..first + visible).contains(&(y as usize))
         {
@@ -1043,13 +1053,15 @@ impl<M> Grid<'_, M> {
         let closing = self.tab.closing || self.tab.closing_panes.contains(&pane.block);
         if closing {
             rounded(r, body, Color { a: 0.45, ..Color::from(c.bg_color()) }, lower);
-        } else if paused {
-            rounded(r, body, Color { a: 0.45, ..Color::from(c.bg_color()) }, lower);
-            // Pattern and words, not just colour: this screen is only the last one seen.
-            let mut y = body.y + 12.0;
-            while y < body.y + body.height {
-                fill(r, Rectangle { y, height: 1.0, ..body }, Color { a: 0.25, ..on });
-                y += 12.0;
+        } else if let Some(notice) = notice {
+            if pane.link == PaneLink::Paused {
+                rounded(r, body, Color { a: 0.45, ..Color::from(c.bg_color()) }, lower);
+                // Pattern and words, not just colour: this screen is only the last one seen.
+                let mut y = body.y + 12.0;
+                while y < body.y + body.height {
+                    fill(r, Rectangle { y, height: 1.0, ..body }, Color { a: 0.25, ..on });
+                    y += 12.0;
+                }
             }
             let plate = Rectangle {
                 x: body.x + 12.0,
@@ -1061,7 +1073,7 @@ impl<M> Grid<'_, M> {
             use cosmic::iced::advanced::text::{self, Renderer as _};
             r.fill_text(
                 text::Text {
-                    content: "Paused · last screen seen · keys are not sent".to_owned(),
+                    content: notice.to_owned(),
                     bounds: plate.size(),
                     size: 12.0.into(),
                     line_height: text::LineHeight::default(),
@@ -1123,6 +1135,17 @@ fn shortcut(key: &keyboard::key::Physical, m: keyboard::Modifiers) -> Option<Sho
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_pane_that_showed_a_screen_is_called_paused() {
+        let long = PAUSE_GRACE * 2;
+        assert_eq!(notice(PaneLink::Live, long), None);
+        assert_eq!(notice(PaneLink::Paused, Duration::ZERO), None, "not while a reconnect could hide it");
+        assert_eq!(notice(PaneLink::Loading, Duration::ZERO), None);
+        assert!(notice(PaneLink::Paused, long).is_some_and(|t| t.starts_with("Paused · last screen seen")));
+        assert!(notice(PaneLink::Loading, long).is_some_and(|t| t.starts_with("Connecting") && !t.contains("last screen")));
+        assert!(notice(PaneLink::NotTerminal, Duration::ZERO).is_some_and(|t| t.starts_with("Not a terminal")));
+    }
 
     #[test]
     fn font_keys_take_ctrl_with_or_without_shift() {

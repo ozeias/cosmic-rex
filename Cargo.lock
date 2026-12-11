@@ -1157,6 +1157,7 @@ dependencies = [
  "futures-util",
  "libcosmic",
  "rex-backend",
+ "zbus 6.5.0",
 ]
 
 [[package]]

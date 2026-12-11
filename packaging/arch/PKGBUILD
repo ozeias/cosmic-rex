@@ -1,6 +1,6 @@
 pkgname=cosmic-rex-git
 _appid=io.github.ShaneBreazeale.cosmic_rex
-pkgver=0.1.0.r17.g3499e8f
+pkgver=0.1.0.r18.ge56fe0a
 pkgrel=1
 pkgdesc='Unofficial Rex client for COSMIC: terminals and an inbox for agents on your Rex servers'
 arch=(x86_64 aarch64)

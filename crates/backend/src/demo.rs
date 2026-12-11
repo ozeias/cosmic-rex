@@ -1,6 +1,6 @@
 //! Local synthetic terminals through the real Ghostty engine, for looking at and timing the
 //! renderer without a server.
-use crate::{Frame, PaneView};
+use crate::{AgentState, Frame, PaneLink, PaneView, Size};
 use ghostty_vt::{Terminal, terminal::Options};
 use rex_rune::terminal::Renderer;
 use std::{sync::Arc, time::Duration};
@@ -11,6 +11,15 @@ struct Source {
     terminal: Terminal,
     renderer: Renderer,
     frame: Frame,
+    look: Look,
+}
+
+#[derive(Clone, Copy)]
+struct Look {
+    title: &'static str,
+    size: Size,
+    state: AgentState,
+    link: PaneLink,
 }
 
 const CARGO: &str = "$ cargo test --workspace\r\n\
@@ -33,31 +42,50 @@ impl Default for Demo {
     }
 }
 
+const STYLES: &str = "\x1b[1mbold\x1b[0m \x1b[3mitalic\x1b[0m \x1b[4munderline\x1b[0m \
+    \x1b[9mstrike\x1b[0m \x1b[7minverse\x1b[0m \x1b[2mfaint\x1b[0m\r\n\
+    \x1b[38;2;255;120;0mtrue colour\x1b[0m \x1b[44;97m background \x1b[0m\r\n\
+    |日本語|wide|\r\n|abcdef|ascii|\r\n\
+    ┌──────┬──────┐\r\n│ box  │ draw │\r\n└──────┴──────┘\r\n\
+    => != -> :: |> fi fl\r\n$ ";
+
+const LIVE_THEIRS: Look =
+    Look { title: "claude-code", size: Size::Elsewhere, state: AgentState::Blocked, link: PaneLink::Live };
+const LIVE_MINE: Look =
+    Look { title: "cargo test", size: Size::Here, state: AgentState::Working, link: PaneLink::Live };
+
+fn source(block: &'static str, rect: [f64; 4], text: &str, look: Look) -> Source {
+    let mut terminal =
+        Terminal::new(Options { cols: 80, rows: 24, max_scrollback: 1 << 20 }).expect("terminal");
+    terminal.vt_write(text.as_bytes());
+    let mut renderer = Renderer::new().expect("renderer");
+    let frame = Frame(Arc::new(renderer.frame(&terminal).expect("frame")));
+    Source { block, rect, terminal, renderer, frame, look }
+}
+
 impl Demo {
     pub fn new() -> Self {
-        let make = |block, rect, text: &str| {
-            let mut terminal =
-                Terminal::new(Options { cols: 80, rows: 24, max_scrollback: 1 << 20 })
-                    .expect("terminal");
-            terminal.vt_write(text.as_bytes());
-            let mut renderer = Renderer::new().expect("renderer");
-            let frame = Frame(Arc::new(renderer.frame(&terminal).expect("frame")));
-            Source { block, rect, terminal, renderer, frame }
-        };
-        let styles = "\x1b[1mbold\x1b[0m \x1b[3mitalic\x1b[0m \x1b[4munderline\x1b[0m \
-            \x1b[9mstrike\x1b[0m \x1b[7minverse\x1b[0m \x1b[2mfaint\x1b[0m\r\n\
-            \x1b[38;2;255;120;0mtrue colour\x1b[0m \x1b[44;97m background \x1b[0m\r\n\
-            |日本語|wide|\r\n|abcdef|ascii|\r\n\
-            ┌──────┬──────┐\r\n│ box  │ draw │\r\n└──────┴──────┘\r\n\
-            => != -> :: |> fi fl\r\n$ ";
-        Self {
-            sources: vec![
-                make("demo:styles", [0.0, 0.0, 0.4, 1.0], styles),
-                make("demo:busy", [0.4, 0.0, 0.6, 1.0], CARGO),
-            ],
-            ticks: 0,
-            build: Duration::ZERO,
-        }
+        Self::of(vec![
+            source("demo:styles", [0.0, 0.0, 0.4, 1.0], STYLES, LIVE_THEIRS),
+            source("demo:busy", [0.4, 0.0, 0.6, 1.0], CARGO, LIVE_MINE),
+        ])
+    }
+
+    /// Demo layout showing one pane for each link and size state.
+    pub fn links() -> Self {
+        let quiet = |title, link| Look { title, size: Size::Unclaimed, state: AgentState::Idle, link };
+        let uptime = "$ uptime\r\n 14:02:11 up 12 days,  3:41,  2 users,  load average: 0.31\r\n$ ";
+        Self::of(vec![
+            source("demo:styles", [0.0, 0.0, 0.4, 0.5], STYLES, LIVE_THEIRS),
+            source("demo:busy", [0.4, 0.0, 0.6, 0.5], CARGO, LIVE_MINE),
+            source("demo:paused", [0.0, 0.5, 0.4, 0.5], uptime, quiet("ssh build-box", PaneLink::Paused)),
+            source("demo:loading", [0.4, 0.5, 0.3, 0.5], "", quiet("Shell", PaneLink::Loading)),
+            source("demo:other", [0.7, 0.5, 0.3, 0.5], "", quiet("Browser", PaneLink::NotTerminal)),
+        ])
+    }
+
+    fn of(sources: Vec<Source>) -> Self {
+        Self { sources, ticks: 0, build: Duration::ZERO }
     }
 
     /// Full-screen coloured output every tick: worse than any agent, about a busy `cat`.
@@ -93,15 +121,14 @@ impl Demo {
             .map(|(i, s)| PaneView {
                 block: s.block.into(),
                 rect: s.rect,
-                frame: Some(s.frame.clone()),
-                status: String::new(),
+                frame: matches!(s.look.link, PaneLink::Live | PaneLink::Paused).then(|| s.frame.clone()),
                 focused: i == 0,
-                title: ["claude-code", "cargo test"][i].into(),
-                size: [crate::Size::Elsewhere, crate::Size::Here][i],
-                live: true,
+                title: s.look.title.into(),
+                size: s.look.size,
+                link: s.look.link,
                 guess: String::new(),
                 zoomed: false,
-                state: [crate::AgentState::Blocked, crate::AgentState::Working][i],
+                state: s.look.state,
             })
             .collect()
     }

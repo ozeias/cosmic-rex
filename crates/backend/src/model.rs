@@ -4,7 +4,7 @@ use std::time::Instant;
 use rex_rune::{
     connection::{
         DEFAULT_TAB_LABEL, HostModel,
-        activity::{BlockedKind, ProgramState, StatusRecord},
+        activity::{BlockedKind, ProgramState, StatusRecord, TERMINAL},
     },
     layout,
 };
@@ -86,23 +86,48 @@ pub enum Size {
     Unclaimed,
 }
 
+/// Connection state of a pane's terminal view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaneLink {
+    /// Connected, with input and output flowing.
+    Live,
+    /// Connecting, no frame received yet.
+    #[default]
+    Loading,
+    /// Disconnected after receiving a frame. Last screen is shown and input is dropped.
+    Paused,
+    /// Non-terminal block that this client cannot render.
+    NotTerminal,
+}
+
 #[derive(Clone)]
 pub struct PaneView {
     pub block: String,
     /// x, y, width, height as fractions of the window.
     pub rect: [f64; 4],
     pub frame: Option<Frame>,
-    pub status: String,
     pub focused: bool,
     pub title: String,
     pub size: Size,
-    /// Output and input are both flowing. A frame without this is only the last one seen.
-    pub live: bool,
+    pub link: PaneLink,
     pub state: AgentState,
     /// Typed but not yet echoed, to draw from the cursor on. Local echo; may be wrong.
     pub guess: String,
     /// It fills the tab while the tab's other panes wait behind it.
     pub zoomed: bool,
+}
+
+impl PaneLink {
+    pub(crate) fn down(seen: bool) -> Self {
+        if seen { Self::Paused } else { Self::Loading }
+    }
+}
+
+impl PaneView {
+    /// Output and input are both flowing. A frame without this is only the last one seen.
+    pub fn live(&self) -> bool {
+        self.link == PaneLink::Live
+    }
 }
 
 #[derive(Clone, Default)]
@@ -171,16 +196,18 @@ impl Snapshot {
             panes: panes
                 .into_iter()
                 .map(|p| {
-                    let (frame, status, live) = match m.terminals.get(&p.block) {
+                    let (frame, link) = match m.terminals.get(&p.block) {
                         Some(c) => {
                             let t = c.model.lock().expect("terminal model");
-                            (
-                                t.frame.clone().map(Frame),
-                                plain(&t.status, 300),
-                                m.connected && t.connected && t.control_connected,
-                            )
+                            let link = if m.connected && t.connected && t.control_connected {
+                                PaneLink::Live
+                            } else {
+                                PaneLink::down(t.frame.is_some())
+                            };
+                            (t.frame.clone().map(Frame), link)
                         }
-                        None => (None, "Not a terminal, or not connected yet".into(), false),
+                        None if creator(window, &p.block) == Some(TERMINAL) => (None, PaneLink::Loading),
+                        None => (None, PaneLink::NotTerminal),
                     };
                     PaneView {
                         focused: focused == Some(p.block.as_str()),
@@ -191,19 +218,28 @@ impl Snapshot {
                             .find(|a| a.block == p.block)
                             .map(|a| a.state)
                             .unwrap_or_default(),
-                        live,
+                        link,
                         guess: String::new(),
                         zoomed: window.is_some_and(|w| layout::is_zoomed(w, &p.block)),
                         block: p.block,
                         rect: p.rect,
                         frame,
-                        status,
                     }
                 })
                 .collect(),
             agents,
         }
     }
+}
+
+fn creator<'a>(window: Option<&'a rexrs::api::session::Window>, block: &str) -> Option<&'a str> {
+    window?
+        .layers
+        .iter()
+        .flat_map(|l| &l.blocks)
+        .find(|b| b.block_id.as_deref() == Some(block))?
+        .creator_name
+        .as_deref()
 }
 
 fn about(m: &HostModel, session: &str) -> String {
@@ -429,7 +465,54 @@ mod tests {
             view.windows[0].layers[0].blocks[1].owner = owner.map(str::to_owned);
             assert_eq!(Snapshot::new(&m).panes[1].size, want);
         }
-        assert!(Snapshot::new(&m).panes.iter().all(|p| !p.live));
+        assert!(Snapshot::new(&m).panes.iter().all(|p| !p.live()));
+    }
+
+    fn terminal(m: &mut HostModel, block: &str, live: bool, screen: bool) {
+        use rex_rune::connection::{Connection, Model, TerminalSender};
+        use std::sync::{Arc, Mutex};
+        let frame = screen.then(|| {
+            let options = ghostty_vt::terminal::Options { cols: 10, rows: 2, max_scrollback: 0 };
+            let terminal = ghostty_vt::Terminal::new(options).unwrap();
+            Arc::new(rex_rune::terminal::Renderer::new().unwrap().frame(&terminal).unwrap())
+        });
+        let (commands, _) = flume::unbounded();
+        let (_, wake) = flume::bounded(1);
+        let model = Model { connected: live, control_connected: live, frame, ..Default::default() };
+        m.terminals.insert(
+            block.into(),
+            Connection {
+                model: Arc::new(Mutex::new(model)),
+                commands: TerminalSender::new(commands, "session:a".into(), block.into()),
+                wake,
+            },
+        );
+    }
+
+    #[test]
+    fn a_pane_says_whether_its_screen_is_current_and_a_blank_one_is_never_paused() {
+        let mut m = model();
+        assert!(Snapshot::new(&m).panes.iter().all(|p| p.link == PaneLink::Loading), "nothing seen yet");
+        terminal(&mut m, "block:1", false, true);
+        terminal(&mut m, "block:2", true, true);
+        let s = Snapshot::new(&m);
+        assert_eq!(s.panes[0].link, PaneLink::Paused);
+        assert_eq!(s.panes[1].link, PaneLink::Live);
+        assert!(s.panes[1].live() && !s.panes[0].live());
+        m.connected = false;
+        assert_eq!(Snapshot::new(&m).panes[1].link, PaneLink::Paused, "a pane on a lost box is not live");
+        terminal(&mut m, "block:1", false, false);
+        assert_eq!(Snapshot::new(&m).panes[0].link, PaneLink::Loading, "down before its first screen");
+    }
+
+    #[test]
+    fn a_block_another_program_made_is_not_a_terminal() {
+        let mut m = model();
+        let view = m.views.get_mut("session:a").unwrap();
+        view.windows[0].layers[0].blocks[0].creator_name = Some("com.example.browser".into());
+        let s = Snapshot::new(&m);
+        assert_eq!(s.panes[0].link, PaneLink::NotTerminal);
+        assert_eq!(s.panes[1].link, PaneLink::Loading);
     }
 
     #[test]

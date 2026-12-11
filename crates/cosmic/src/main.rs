@@ -5,6 +5,7 @@ mod contrast;
 mod grid;
 mod keys;
 mod reorder;
+mod sleep;
 mod ui;
 
 use cosmic::{
@@ -54,6 +55,9 @@ struct Args {
     /// With --demo: flood a pane with changing colours at 60 updates a second, to time drawing
     #[arg(long, requires = "demo")]
     stress: bool,
+    /// With --demo: show one pane in each link and size state
+    #[arg(long, requires = "demo")]
+    links: bool,
     /// Exit after this many seconds (with --stress, print draw statistics)
     #[arg(long)]
     bench: Option<u64>,
@@ -185,6 +189,8 @@ enum Message {
     Disconnect(String),
     /// Waiting times on screen have moved on.
     Minute,
+    /// System resumed from sleep.
+    Resumed,
     /// The window's screen pixels per layout pixel, from the compositor.
     Scale(f32),
     DemoTick,
@@ -627,7 +633,7 @@ impl Application for App {
             settings,
             metrics: Metrics::measure(args.font_size, 1.0),
             font_size: args.font_size,
-            demo: args.demo.then(Demo::new),
+            demo: args.demo.then(|| if args.links { Demo::links() } else { Demo::new() }),
             nav: nav_bar::Model::default(),
             boxes,
             now,
@@ -1035,6 +1041,9 @@ impl Application for App {
             );
         }
         all.push(cosmic::iced::time::every(Duration::from_secs(30)).map(|_| Message::Minute));
+        if !self.args.demo {
+            all.push(Subscription::run(sleep::resumes).map(|()| Message::Resumed));
+        }
         all.push(cosmic::iced::event::listen_with(|event, _, _| match event {
             cosmic::iced::Event::Window(cosmic::iced::window::Event::Rescaled(f)) => Some(Message::Scale(f)),
             _ => None,
@@ -1192,6 +1201,7 @@ impl Application for App {
                     return Task::none();
                 };
                 let tab = now.tab.clone();
+                let session = now.session.clone();
                 let on = |app: &mut Self, s| app.shortcut_on(s, Some(&block));
                 match command {
                     ui::PaneCommand::Copy => return self.copy(&block),
@@ -1210,6 +1220,11 @@ impl Application for App {
                     ui::PaneCommand::SplitRight => return on(self, Shortcut::SplitRight),
                     ui::PaneCommand::SplitDown => return on(self, Shortcut::SplitDown),
                     ui::PaneCommand::Zoom => return on(self, Shortcut::Zoom),
+                    ui::PaneCommand::GiveSizeBack => {
+                        if let (Some(host), Some(session)) = (self.host(), session) {
+                            host.give_size_back(&session, &block);
+                        }
+                    }
                     ui::PaneCommand::ClosePane => return on(self, Shortcut::ClosePane),
                     ui::PaneCommand::CloseTab => {
                         if let Some(window) = tab {
@@ -1711,6 +1726,10 @@ impl Application for App {
                 return self.refresh();
             }
             Message::Minute => {}
+            Message::Resumed => {
+                self.boxes.recheck_all();
+                return self.refresh();
+            }
             Message::Scale(f) => {
                 // COSMIC's own interface scale multiplies the compositor's.
                 let scale = f * self.core.scale_factor();
@@ -1845,9 +1864,10 @@ impl Application for App {
         };
         let menu = ui::pane_menu(ui::PaneMenu {
             selected: target.and_then(|p| p.frame.as_ref()).is_some_and(|f| f.selected_text().is_some()),
-            live: target.is_some_and(|p| p.live),
+            live: target.is_some_and(|p| p.live()),
             zoomed: target.is_some_and(|p| p.zoomed),
             can_zoom: tab.panes > 1 || target.is_some_and(|p| p.zoomed),
+            sized_here: !config.is_local() && target.is_some_and(|p| p.size == rex_backend::Size::Here),
             can_close: !tab.last,
         });
         let grid = Grid::new(

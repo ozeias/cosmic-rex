@@ -691,6 +691,7 @@ pub(crate) enum PaneCommand {
     SplitRight,
     SplitDown,
     Zoom,
+    GiveSizeBack,
     ClosePane,
     CloseTab,
 }
@@ -708,6 +709,8 @@ pub struct PaneMenu {
     pub live: bool,
     pub zoomed: bool,
     pub can_zoom: bool,
+    /// Remote pane currently sized by this window.
+    pub sized_here: bool,
     /// It is not the session's only pane.
     pub can_close: bool,
 }
@@ -715,7 +718,7 @@ pub struct PaneMenu {
 /// The pane menu, as most Linux terminals have it. Copy needs a selection; what reaches the
 /// program or the server needs a live pane.
 pub fn pane_menu(p: PaneMenu) -> Vec<widget::menu::Tree<Message>> {
-    let PaneMenu { selected, live, zoomed, can_zoom, can_close } = p;
+    let PaneMenu { selected, live, zoomed, can_zoom, sized_here, can_close } = p;
     use widget::menu::{Item, KeyBind, key_bind::Modifier};
     let when = |can: bool, label, command| {
         if can { Item::Button(label, None, command) } else { Item::ButtonDisabled(label, None, command) }
@@ -742,6 +745,7 @@ pub fn pane_menu(p: PaneMenu) -> Vec<widget::menu::Tree<Message>> {
             Item::Button("Split right", None, PaneCommand::SplitRight),
             Item::Button("Split down", None, PaneCommand::SplitDown),
             when(can_zoom, if zoomed { "Restore" } else { "Zoom" }, PaneCommand::Zoom),
+            when(live && sized_here, "Give size back", PaneCommand::GiveSizeBack),
             Item::Divider,
             when(can_close, "Close pane…", PaneCommand::ClosePane),
             Item::Button("Close tab…", None, PaneCommand::CloseTab),

@@ -154,6 +154,43 @@ fn answers(host: &Host, block: &str, session: &str) -> Check {
     )
 }
 
+/// Verify that reconnecting drops the live state and restores the same pane and screen.
+fn rechecked(host: &Host, block: &str) -> Check {
+    run(host, block, "clear; echo before-the-wake");
+    until("the marker", 15, || screen(&host.snapshot()).contains("before-the-wake").then_some(()))?;
+    host.reconnect();
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut dropped = false;
+    while !dropped && Instant::now() < end {
+        dropped = host.snapshot().panes.first().is_some_and(|p| !p.live());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    if dropped {
+        pass("a recheck drops the link, so the pane is not live until the server answers");
+    } else {
+        println!("NOTE  the recheck reconnected faster than this could see it drop");
+    }
+    until("the pane to come back", 30, || {
+        let s = host.snapshot();
+        (s.panes.first().is_some_and(|p| p.live() && p.block == block) && screen(&s).contains("before-the-wake"))
+            .then_some(())
+    })?;
+    pass("and the same pane comes back live, with its screen");
+    Ok(())
+}
+
+/// Verify that an OSC 7501 status with only `title` (no `msg`) displays the title.
+fn titled(host: &Host, block: &str) -> Check {
+    // Base64 for "Building docs".
+    let report = r"printf '\033]7501;state=done:app=live-title:title=QnVpbGRpbmcgZG9jcw==\033\\'";
+    run(host, block, &format!("sh -c {}", quote(report)));
+    let agent = until("the titled report", 15, || {
+        host.snapshot().agents.into_iter().find(|a| a.block == block && a.app == "live-title")
+    })?;
+    println!("      title-only report shows: {:?}", agent.message);
+    ensure(agent.message.as_deref() == Some("Building docs"), "a status with only a title shows the title")
+}
+
 fn pass(what: &str) {
     println!("PASS  {what}");
 }
@@ -169,7 +206,7 @@ fn ensure(ok: bool, what: &str) -> Check {
 fn checks(mac: &HostConnection, host: &Host, block: &str, session: &str) -> Check {
     let first = until("the pane to go live", 30, || {
         let s = host.snapshot();
-        (s.panes.first().is_some_and(|p| p.live) && grid(&s).is_some()).then_some(s)
+        (s.panes.first().is_some_and(|p| p.live()) && grid(&s).is_some()).then_some(s)
     })?;
     pass("connected, snapshot decoded, pane live");
     ensure(first.panes[0].size == Size::Elsewhere, "the other client owns the pane's size")?;
@@ -257,8 +294,17 @@ fn checks(mac: &HostConnection, host: &Host, block: &str, session: &str) -> Chec
     println!("      snapshot: {:.1} us each", t.elapsed().as_secs_f64() * 1000.0);
     println!("      burst lag, owned here:      {} ms ({} ms without releases)", burst(host, block, true)?, burst(host, block, false)?);
 
+    host.give_size_back(session, block);
+    let after = until("the size to leave this window", 15, || {
+        host.snapshot().panes.first().map(|p| p.size).filter(|s| *s != Size::Here)
+    })?;
+    pass("Give size back gives it up, only when asked");
+    println!("      given back to: {}", if after == Size::Elsewhere { "the other client" } else { "nobody, until someone types" });
+
     selecting(host, block)?;
     answers(host, block, session)?;
+    titled(host, block)?;
+    rechecked(host, block)?;
 
     // "Run the live test?" as a blocked permission request, from a process of its own.
     let report = r"printf '\033]7501;state=blocked:kind=permission:app=live-test:msg=UnVuIHRoZSBsaXZlIHRlc3Q/\033\\'";
@@ -416,7 +462,7 @@ fn main() {
         // `live ENDPOINT hold SECONDS`: keep the session for a look with the app instead.
         if let Some(seconds) = std::env::args().nth(3).and_then(|s| s.parse().ok()) {
             until("the pane to go live", 30, || {
-                host.snapshot().panes.first().is_some_and(|p| p.live).then_some(())
+                host.snapshot().panes.first().is_some_and(|p| p.live()).then_some(())
             })?;
             run(&host, &block, r"clear; printf '\033]7501;state=blocked:kind=question:app=live-test:msg=UnVuIHRoZSBsaXZlIHRlc3Q/\033\\'; ls -la / | head -18; sleep 60");
             println!("HOLD {session}");

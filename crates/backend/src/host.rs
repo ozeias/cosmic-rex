@@ -1,5 +1,5 @@
 //! One box: a connected Rex server, or shells on this computer.
-use crate::{Size, Snapshot, input::Input, model::size, predict::Predictor};
+use crate::{PaneLink, Size, Snapshot, input::Input, model::size, predict::Predictor};
 use rex_rune::{
     connection::{
         Command, Connection, DEFAULT_TAB_LABEL, HostCommand, HostConnection, HumanClose, OwnMode,
@@ -184,6 +184,12 @@ impl Host {
             h.fit_here(session, block);
         }
     }
+    /// Release size ownership of a remote pane so another client can size it. No-op for local panes.
+    pub fn give_size_back(&self, session: &str, block: &str) {
+        if let Kind::Rex(h) = &self.0 {
+            h.give_size_back(session, block);
+        }
+    }
     pub fn reconnect(&self) {
         if let Kind::Rex(h) = &self.0 {
             h.reconnect();
@@ -360,10 +366,12 @@ impl Remote {
         let mut predictors = self.predictors.lock().expect("predictors");
         predictors.retain(|block, _| snapshot.panes.iter().any(|p| &p.block == block));
         for pane in &mut snapshot.panes {
-            pane.live &= typing;
+            if !typing && pane.live() {
+                pane.link = PaneLink::down(pane.frame.is_some());
+            }
             if let (Some(frame), Some(p)) = (&pane.frame, predictors.get_mut(&pane.block)) {
                 p.observe(frame, Instant::now(), round_trip);
-                if pane.live {
+                if pane.live() {
                     pane.guess = p.show(frame, round_trip);
                 } else {
                     p.reset();
@@ -514,6 +522,14 @@ impl Remote {
             session: session.to_owned(),
             blocks: vec![block.to_owned()],
             mode: OwnMode::Take,
+        });
+    }
+    /// Uses the core's attached connection because the server rejects disown on observe-only
+    /// connections. Always passes a block ID since an empty list disowns the whole session.
+    pub fn give_size_back(&self, session: &str, block: &str) {
+        self.send(HostCommand::Request {
+            method: "session.disown_block".into(),
+            payload: json!({"session_id": session, "block_ids": [block]}),
         });
     }
     /// Draw this box's terminals, or only keep its sessions and statuses current.
@@ -805,6 +821,21 @@ mod tests {
     }
 
     #[test]
+    fn giving_size_back_disowns_one_pane_on_the_attached_connection() {
+        let (host, sent, mut typed) = intercepted(Some("client:me"), true);
+        host.give_size_back("session:a", "block:1");
+        let given: Vec<Value> = sent
+            .try_iter()
+            .map(|c| match c {
+                HostCommand::Request { method, payload } if method == "session.disown_block" => payload,
+                _ => panic!("unexpected command"),
+            })
+            .collect();
+        assert_eq!(given, [json!({"session_id": "session:a", "block_ids": ["block:1"]})]);
+        assert!(typed.try_recv().is_err());
+    }
+
+    #[test]
     fn typing_in_an_unclaimed_pane_asks_for_it_once_and_politely() {
         let (host, sent, mut typed) = intercepted(None, true);
         host.wheel("block:1", 1, 1, 1);
@@ -900,6 +931,6 @@ mod tests {
         host.input = down;
         host.key("block:1", &press());
         assert!(sent.try_recv().is_err() && typed.try_recv().is_err());
-        assert!(!host.snapshot().panes[0].live, "and the pane says so");
+        assert!(!host.snapshot().panes[0].live(), "and the pane says so");
     }
 }

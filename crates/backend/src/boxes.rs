@@ -281,6 +281,11 @@ impl Boxes {
         }
     }
 
+    /// Reconnect all active Rex boxes after waking from sleep. Local shells and paused boxes are left untouched.
+    pub fn recheck_all(&self) {
+        self.boxes.iter().filter_map(|(_, host)| host.as_ref()).for_each(Host::reconnect);
+    }
+
     pub fn snapshots(&self) -> Vec<(String, Snapshot)> {
         self.boxes.iter().filter_map(|(c, _)| Some((c.id.clone(), self.snapshot(&c.id)?))).collect()
     }
@@ -525,5 +530,31 @@ mod tests {
         boxes.disconnect("box-1");
         assert_eq!(boxes.snapshots().len(), 1);
         assert_eq!(boxes.snapshots()[0].0, "box-2");
+    }
+
+    #[test]
+    fn rechecking_after_a_wake_leaves_this_computers_shells_running() {
+        let make = |id: &str, endpoint: &str| BoxConfig {
+            id: id.into(),
+            label: id.into(),
+            monogram: id[..2].to_uppercase(),
+            tint: 0,
+            endpoint: endpoint.into(),
+            connect_on_start: true,
+        };
+        let mut boxes =
+            Boxes::temporary(vec![make("here", LOCAL), make("far", "unix:///nonexistent/far.sock")]);
+        boxes.connect_on_start();
+        let shell = |b: &Boxes| {
+            b.snapshot("here").and_then(|s| s.panes.into_iter().find(|p| p.live())).map(|p| p.block)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while shell(&boxes).is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let before = shell(&boxes).expect("a shell on this computer");
+        boxes.recheck_all();
+        assert_eq!(shell(&boxes), Some(before), "the same shell, still live");
+        assert!(boxes.snapshot("far").is_some_and(|s| !s.connected));
     }
 }
