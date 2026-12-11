@@ -30,6 +30,7 @@ restore() {
   cp "$backup/Cargo.toml" "$backup/Cargo.lock" .
   rm -rf "$backup"
   echo "Kept $old: $1" >&2
+  # shellcheck disable=SC2016 # literal Markdown backticks
   printf '\n**Failed:** %s. Kept `%s`.\n' "$1" "$old" >>"$summary"
   exit 1
 }
@@ -49,6 +50,7 @@ if git -C "$work" fetch -q --depth 1 "$upstream" "$old" && git -C "$work" branch
   if pins=$(git -C "$work" diff old FETCH_HEAD -- Cargo.toml | grep -E '^[+-].*(rexrs|ghostty|patch)'); then
     echo "$pins"
     echo "^ upstream changed these: check [workspace.dependencies] and [patch] here"
+    # shellcheck disable=SC2016 # literal Markdown backticks
     printf '\n**Upstream changed its own pins or patches.** Check `[workspace.dependencies]` and `[patch]`:\n\n```diff\n%s\n```\n' "$pins" >>"$summary"
   fi
 fi

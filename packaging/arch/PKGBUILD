@@ -1,0 +1,78 @@
+pkgname=cosmic-rex-git
+_appid=io.github.ShaneBreazeale.cosmic_rex
+pkgver=0.1.0.r17.g3499e8f
+pkgrel=1
+pkgdesc='Unofficial Rex client for COSMIC: terminals and an inbox for agents on your Rex servers'
+arch=(x86_64 aarch64)
+url='https://github.com/ozeias/cosmic-rex'
+license=(MIT MPL-2.0)
+depends=(gcc-libs glibc fontconfig libxkbcommon wayland libglvnd)
+makedepends=(cargo git pkgconf)
+optdepends=(
+  'vulkan-icd-loader: Vulkan rendering (falls back to OpenGL)'
+  'openssh: ssh:// boxes and SSH key setup'
+  'tailscale: tailnet machines offered when adding a box'
+)
+provides=(cosmic-rex)
+conflicts=(cosmic-rex)
+# GCC LTO bytecode in C -sys crates (ring) fails to link with rust-lld.
+options=(!lto)
+
+# Keep in sync with scripts/fetch-zig.sh and ghostty-vt-sys in Cargo.lock.
+_zig=0.17.1
+_ghostty=83fb95624b0439ee660c2679b43b38c8b63769cd
+_ghostty_root=libghostty-vt-1.4.0-main+83fb956
+source=("cosmic-rex::git+file://${startdir}/../.."
+        "libghostty-vt-${_ghostty:0:7}.tar.gz::https://tip.files.ghostty.org/${_ghostty}/libghostty-vt-source.tar.gz")
+source_x86_64=("https://ziglang.org/download/${_zig}/zig-x86_64-linux-${_zig}.tar.xz")
+source_aarch64=("https://ziglang.org/download/${_zig}/zig-aarch64-linux-${_zig}.tar.xz")
+sha256sums=('SKIP'
+            'ed57ae9b95581c88f2614e976c1d3f146c02d443a3c26139200eb9de6e645eb4')
+sha256sums_x86_64=('3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a')
+sha256sums_aarch64=('a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795')
+
+pkgver() {
+  cd cosmic-rex
+  local version
+  version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+  printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+_env() {
+  export PATH="$srcdir/zig-$CARCH-linux-$_zig:$PATH"
+  export ZIG_GLOBAL_CACHE_DIR="$srcdir/zig-cache"
+  export GHOSTTY_SOURCE_DIR="$srcdir/$_ghostty_root"
+  export CARGO_TARGET_DIR=target
+}
+
+prepare() {
+  _env
+  cd cosmic-rex
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+  cd "$GHOSTTY_SOURCE_DIR"
+  zig build --fetch
+}
+
+build() {
+  _env
+  cd cosmic-rex
+  cargo build --frozen --release -p cosmic-rex
+}
+
+check() {
+  _env
+  cd cosmic-rex
+  cargo test --frozen --release --workspace
+}
+
+package() {
+  cd cosmic-rex
+  install -Dm755 target/release/cosmic-rex -t "$pkgdir/usr/bin/"
+  install -Dm644 "packaging/$_appid.desktop" -t "$pkgdir/usr/share/applications/"
+  install -Dm644 "packaging/$_appid.metainfo.xml" -t "$pkgdir/usr/share/metainfo/"
+  install -Dm644 "packaging/$_appid.svg" -t "$pkgdir/usr/share/icons/hicolor/scalable/apps/"
+  install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname/"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
+  install -Dm644 docs/licenses/rex-rune.txt "$pkgdir/usr/share/licenses/$pkgname/LICENSE-rex-rune.txt"
+  install -Dm644 docs/licenses/nerd-fonts.txt "$pkgdir/usr/share/licenses/$pkgname/LICENSE-nerd-fonts.txt"
+}

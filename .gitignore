@@ -1,2 +1,4 @@
 /target/
 /.toolchain/
+/packaging/arch/*
+!/packaging/arch/PKGBUILD

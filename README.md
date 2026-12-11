@@ -61,13 +61,17 @@ Pop!_OS and Ubuntu 24.04 or later: download `cosmic-rex_*_amd64.deb` from the [l
 
     sudo apt install ./cosmic-rex_*_amd64.deb
 
+Arch Linux and CachyOS: build and install from the latest commit:
+
+    cd packaging/arch && makepkg -si
+
 Other distributions: the release's `cosmic-rex-*-x86_64-linux.tar.gz` holds the binary; run `cosmic-rex` from it.
 
 There is no Flatpak. A terminal runs your shells, ssh and tailscale on the host, so a sandbox would have to be opened all the way and would protect nothing.
 
 ## Build
 
-Pop!_OS 24.04: Rust 1.96+, `sudo apt install libxkbcommon-dev`, and Zig 0.17.1 on `PATH`. `scripts/fetch-zig.sh` puts a checked copy in `.toolchain/zig`; then `export PATH=$PWD/.toolchain/zig:$PATH`.
+Requires Rust 1.99+, Zig 0.17.1 on `PATH`, and `libxkbcommon-dev` on Pop!_OS/Ubuntu. Run `scripts/fetch-zig.sh` to fetch Zig into `.toolchain/zig` and add it to `PATH`, or use [mise](https://mise.jdx.dev) (`mise install` for the toolchain, `mise run install:arch` to build and install the Arch package).
 
     cargo run --release                # your saved boxes
     cargo run --release -- --demo      # no server needed (--stress times drawing)
