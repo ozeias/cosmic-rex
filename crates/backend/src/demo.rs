@@ -212,8 +212,8 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
         sessions: vec![session("backups", S::Idle)],
         ..Default::default()
     };
-    // This computer's own shells: no server, no agents.
-    let here = BoxConfig { endpoint: crate::LOCAL.into(), ..config(4, "This computer", "TH") };
+    // The app's own shells: no server, no agents.
+    let here = BoxConfig { endpoint: crate::LOCAL.into(), ..config(4, "Shells in this app", "SH") };
     let local = Snapshot {
         connected: true,
         sessions: vec![Session { about: "htop".into(), ..session("Shell", S::Idle) }],

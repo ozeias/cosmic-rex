@@ -18,9 +18,9 @@ An unofficial [Rex](https://www.superlogical.com/rex) client for the COSMIC desk
 
   ![An answer sheet for an agent's question, with key buttons and a reply field](docs/images/answer.png)
 
-- **This computer's shells,** with no Rex server: choose "Use this computer" when adding a box, or enter `local` as the address. They have tabs and splits like any other box, and end when the app closes.
+- **This Computer comes first.** Your local Rex server is always listed first so the app opens straight to its sessions. If it isn't running, the app starts it with `rex server start` (or tells you if Rex isn't installed). It can be renamed but not removed. Add other machines with **Add Remote Host…**.
 - **Your tailnet's machines** are listed when adding a box, from the local `tailscale` command. Choosing one fills in `ssh://name.tailnet.ts.net`: plain SSH with your own keys over the tailnet, never `tailscale ssh`. A machine running Tailscale SSH is marked, since it answers port 22 there instead of sshd.
-- **SSH keys** for any `ssh://` box (the key button beside it): make a key, install it with `ssh-copy-id`, check that it logs in with passwords refused, and then turn off password login on that machine. Anything that asks for a passphrase, a password or sudo runs in a terminal on This computer, so the app never sees it. Turning passwords off writes `/etc/ssh/sshd_config.d/00-cosmic-rex-keys-only.conf`, which sshd checks before it is reloaded; it is only offered after the key check passes.
+- **SSH keys** for any `ssh://` box (the key button beside it): make a key, install it with `ssh-copy-id`, check that it logs in with passwords refused, and then turn off password login on that machine. Anything that asks for a passphrase, a password or sudo runs in a terminal in this app, so the app never sees it. Turning passwords off writes `/etc/ssh/sshd_config.d/00-cosmic-rex-keys-only.conf`, which sshd checks before reloading. It is only offered after the key check passes.
 - **Setup when a box won't connect.** The sidebar says why ("! key", "! host key", "! no Rex server"), and the box's page offers the fix: the SSH key sheet, comparing and trusting a host key, starting Rex once where it is installed, or `rex server install` in a terminal here. None of these run unless chosen; a changed host key is never accepted from here. A refused login stops retrying, so the box isn't hit with failed logins (and fail2ban doesn't ban you), until you try again.
 - **Passphrase keys:** the key sheet notices a key the SSH agent doesn't hold, which connections can't use, and offers `ssh-add` in a terminal.
 - **Local echo** draws typing before the server confirms it, underlined until it does.
@@ -65,13 +65,15 @@ Arch Linux and CachyOS: build and install from the latest commit:
 
     cd packaging/arch && makepkg -si
 
+To test uncommitted changes, run `COSMIC_REX_DEV=1 makepkg -sif` to build from the working tree (version ends in `.dev`).
+
 Other distributions: the release's `cosmic-rex-*-x86_64-linux.tar.gz` holds the binary; run `cosmic-rex` from it.
 
 There is no Flatpak. A terminal runs your shells, ssh and tailscale on the host, so a sandbox would have to be opened all the way and would protect nothing.
 
 ## Build
 
-Requires Rust 1.99+, Zig 0.17.1 on `PATH`, and `libxkbcommon-dev` on Pop!_OS/Ubuntu. Run `scripts/fetch-zig.sh` to fetch Zig into `.toolchain/zig` and add it to `PATH`, or use [mise](https://mise.jdx.dev) (`mise install` for the toolchain, `mise run install:arch` to build and install the Arch package).
+Requires Rust 1.99+, Zig 0.17.1 on `PATH`, and `libxkbcommon-dev` on Pop!_OS/Ubuntu. Run `scripts/fetch-zig.sh` to fetch Zig into `.toolchain/zig` and add it to `PATH`, or use [mise](https://mise.jdx.dev) (`mise install` for the toolchain, `mise run install:arch` to build and install the Arch package, `mise run install:arch:dev` to include uncommitted changes).
 
     cargo run --release                # your saved boxes
     cargo run --release -- --demo      # no server needed (--stress times drawing)

@@ -10,10 +10,10 @@ use std::{
 /// How many identity tints there are; the frontend picks the colours.
 pub const TINTS: u8 = 6;
 
-/// The address of this computer's own shells, run by this app with no Rex server.
+/// Endpoint for in-app shells (no Rex server), used by setup steps and `--endpoint local`.
 pub const LOCAL: &str = "local";
-/// What this computer is called until it is renamed.
-const LOCAL_LABEL: &str = "This computer";
+const LOCAL_LABEL: &str = "Shells in this app";
+const THIS_COMPUTER: &str = "This Computer";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoxConfig {
@@ -68,6 +68,9 @@ impl BoxConfig {
         if self.is_local() && !fresh.is_local() {
             return Err("Its shells would end. Add the other machine as a new box instead".into());
         }
+        if self.is_this_computer() && !fresh.is_this_computer() {
+            return Err("This Computer always points to the local Rex server. Use Add Remote Host for other machines".into());
+        }
         let monogram = if fresh.label == self.label { self.monogram.clone() } else { fresh.monogram };
         Ok(Self {
             id: self.id.clone(),
@@ -80,9 +83,13 @@ impl BoxConfig {
 }
 
 impl BoxConfig {
-    /// This computer's own shells, which end when the app does.
+    /// In-app shells (no Rex server). They exit when the app closes.
     pub fn is_local(&self) -> bool {
         self.endpoint == LOCAL
+    }
+    /// The local Rex server box (always first, started on launch if needed).
+    pub fn is_this_computer(&self) -> bool {
+        self.endpoint == crate::local_endpoint()
     }
     /// Reached with `ssh`, so it can take this computer's key.
     pub fn is_ssh(&self) -> bool {
@@ -158,6 +165,19 @@ fn check(new: &BoxConfig, others: &[BoxConfig]) -> Result<(), String> {
     Ok(())
 }
 
+/// Ensure the local Rex server box is first and drop any saved in-app shell entries.
+/// If a saved box already points to the local endpoint, keep its label and move it to the front.
+fn with_this_computer(saved: Vec<BoxConfig>) -> Vec<BoxConfig> {
+    let (here, others): (Vec<BoxConfig>, Vec<BoxConfig>) =
+        saved.into_iter().filter(|c| !c.is_local()).partition(BoxConfig::is_this_computer);
+    let first = here.into_iter().next().or_else(|| {
+        let endpoint = crate::local_endpoint();
+        let names = [THIS_COMPUTER.to_owned(), rex_rune::settings::local_host_label()];
+        names.iter().find_map(|label| BoxConfig::new(label, &endpoint, &others).ok())
+    });
+    first.into_iter().chain(others).collect()
+}
+
 pub struct Boxes {
     path: Option<PathBuf>,
     boxes: Vec<(BoxConfig, Option<Host>)>,
@@ -190,7 +210,7 @@ impl Boxes {
         };
         Ok(Self {
             path: Some(path.to_owned()),
-            boxes: configs.into_iter().map(|c| (c, None)).collect(),
+            boxes: with_this_computer(configs).into_iter().map(|c| (c, None)).collect(),
             paused: HashMap::new(),
         })
     }
@@ -198,6 +218,11 @@ impl Boxes {
     /// Boxes for this run only; nothing is written.
     pub fn temporary(configs: Vec<BoxConfig>) -> Self {
         Self { path: None, boxes: configs.into_iter().map(|c| (c, None)).collect(), paused: HashMap::new() }
+    }
+
+    /// Fallback containing only the local Rex server when the saved config cannot be read.
+    pub fn unsaved() -> Self {
+        Self::temporary(with_this_computer(Vec::new()))
     }
 
     pub fn configs(&self) -> Vec<BoxConfig> {
@@ -245,9 +270,12 @@ impl Boxes {
         Ok(())
     }
 
-    /// Forget a box here. Nothing on the box changes.
+    /// Remove a saved box locally without affecting the remote machine. The local Rex server cannot be removed.
     pub fn remove(&mut self, id: &str) -> Result<(), String> {
         let Some(at) = self.boxes.iter().position(|(c, _)| c.id == id) else { return Ok(()) };
+        if self.boxes[at].0.is_this_computer() {
+            return Err("The local Rex server cannot be removed".into());
+        }
         let removed = self.boxes.remove(at);
         if let Err(error) = self.save() {
             self.boxes.insert(at, removed);
@@ -350,10 +378,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn this_computer_is_one_box_that_keeps_its_shells() {
+    fn this_computers_rex_server_is_always_the_first_box() {
+        let fresh = with_this_computer(Vec::new());
+        assert_eq!(fresh.len(), 1);
+        assert!(fresh[0].is_this_computer() && fresh[0].connect_on_start);
+        assert_eq!(fresh[0].label, "This Computer");
+        // Added by hand before: kept as it is, moved first, never doubled.
+        let far = BoxConfig::new("forge", "me@forge", &[]).unwrap();
+        let mine = BoxConfig::new("cachyos", &crate::local_endpoint(), std::slice::from_ref(&far)).unwrap();
+        assert_eq!(with_this_computer(vec![far.clone(), mine.clone()]), [mine, far.clone()]);
+        // The app's own shells, once offered as "This computer", give way to it.
+        let shells = BoxConfig {
+            id: "box-7".into(),
+            label: "This computer".into(),
+            monogram: "TH".into(),
+            tint: 0,
+            endpoint: LOCAL.into(),
+            connect_on_start: true,
+        };
+        let replaced = with_this_computer(vec![shells, far.clone()]);
+        assert_eq!(replaced.len(), 2);
+        assert!(replaced[0].is_this_computer() && replaced[0].label == "This Computer");
+        assert_eq!(replaced[1], far);
+    }
+
+    #[test]
+    fn this_computer_can_be_renamed_but_not_removed_or_pointed_elsewhere() {
+        let mut boxes = Boxes::unsaved();
+        let here = boxes.configs()[0].clone();
+        assert!(boxes.remove(&here.id).is_err());
+        assert_eq!(boxes.configs(), std::slice::from_ref(&here));
+        assert!(here.edited("cachyos", &here.endpoint, &boxes.configs()).is_ok());
+        assert!(here.edited("", "me@forge", &boxes.configs()).is_err());
+        assert!(BoxConfig::new("", &here.endpoint, &boxes.configs()).is_err(), "only one");
+    }
+
+    #[test]
+    fn the_apps_own_shells_are_one_box_that_keeps_its_shells() {
         let here = BoxConfig::new("", " Local ", &[]).unwrap();
-        assert!(here.is_local());
-        assert_eq!((here.endpoint.as_str(), here.label.as_str()), (LOCAL, "This computer"));
+        assert!(here.is_local() && !here.is_this_computer());
+        assert_eq!((here.endpoint.as_str(), here.label.as_str()), (LOCAL, "Shells in this app"));
         assert!(BoxConfig::new("again", "local", std::slice::from_ref(&here)).is_err(), "only one");
         assert!(here.edited("laptop", "local", std::slice::from_ref(&here)).is_ok(), "renaming is fine");
         assert!(here.edited("", "me@forge", std::slice::from_ref(&here)).is_err(), "its shells would end");
@@ -491,7 +555,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cosmic-rex-boxes-{}", std::process::id()));
         let path = dir.join("boxes.json");
         let mut boxes = Boxes::load(&path).unwrap();
-        boxes.add(BoxConfig::new("studio", "ssh://studio", &[]).unwrap()).unwrap();
+        let here = boxes.configs();
+        assert!(here.len() == 1 && here[0].is_this_computer(), "a new list starts with this computer");
+        let studio = BoxConfig::new("studio", "ssh://studio", &here).unwrap();
+        boxes.add(studio.clone()).unwrap();
         assert_eq!(Boxes::load(&path).unwrap().configs(), boxes.configs());
         #[cfg(unix)]
         {
@@ -499,8 +566,8 @@ mod tests {
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
             assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         }
-        boxes.remove("box-1").unwrap();
-        assert!(Boxes::load(&path).unwrap().configs().is_empty());
+        boxes.remove(&studio.id).unwrap();
+        assert_eq!(Boxes::load(&path).unwrap().configs(), here);
         std::fs::write(&path, "{oops").unwrap();
         assert!(Boxes::load(&path).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{oops");

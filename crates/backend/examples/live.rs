@@ -424,6 +424,15 @@ fn main() {
     let endpoint = std::env::args().nth(1).expect("usage: live ENDPOINT");
     rex_backend::init();
     let label = format!("cosmic-rex-live-test-{}", std::process::id());
+    if endpoint == rex_backend::local_endpoint() {
+        match block_on(rex_backend::start_local_server()) {
+            Ok(false) => pass("this computer's running Rex server found, nothing started"),
+            other => {
+                println!("FAIL  the start-up step on a running server gave {other:?}");
+                std::process::exit(1);
+            }
+        }
+    }
     let start = Instant::now();
     // Test commands use bash syntax regardless of the server user's login shell.
     let create = NewSession { label: Some(label.clone()), shell: Some("/bin/bash".into()), ..NewSession::default() };

@@ -94,7 +94,8 @@ The word "box" is the operator's; "host" stays an internal term.
 - Box row: monogram chip, label, link state (shape and word when not online; quiet when online). Collapsible; a collapsed box shows its worst session shape and a count.
 - Session row: status shape for its worst pane, label, count when more than one pane needs attention. The session with keyboard focus has the accent selection pill.
 - A box that is offline keeps its last sessions, dimmed, under "as of 14:02". They cannot be opened.
-- Footer: "Add box".
+- First row: the local Rex server ("This Computer" until renamed). Always present, cannot be removed, and started automatically on launch if not running.
+- Footer: "Add Remote Host…".
 - Build: override `Application::nav_bar()` [V `src/app/mod.rs:390`] with a `scrollable` column of `button::custom` rows. The stock `nav_bar` model has text, icon, indent, divider and closable per row [V segmented_button entity builder] and no slot for a trailing shape or second line, so it is not enough.
 
 ### 6.2 Tabs and panes
@@ -270,7 +271,7 @@ One overlay, Ctrl+Shift+K (also the breadcrumb, and Ctrl+Shift+P opening it in c
 │ ✕ [FG] infra                  3 tabs                 │
 │ ○ [FG] infra › shell                                 │
 │ COMMANDS                                             │
-│   New session on…   Reconnect forge   Add box…       │
+│   New session on…   Reconnect forge   Add Remote Host…│
 └──────────────────────────────────────────────────────┘
 ```
 - Empty query: Needs you first, then recent panes (most recent first, current excluded), so Ctrl+Shift+K, Enter is "back to where I was".
@@ -282,8 +283,7 @@ One overlay, Ctrl+Shift+K (also the breadcrumb, and Ctrl+Shift+P opening it in c
 
 A dialog in three steps; the header always shows "Step n of 3".
 
-1. **Where is it?** Four choices, each with a factual status line:
-   - *This computer*: "Server socket found" or "No server is running here. cosmic-rex never starts one."
+1. **Where is it?** Three choices, each with a factual status line (the local Rex server is already pinned as the first box).
    - *From your other devices*: boxes already saved through the Mac or iOS app, read from the home server's host list [V `hosts.list`]. Fastest path, listed first when available.
    - *Tailscale*: machines from the local `tailscale status` [V rex-rune `tailnet::status`]. Listing is local; a machine is contacted only when chosen.
    - *SSH or address*: `user@host`, or an `https://` address. SSH uses the system's keys and config.
@@ -296,7 +296,8 @@ After Add the box appears connected, observing only: sessions and statuses are l
 
 | Situation | Shown |
 | --- | --- |
-| No boxes | Centred: "Add a box to begin", the four choices from step 1 as cards, one line on what a box is |
+| Rex not installed here | This Computer stays first, not connected, with "Rex isn't installed on this computer" and where to get it |
+| No boxes (only with `--endpoint` given a bad address) | Centred: "Add a box to begin", "Add Remote Host…", one line on what a box is |
 | Box connected, no sessions | "No sessions on forge." with **New session on forge…** (explicit creation) |
 | Session selected, panes loading | Pane frames from the layout at once, headers filled, bodies blank in the terminal background; "Loading screen…" only after 400 ms. No shimmer |
 | Connecting for more than 2 s | Elapsed seconds and the address; after 8 s "Details" with the last error |

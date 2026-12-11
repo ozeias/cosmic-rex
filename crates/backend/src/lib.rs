@@ -26,7 +26,9 @@ pub use keys::{
     make_key_program, own_key,
 };
 pub use predict::set_local_echo;
-pub use setup::{HostKey, Problem, Started, install_program, scan_host_key, start_preview, start_server, trust_host_key};
+pub use setup::{
+    HostKey, Problem, Started, install_program, scan_host_key, start_local_server, start_preview, start_server, trust_host_key,
+};
 pub use tailnet::{TailnetMachine, tailnet};
 pub use model::{Agent, AgentState, PaneLink, PaneView, Session, Size, Snapshot, Tab, WaitingFor, plain};
 

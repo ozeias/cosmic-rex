@@ -1,6 +1,6 @@
 pkgname=cosmic-rex-git
 _appid=io.github.ShaneBreazeale.cosmic_rex
-pkgver=0.1.0.r18.ge56fe0a
+pkgver=0.1.0.r19.gaf5801f.dev
 pkgrel=1
 pkgdesc='Unofficial Rex client for COSMIC: terminals and an inbox for agents on your Rex servers'
 arch=(x86_64 aarch64)
@@ -35,7 +35,19 @@ pkgver() {
   cd cosmic-rex
   local version
   version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
-  printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+  # A .dev build sorts just below the same commit's, so the next normal build replaces it.
+  printf '%s.r%s.g%s%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)" \
+    "${COSMIC_REX_DEV:+.dev}"
+}
+
+# Overlay uncommitted and untracked working-tree files onto HEAD when COSMIC_REX_DEV=1.
+_working_tree() {
+  local repo="$startdir/../.."
+  git -C cosmic-rex checkout -q --detach "$(git -C "$repo" rev-parse HEAD)"
+  git -C "$repo" diff --binary HEAD | git -C cosmic-rex apply --allow-empty
+  git -C "$repo" ls-files -z --others --exclude-standard \
+    | tar -C "$repo" --null --files-from=- -cf - \
+    | tar -C cosmic-rex -xf -
 }
 
 _env() {
@@ -47,6 +59,9 @@ _env() {
 
 prepare() {
   _env
+  if [[ -n ${COSMIC_REX_DEV:-} ]]; then
+    _working_tree
+  fi
   cd cosmic-rex
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
   cd "$GHOSTTY_SOURCE_DIR"

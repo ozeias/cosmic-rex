@@ -1,6 +1,7 @@
 //! Why an `ssh://` box didn't connect, and the one-shot, explicitly chosen steps that fix it.
 //!
-//! Connecting never does any of this: each step runs only when the person picks it, once.
+//! Remote setup steps run only when explicitly triggered by the user. The one exception is
+//! [`start_local_server`], which starts the local Rex server on launch if it is not running.
 use rex_rune::ssh::{self, SetupOffer, Target, hostkey};
 
 /// What stopped an `ssh://` box from connecting, as the core's last lookup found it.
@@ -115,6 +116,35 @@ pub async fn start_server(endpoint: String) -> Result<Started, String> {
     .await
 }
 
+/// Start the local Rex server via `rex server start` if its socket is not listening.
+/// Returns `Ok(true)` if it was just started, or `Ok(false)` if already running.
+pub async fn start_local_server() -> Result<bool, String> {
+    off_thread(async move {
+        if answers(&crate::local_endpoint()) {
+            return Ok(false);
+        }
+        let rex = rex_rune::platform::tools::program("rex");
+        let ran = std::process::Command::new(&rex).args(["--color", "never", "server", "start"]).output();
+        match ran {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(
+                "Rex isn't installed on this computer, so its sessions can't be shown. Install Rex from superlogical.com/rex, then open this app again.".into(),
+            ),
+            Err(e) => Err(format!("Couldn't start the local Rex server: {}", words(e))),
+            Ok(out) if out.status.success() => Ok(true),
+            Ok(out) => {
+                let said = String::from_utf8_lossy(if out.stderr.is_empty() { &out.stdout } else { &out.stderr });
+                Err(format!("Couldn't start the local Rex server: {}", words(said.trim())))
+            }
+        }
+    })
+    .await
+}
+
+/// Returns true if a server is actively listening on the `unix://` socket.
+fn answers(endpoint: &str) -> bool {
+    endpoint.strip_prefix("unix://").is_some_and(|path| std::os::unix::net::UnixStream::connect(path).is_ok())
+}
+
 /// Check that `rex server install` applies to the box, then give it as a program for a
 /// terminal here, where Rex asks its own questions.
 pub async fn install_program(endpoint: String) -> Result<Vec<String>, String> {
@@ -172,6 +202,21 @@ async fn off_thread<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_server_answers_only_on_a_socket_something_listens_on() {
+        let dir = std::env::temp_dir().join(format!("cosmic-rex-answers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("server.sock");
+        let endpoint = format!("unix://{}", path.display());
+        assert!(!answers(&endpoint), "no socket");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert!(answers(&endpoint), "listening");
+        drop(listener);
+        assert!(path.exists() && !answers(&endpoint), "a socket file left behind by a stopped server");
+        assert!(!answers("https://rex.example"), "not a socket at all");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn each_core_problem_has_its_own_badge_and_offer() {

@@ -402,7 +402,6 @@ pub fn sidebar<'a>(rows: Vec<BoxRow<'a>>, current: Option<&str>) -> Element<'a, 
                 .tooltip("SSH key")
                 .on_press(Message::KeySheet(id.clone()))
         });
-        // Only this computer's own shells can be started from here.
         let new = (row.config.is_local() && online).then(|| {
             widget::button::icon(widget::icon::from_name("list-add-symbolic").symbolic(true))
                 .extra_small()
@@ -488,7 +487,7 @@ pub fn sidebar<'a>(rows: Vec<BoxRow<'a>>, current: Option<&str>) -> Element<'a, 
                     .spacing(8)
                     .align_y(Alignment::Center)
                     .push(widget::icon::from_name("list-add-symbolic").size(16))
-                    .push(widget::text::body("Add box"))
+                    .push(widget::text::body("Add Remote Host…"))
                     .padding([4, 4]),
             )
             .width(Length::Fill)

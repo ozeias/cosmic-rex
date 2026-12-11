@@ -263,7 +263,7 @@ impl Boxes {
 
 - [core] `tailnet::status()`, `tailnet::Machine`, `tailnet::Probe::{Rex, Nothing, Unknown}`; `ssh::Target::parse`, `ssh::Tunnel`, `ssh::Problem`, strict host-key checking; `hosts::SharedHost`, `HostCommand::{WatchSharedHosts, PutSharedHost, RemoveSharedHost}`, `hosts::reconcile`, `HostModel.shared`; `transport::local_endpoint()`.
 - [core?] the entry point that runs a probe for one machine and the host-key confirmation call live under rex-rune's `ui` feature or its worker; which parts compile with `default-features = false` needs checking.
-- Not wrapped on purpose: `ssh::SetupOffer::{Start, Install}`. This client never starts or installs a server.
+- `ssh::SetupOffer::{Start, Install}` are only offered when a box fails to connect and only run when chosen (`setup.rs`). The only server started automatically is the local one: `start_local_server` runs `rex server start` once on launch if its socket is not listening. `local_candidate` is replaced by always listing that box first.
 
 ## G7. Explicit changes
 

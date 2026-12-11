@@ -133,10 +133,8 @@ enum Message {
     Pasted(String, String, Option<String>),
     ToggleInbox,
     AddBox,
-    /// Fill the add-box form with this computer's own shells.
-    DraftThisComputer,
-    /// Add this computer's own shells as a box, from the first-run screen.
-    UseThisComputer,
+    /// Result of checking/starting the local Rex server on launch (`Ok(true)` if newly started).
+    LocalServer(Result<bool, String>),
     /// A new session with one shell, on this local box.
     NewSession(String),
     Draft(Field, String),
@@ -402,8 +400,7 @@ impl App {
         self.set_window_title(title, window)
     }
 
-    /// Run a program that may ask something in a new terminal on This computer, adding that box
-    /// if there is none, and show it.
+    /// Run an interactive command in an in-app terminal pane, creating the local shell box if needed.
     fn run_here(&mut self, label: &str, program: Vec<String>) -> Task<Message> {
         let here = self.boxes.iter().find(|c| c.is_local()).map(|c| c.id.clone());
         let id = match here {
@@ -601,7 +598,7 @@ impl Application for App {
                 .and_then(|path| Boxes::load(&path));
             let boxes = loaded.unwrap_or_else(|error| {
                 problem = Some(error);
-                Boxes::temporary(Vec::new())
+                Boxes::unsaved()
             });
             (boxes, Vec::new())
         };
@@ -668,6 +665,12 @@ impl Application for App {
             && let Some((id, agent)) = app.inbox().first().map(|(c, _, a)| (c.id.clone(), (*a).clone()))
         {
             task = app.update(Message::Ask(id, Box::new(agent)));
+        }
+        if !app.args.demo && app.args.endpoint.is_none() {
+            let started = Task::perform(rex_backend::start_local_server(), |r| {
+                cosmic::Action::App(Message::LocalServer(r))
+            });
+            task = Task::batch([task, started]);
         }
         (app, task)
     }
@@ -743,7 +746,7 @@ impl Application for App {
                 let mut form = widget::column::with_capacity(4)
                     .spacing(12)
                     .push(
-                        widget::text_input("user@host, https://…, unix:///… or local", address.as_str())
+                        widget::text_input("user@host, https://… or unix:///…", address.as_str())
                             .label("Address")
                             .on_input(|v| Message::Draft(Field::Address, v))
                             .on_submit(|_| Message::SaveBox),
@@ -754,12 +757,6 @@ impl Application for App {
                             .on_input(|v| Message::Draft(Field::Label, v))
                             .on_submit(|_| Message::SaveBox),
                     );
-                if editing.is_none() && !self.boxes.iter().any(BoxConfig::is_local) {
-                    form = form.push(
-                        widget::button::text("Use this computer: shells without Rex")
-                            .on_press(Message::DraftThisComputer),
-                    );
-                }
                 if editing.is_none() {
                     let taken: Vec<&str> = self.boxes.iter().map(|c| c.endpoint.as_str()).collect();
                     form = form.push(ui::tailnet(tailnet.as_ref(), address, &taken));
@@ -768,7 +765,7 @@ impl Application for App {
                     form = form.push(widget::text::body(error.as_str()));
                 }
                 let (title, action) =
-                    if editing.is_some() { ("Edit box", "Save") } else { ("Add a box", "Add box") };
+                    if editing.is_some() { ("Edit box", "Save") } else { ("Add Remote Host", "Add") };
                 let body = if address.trim().eq_ignore_ascii_case(rex_backend::LOCAL) {
                     "Shells run in this app, with no Rex server. They end when the app closes."
                 } else {
@@ -945,7 +942,7 @@ impl Application for App {
                 }
                 widget::dialog()
                     .title(format!("SSH key for {}", config.label))
-                    .body("Steps that ask for a passphrase, a password or sudo run in a terminal on This computer, so you answer them there. This app never sees them.")
+                    .body("Steps that ask for a passphrase, a password or sudo run in a terminal in this app, so you answer them there. This app never sees them.")
                     .control(steps)
                     .secondary_action(widget::button::standard("Done").on_press(Message::CancelDialog))
                     .into()
@@ -1549,22 +1546,16 @@ impl Application for App {
                     tailnet: None,
                 });
             }
-            Message::DraftThisComputer => {
-                if let Some(Dialog::Add { address, error, .. }) = &mut self.dialog {
-                    *address = rex_backend::LOCAL.to_owned();
-                    *error = None;
+            Message::LocalServer(Ok(started)) => {
+                // Connect now rather than at the link's next retry.
+                if started
+                    && let Some(host) =
+                        self.boxes.iter().find(|c| c.is_this_computer()).and_then(|c| self.boxes.host(&c.id))
+                {
+                    host.reconnect();
                 }
             }
-            Message::UseThisComputer => {
-                self.dialog = Some(Dialog::Add {
-                    label: String::new(),
-                    address: rex_backend::LOCAL.to_owned(),
-                    error: None,
-                    editing: None,
-                    tailnet: None,
-                });
-                return self.update(Message::SaveBox);
-            }
+            Message::LocalServer(Err(why)) => self.problem = Some(why),
             Message::NewSession(id) => {
                 if let Some(host) = self.boxes.host(&id) {
                     host.new_session();
@@ -1783,11 +1774,9 @@ impl Application for App {
                     widget::button::suggested("Connect").on_press(Message::Connect(c.id.clone())),
                 ),
                 None => {
-                    let buttons = vec![
-                        widget::button::suggested("Add box").on_press(Message::AddBox).into(),
-                        widget::button::standard("Use this computer").on_press(Message::UseThisComputer).into(),
-                    ];
-                    let body = "A box is a machine running a Rex server, or this computer's own shells.";
+                    let buttons =
+                        vec![widget::button::suggested("Add Remote Host…").on_press(Message::AddBox).into()];
+                    let body = "A box is a machine running a Rex server.";
                     return page.push(notice("Add a box to begin".to_owned(), body.to_owned(), buttons)).into();
                 }
             };
@@ -1822,10 +1811,10 @@ impl Application for App {
                         widget::button::standard("Edit…")
                             .on_press(Message::EditBox(config.id.clone()))
                             .into(),
-                        widget::button::text("Remove…")
-                            .on_press(Message::AskRemove(config.id.clone()))
-                            .into(),
                     ])
+                    .chain((!config.is_this_computer()).then(|| {
+                        widget::button::text("Remove…").on_press(Message::AskRemove(config.id.clone())).into()
+                    }))
                     .chain((config.is_ssh() && now.problem != Some(Problem::Auth)).then(|| {
                         widget::button::standard("SSH key…").on_press(Message::KeySheet(config.id.clone())).into()
                     }))
