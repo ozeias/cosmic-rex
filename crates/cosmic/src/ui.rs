@@ -151,6 +151,101 @@ pub fn place<'a>(session: Option<&'a str>, host: &'a str) -> Element<'a, Message
     lines.push(one_line(faint(host))).into()
 }
 
+pub fn switcher_button<'a>(config: &'a BoxConfig, session: Option<&'a str>, open: bool) -> Element<'a, Message> {
+    let chevron = widget::icon::from_name(if open { "pan-up-symbolic" } else { "pan-down-symbolic" }).size(16);
+    let face = widget::row::with_capacity(3)
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .push(monogram(config))
+        .push(place(session, &config.label))
+        .push(chevron);
+    widget::button::custom(face.padding([2, 6])).class(row_class(open)).on_press(Message::ToggleSwitcher).into()
+}
+
+pub fn switcher<'a>(menu: crate::switcher::Menu<'a>, filter: &'a str) -> Element<'a, Message> {
+    use crate::switcher::Pick;
+    let target = menu.target().map(|(id, session)| (id.to_owned(), session.to_owned()));
+    let (here, create) = (menu.here, menu.create.clone());
+    let mut list = widget::column::with_capacity(menu.groups.len() * 6 + 4).spacing(2);
+    for group in menu.groups {
+        let config = group.config;
+        let mut head = widget::row::with_capacity(3)
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .push(one_line(widget::text::heading(config.label.as_str())).width(Length::Fill));
+        if group.online {
+            let new = widget::button::icon(widget::icon::from_name("list-add-symbolic").symbolic(true))
+                .extra_small()
+                .tooltip(format!("New session on {}", config.label))
+                .on_press(Message::Pick(Pick::Create { id: config.id.clone(), label: None }));
+            head = head.push(new);
+        } else {
+            head = head.push(muted("Not connected"));
+        }
+        list = list.push(widget::container(head).padding([6, 8, 2, 8]));
+        if group.online && group.sessions.is_empty() {
+            list = list.push(widget::container(muted("No sessions")).padding([2, 8, 4, 32]));
+        }
+        for entry in group.sessions {
+            let session = entry.session;
+            let picked = target.as_ref().is_some_and(|(id, s)| *id == config.id && *s == session.id);
+            let line = widget::row::with_capacity(3)
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .push(widget::text::body(if entry.current { "✓" } else { "" }).width(Length::Fixed(16.0)))
+                .push(one_line(widget::text::body(session.label.as_str())).width(Length::Fill))
+                .push_maybe(entry.number.map(|n| faint(format!("Ctrl+Shift+{n}"))));
+            let open = group
+                .online
+                .then(|| Message::Pick(Pick::Open { id: config.id.clone(), session: session.id.clone() }));
+            list = list.push(
+                widget::button::custom(line.padding([4, 8]))
+                    .width(Length::Fill)
+                    .class(row_class(picked))
+                    .on_press_maybe(open),
+            );
+        }
+    }
+    list = list.push(widget::container(widget::divider::horizontal::default()).padding([6, 0]));
+    let action = |icon: &'static str, words: String, keys: Option<&'static str>, picked: bool, on: Message| {
+        let line = widget::row::with_capacity(3)
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .push(widget::icon::from_name(icon).size(16))
+            .push(one_line(widget::text::body(words)).width(Length::Fill))
+            .push_maybe(keys.map(faint));
+        widget::button::custom(line.padding([4, 8])).width(Length::Fill).class(row_class(picked)).on_press(on)
+    };
+    if let (Some(here), Some(name)) = (here, create) {
+        let words = format!("Create \u{201c}{name}\u{201d} on {}", here.label);
+        let on = Message::Pick(Pick::Create { id: here.id.clone(), label: Some(name) });
+        list = list.push(action("list-add-symbolic", words, None, target.is_none(), on));
+    }
+    if let Some(here) = here {
+        let on = Message::Pick(Pick::Create { id: here.id.clone(), label: None });
+        list = list.push(action("tab-new-symbolic", "New Session".into(), Some("Ctrl+Shift+N"), false, on));
+    }
+    list = list.push(action("network-server-symbolic", "Add Remote Host…".into(), None, false, Message::AddBox));
+    let filter = widget::search_input("Filter or create…", filter)
+        .id(crate::switcher_filter())
+        .on_input(Message::SwitcherFilter)
+        .on_submit(|_| Message::SwitcherEnter);
+    let body = widget::column::with_capacity(2)
+        .spacing(8)
+        .push(filter)
+        .push(widget::scrollable(list).height(Length::Shrink));
+    // Capture clicks on empty space inside the dropdown so the popover stays open.
+    widget::mouse_area(
+        widget::container(body)
+            .padding(8)
+            .width(Length::Fixed(380.0))
+            .max_height(560.0)
+            .class(theme::Container::Dropdown),
+    )
+    .on_press(Message::FocusSwitcher)
+    .into()
+}
+
 /// What a tab's right-click menu can do. The tab it acts on is the one whose menu opened last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TabCommand {
@@ -402,7 +497,7 @@ pub fn sidebar<'a>(rows: Vec<BoxRow<'a>>, current: Option<&str>) -> Element<'a, 
                 .tooltip("SSH key")
                 .on_press(Message::KeySheet(id.clone()))
         });
-        let new = (row.config.is_local() && online).then(|| {
+        let new = online.then(|| {
             widget::button::icon(widget::icon::from_name("list-add-symbolic").symbolic(true))
                 .extra_small()
                 .tooltip("New session")

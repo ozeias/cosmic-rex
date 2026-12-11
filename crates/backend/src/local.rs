@@ -497,11 +497,11 @@ impl Local {
         drop(st);
         self.changed();
     }
-    /// A new session with one shell, in the home folder.
-    pub(crate) fn new_session(&self) {
+    /// Create a new local shell session in the home directory, using `label` if unused.
+    pub(crate) fn new_session(&self, label: Option<&str>) {
         let mut st = self.lock();
         st.started = true;
-        self.open_session(&mut st);
+        self.open_program(&mut st, label, None);
         drop(st);
         self.changed();
     }
@@ -1153,6 +1153,18 @@ mod tests {
             .map(|y| frame.row(usize::from(y)).map(|c| c.text()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn a_new_session_takes_its_name_unless_another_has_it() {
+        let local = Local::start(u64::MAX);
+        local.new_session(Some("build"));
+        local.new_session(Some("build"));
+        let s = local.snapshot();
+        let labels: Vec<&str> = s.sessions.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels.iter().filter(|l| **l == "build").count(), 1, "{labels:?}");
+        assert!(labels.last().is_some_and(|l| l.starts_with("Shell")), "{labels:?}");
+        assert_eq!(s.session.as_deref(), s.sessions.last().map(|s| s.id.as_str()), "the newest is shown");
     }
 
     #[test]

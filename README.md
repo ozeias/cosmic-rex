@@ -7,6 +7,7 @@ An unofficial [Rex](https://www.superlogical.com/rex) client for the COSMIC desk
 ## What it does
 
 - **Boxes and sessions.** The sidebar lists each box (a Rex server) and its sessions, with what each is doing, how long it has waited and how far it has got. Boxes can be renamed or readdressed; sessions have a menu (open, rename, move, close) and can be dragged into order.
+- **Session menu.** Click the session name in the title bar (or press Ctrl+Shift+K) to see sessions across all machines in one list. Type to filter, then press Enter to open the first match or create a new session with that name. Each machine has a "+" button to start a new session, and the app reopens your last session on launch.
 - **Tabs and splits.** Tabs sit in the title bar and have their own menu for renaming and closing. Each pane has buttons to split right or down, zoom and close, and a right-click menu with copy, paste, select all and clear. Closing asks first.
 - **Sizes are shared fairly.** A pane sized by another device says so ("Elsewhere · Fit here"); typing never takes its size, and fitting it here is one click.
 - **Select and copy** on this client's own copy of the screen, so nothing reaches the program. Programs that ask for the mouse get it unless Shift is held.
@@ -38,6 +39,9 @@ An unofficial [Rex](https://www.superlogical.com/rex) client for the COSMIC desk
 | Ctrl+Shift+C / Ctrl+Shift+V | Copy / paste |
 | Ctrl+Shift+S | Fit a pane sized elsewhere to this window |
 | Ctrl+Shift+A | Open or close the inbox |
+| Ctrl+Shift+K | Open or close the session menu |
+| Ctrl+Shift+1…9 | Open sessions 1 to 9 from the session menu |
+| Ctrl+Shift+N | New session on the active machine |
 | Ctrl+= / Ctrl+- / Ctrl+0 | Font bigger / smaller / default (also in the View menu) |
 
 ## Built on rex-rune

@@ -386,6 +386,11 @@ pub enum Shortcut {
     FontBigger,
     FontSmaller,
     FontReset,
+    /// Open session `n` (1 to 9).
+    Session(u8),
+    NewSession,
+    /// Toggle the session menu.
+    Sessions,
 }
 
 /// What holds for the tab on screen as a whole.
@@ -1099,7 +1104,8 @@ impl<'a, M: 'a> From<Grid<'a, M>> for cosmic::Element<'a, M> {
     }
 }
 
-fn shortcut(key: &keyboard::key::Physical, m: keyboard::Modifiers) -> Option<Shortcut> {
+/// App shortcuts use Ctrl+Shift so plain Ctrl combinations (like Ctrl+2 and Ctrl+3) pass through to programs.
+pub(crate) fn shortcut(key: &keyboard::key::Physical, m: keyboard::Modifiers) -> Option<Shortcut> {
     use keyboard::key::{Code, Physical};
     let Physical::Code(code) = key else { return None };
     if m.alt() || m.logo() || !m.control() {
@@ -1128,6 +1134,17 @@ fn shortcut(key: &keyboard::key::Physical, m: keyboard::Modifiers) -> Option<Sho
         Code::Enter => Shortcut::Zoom,
         Code::KeyA => Shortcut::Agents,
         Code::KeyS => Shortcut::Fit,
+        Code::KeyN => Shortcut::NewSession,
+        Code::KeyK => Shortcut::Sessions,
+        Code::Digit1 => Shortcut::Session(1),
+        Code::Digit2 => Shortcut::Session(2),
+        Code::Digit3 => Shortcut::Session(3),
+        Code::Digit4 => Shortcut::Session(4),
+        Code::Digit5 => Shortcut::Session(5),
+        Code::Digit6 => Shortcut::Session(6),
+        Code::Digit7 => Shortcut::Session(7),
+        Code::Digit8 => Shortcut::Session(8),
+        Code::Digit9 => Shortcut::Session(9),
         _ => return None,
     })
 }
@@ -1159,6 +1176,22 @@ mod tests {
         // The rest stay Ctrl+Shift, so Ctrl+D and friends still reach the program.
         assert_eq!(at(Code::KeyD, ctrl), None);
         assert_eq!(at(Code::Minus, keyboard::Modifiers::empty()), None);
+    }
+
+    #[test]
+    fn session_keys_take_ctrl_shift_and_leave_ctrl_digits_to_programs() {
+        use keyboard::key::{Code, Physical};
+        let (ctrl, shift) = (keyboard::Modifiers::CTRL, keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT);
+        let at = |c, m| shortcut(&Physical::Code(c), m);
+        assert_eq!(at(Code::Digit1, shift), Some(Shortcut::Session(1)));
+        assert_eq!(at(Code::Digit9, shift), Some(Shortcut::Session(9)));
+        assert_eq!(at(Code::KeyN, shift), Some(Shortcut::NewSession));
+        assert_eq!(at(Code::KeyK, shift), Some(Shortcut::Sessions));
+        for code in [Code::Digit1, Code::Digit2, Code::Digit3, Code::Digit9, Code::KeyN, Code::KeyK] {
+            assert_eq!(at(code, ctrl), None, "{code:?} with Ctrl alone reaches the program");
+            assert_eq!(at(code, shift | keyboard::Modifiers::ALT), None);
+        }
+        assert_eq!(at(Code::Digit0, shift), Some(Shortcut::FontReset), "0 stays the font size");
     }
 
     #[test]

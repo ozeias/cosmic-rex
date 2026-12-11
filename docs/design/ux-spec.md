@@ -164,7 +164,7 @@ libcosmic sets `is_condensed` when width is under (280 + 8 + 360) × scale and t
 - Under 420 px the window controls stay, the overflow menu absorbs everything but the monogram and the chip.
 
 ### 7.4 Header bar
-`header_start`: nav toggle (libcosmic). `header_center`: breadcrumb button; pressing it opens the quick switcher. `header_end`: attention chip, overflow menu (New tab, Split, New session…, Reconnect box, Settings). No toolbar of icons: commands live in the switcher.
+`header_start`: nav toggle (libcosmic), View menu, and the session button (monogram, session, box, ▾), which opens the session menu (12). `header_end`: attention chip, overflow menu (New tab, Split, New session…, Reconnect box, Settings). No toolbar of icons: commands live in the switcher.
 
 ## 8. Box identity
 
@@ -257,7 +257,11 @@ A pane has one size, the owner's. The size chip in every pane header states it:
 - The choice is remembered per session until the owner changes; a setting offers "Always ask / Fit when I type / Never fit".
 - Window or tile resizes on a pane this window owns are sent after a 150 ms settle, so dragging a tile edge does not spray resizes at other devices.
 
-## 12. Quick switcher
+## 12. Session menu and quick switcher
+
+Built: the title-bar session menu. Clicking the session button (or pressing Ctrl+Shift+K) opens a non-modal `popover` (`Position::Bottom`, 380 px wide) containing a `search_input` ("Filter or create…"), each box in sidebar order with a "+" button (or "Not connected"), its sessions (✓ on the active one, Ctrl+Shift+1…9 on the first nine), a "Create \"name\" on box" action when the typed name is unused, "New Session" (Ctrl+Shift+N), and "Add Remote Host…". Filtering matches session or box names while preserving slot numbers. Enter opens the first online match or creates a session with the typed name on the active box. Escape or clicking outside closes the menu, and no keystrokes reach a terminal while it is open. The last active box and session are persisted in cosmic-config and reopened on launch (`--session` takes precedence).
+
+Planned (item 5): the rest of the quick switcher below.
 
 One overlay, Ctrl+Shift+K (also the breadcrumb, and Ctrl+Shift+P opening it in command mode). `popover` with `modal(true)`, `Position::Center` [V], 560 wide, containing `search_input` [V] and a result column.
 
@@ -323,14 +327,15 @@ Principles: a focused terminal receives every key except chords with **Ctrl+Shif
 
 | Keys | Action | Collision check |
 | --- | --- | --- |
-| Ctrl+Shift+K | Quick switcher | Plain Ctrl+K is readline kill-line and nano cut, so the native Cmd+K maps to the shifted form |
+| Ctrl+Shift+K | Session menu (the quick switcher grows from it) | Plain Ctrl+K is readline kill-line and nano cut, so the native Cmd+K maps to the shifted form |
+| Ctrl+Shift+N | New session on the box on screen | The official client's Cmd+N |
 | Ctrl+Shift+P | Switcher in command mode | |
 | Ctrl+Shift+A | Inbox | Existing binding in `grid.rs` [V] |
 | Ctrl+Shift+G | Go to the agent that has waited longest | |
 | Ctrl+Alt+1…9 | Box n, last focused pane there | COSMIC defaults bind no Ctrl+Alt chord [V local defaults file]; VT switching uses Ctrl+Alt+F-keys, not digits |
 | Ctrl+Shift+[ / ] | Previous / next session in sidebar order | |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next / previous tab | Same as cosmic-term [V clone]. Ctrl+PageUp/Down left to vim |
-| Ctrl+Shift+1…9 | Tab n | Same as cosmic-term [V] |
+| Ctrl+Shift+1…9 | Session n, counted down the session menu | Matches the official client's Cmd+1…9 (cosmic-term uses these for tabs). Plain Ctrl+digits still go to programs (Ctrl+2 is NUL, Ctrl+3 is Esc) |
 | Ctrl+Alt+arrows | Focus pane in that direction | Free in COSMIC defaults [V]; Alt+arrows stay with programs |
 | Ctrl+Shift+T / D / E | New tab / split right / split down | Existing [V] |
 | Ctrl+Shift+Enter | Zoom pane (shared; toast says so) | Existing [V] |

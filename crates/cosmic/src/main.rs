@@ -6,6 +6,7 @@ mod grid;
 mod keys;
 mod reorder;
 mod sleep;
+mod switcher;
 mod ui;
 
 use cosmic::{
@@ -35,6 +36,10 @@ const CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// View menu choices saved through cosmic-config, under the app's ID.
 const SETTINGS_VERSION: u64 = 1;
 const CONTRAST_KEY: &str = "minimum_contrast";
+const LAST_SESSION_KEY: &str = "last_session";
+fn switcher_filter() -> widget::Id {
+    widget::Id::new("session-filter")
+}
 
 #[derive(clap::Parser, Clone)]
 #[command(version, about = "Rex for COSMIC (unofficial)")]
@@ -135,8 +140,15 @@ enum Message {
     AddBox,
     /// Result of checking/starting the local Rex server on launch (`Ok(true)` if newly started).
     LocalServer(Result<bool, String>),
-    /// A new session with one shell, on this local box.
     NewSession(String),
+    ToggleSwitcher,
+    CloseSwitcher,
+    FocusSwitcher,
+    SwitcherFilter(String),
+    SwitcherEnter,
+    Pick(switcher::Pick),
+    /// App shortcut pressed while no terminal has keyboard focus.
+    Key(Shortcut),
     Draft(Field, String),
     /// What the local Tailscale listed, for the add-box form.
     Tailnet(Result<Vec<TailnetMachine>, String>),
@@ -285,6 +297,10 @@ struct App {
     closing_panes: Vec<(String, String, Instant)>,
     /// The pane whose right-click menu opened last, on the box on screen.
     menu_pane: Option<String>,
+    /// Filter text while the session menu is open.
+    switcher: Option<String>,
+    /// Last active (endpoint, session_id), persisted to cosmic-config.
+    last: Option<(String, String)>,
     /// A selection just made, by box, pane and revision: its text goes to the primary
     /// selection once a frame carries it.
     primary: Option<(String, String, u64)>,
@@ -501,6 +517,15 @@ impl App {
     /// On `pane` if given, else on the pane with the keyboard.
     fn shortcut_on(&mut self, shortcut: Shortcut, pane: Option<&str>) -> Task<Message> {
         match shortcut {
+            Shortcut::Sessions => return self.update(Message::ToggleSwitcher),
+            Shortcut::NewSession => {
+                let pick = self.menu("").new_session();
+                return self.pick(pick);
+            }
+            Shortcut::Session(n) => {
+                let pick = switcher::numbered(&self.rows(), n);
+                return self.pick(pick);
+            }
             Shortcut::Agents => return self.update(Message::ToggleInbox),
             Shortcut::FontBigger => return self.update(Message::View(ui::ViewCommand::Bigger)),
             Shortcut::FontSmaller => return self.update(Message::View(ui::ViewCommand::Smaller)),
@@ -547,9 +572,53 @@ impl App {
             Shortcut::NewTab => host.new_tab(session, block),
             Shortcut::SplitRight => host.split(session, block, Split::Right),
             Shortcut::SplitDown => host.split(session, block, Split::Down),
-            Shortcut::Agents | Shortcut::FontBigger | Shortcut::FontSmaller | Shortcut::FontReset => {}
+            Shortcut::Agents
+            | Shortcut::FontBigger
+            | Shortcut::FontSmaller
+            | Shortcut::FontReset
+            | Shortcut::Sessions
+            | Shortcut::NewSession
+            | Shortcut::Session(_) => {}
         }
         Task::none()
+    }
+
+    fn rows(&self) -> Vec<ui::BoxRow<'_>> {
+        self.configs().map(|config| ui::BoxRow { now: self.snapshot(&config.id), config }).collect()
+    }
+
+    fn menu(&self, filter: &str) -> switcher::Menu<'_> {
+        switcher::Menu::new(&self.rows(), self.current.as_deref(), filter)
+    }
+
+    fn pick(&mut self, pick: Option<switcher::Pick>) -> Task<Message> {
+        let Some(pick) = pick else { return Task::none() };
+        self.switcher = None;
+        match pick {
+            switcher::Pick::Open { id, session } => self.update(Message::OpenSession(id, session)),
+            switcher::Pick::Create { id, label } => {
+                if let Some(host) = self.boxes.host(&id) {
+                    host.new_session(label.as_deref());
+                }
+                let shown = self.show_box(&id);
+                Task::batch([shown, self.refresh()])
+            }
+        }
+    }
+
+    fn remember(&mut self) {
+        let Some(now) = self.here().and_then(|(c, s)| Some((c.endpoint.clone(), s.session.clone()?))) else {
+            return;
+        };
+        if self.last.as_ref() == Some(&now) {
+            return;
+        }
+        if let Some(settings) = &self.settings
+            && let Err(error) = cosmic::cosmic_config::ConfigSet::set(settings, LAST_SESSION_KEY, &now)
+        {
+            eprintln!("could not save the last session: {error}");
+        }
+        self.last = Some(now);
     }
 }
 
@@ -602,22 +671,33 @@ impl Application for App {
             });
             (boxes, Vec::new())
         };
+        let settings = (!args.demo)
+            .then(|| cosmic::cosmic_config::Config::new(Self::APP_ID, SETTINGS_VERSION).ok())
+            .flatten();
+        let last = settings
+            .as_ref()
+            .and_then(|s| cosmic::cosmic_config::ConfigGet::get::<(String, String)>(s, LAST_SESSION_KEY).ok());
         let first = boxes.configs().first().map(|c| c.id.clone());
+        let left_off = last.as_ref().and_then(|(endpoint, session)| {
+            Some((boxes.iter().find(|c| &c.endpoint == endpoint)?.id.clone(), session.clone()))
+        });
+        let (current, session) = match (args.session.clone(), left_off) {
+            (Some(asked), _) => (first, Some(asked)),
+            (None, Some((id, session))) => (Some(id), Some(session)),
+            (None, None) => (first, None),
+        };
         if !args.demo {
-            if let Some(id) = first.as_deref().filter(|_| args.session.is_some()) {
-                boxes.connect(id, args.session.clone());
+            if let (Some(id), Some(session)) = (current.as_deref(), session) {
+                boxes.connect(id, Some(session));
             }
             boxes.connect_on_start();
-            for c in boxes.configs().iter().skip(1) {
+            for c in boxes.configs().iter().filter(|c| Some(&c.id) != current.as_ref()) {
                 if let Some(host) = boxes.host(&c.id) {
                     host.set_visible(false);
                 }
             }
         }
         grid::load_fonts();
-        let settings = (!args.demo)
-            .then(|| cosmic::cosmic_config::Config::new(Self::APP_ID, SETTINGS_VERSION).ok())
-            .flatten();
         let contrast = settings
             .as_ref()
             .and_then(|s| cosmic::cosmic_config::ConfigGet::get::<f32>(s, CONTRAST_KEY).ok())
@@ -634,7 +714,7 @@ impl Application for App {
             nav: nav_bar::Model::default(),
             boxes,
             now,
-            current: first,
+            current,
             dialog: None,
             problem,
             cache,
@@ -646,6 +726,8 @@ impl Application for App {
             closing: Vec::new(),
             closing_panes: Vec::new(),
             menu_pane: None,
+            switcher: None,
+            last,
             primary: None,
             copy_problem: None,
             started: Instant::now(),
@@ -683,11 +765,7 @@ impl Application for App {
         if !self.core.nav_bar_active() {
             return None;
         }
-        let rows = self
-            .configs()
-            .map(|config| ui::BoxRow { now: self.snapshot(&config.id), config })
-            .collect();
-        Some(ui::sidebar(rows, self.current.as_deref()).map(cosmic::Action::App))
+        Some(ui::sidebar(self.rows(), self.current.as_deref()).map(cosmic::Action::App))
     }
 
     // In the start slot: text in libcosmic's centre slot, which is laid out twice, isn't drawn.
@@ -698,17 +776,20 @@ impl Application for App {
             reset: self.font_size != self.args.font_size,
             contrast: self.contrast,
         });
-        let Some((config, now)) = self.here() else { return vec![view] };
-        let session = now.sessions.iter().find(|s| Some(&s.id) == now.session.as_ref());
-        let mut out = vec![
-            view,
-            widget::space::horizontal().width(8).into(),
-            ui::monogram(config),
-            widget::space::horizontal().width(4).into(),
-            ui::place(session.map(|s| s.label.as_str()), &config.label),
-        ];
+        // Render the switcher even when disconnected so the user can switch away.
+        let Some(config) = self.current.as_deref().and_then(|id| self.boxes.config(id)) else { return vec![view] };
+        let now = self.here().map(|(_, s)| s);
+        let session = now.and_then(|now| now.sessions.iter().find(|s| Some(&s.id) == now.session.as_ref()));
+        let button = ui::switcher_button(config, session.map(|s| s.label.as_str()), self.switcher.is_some());
+        let mut place = widget::popover(button)
+            .position(widget::popover::Position::Bottom)
+            .on_close(Message::CloseSwitcher);
+        if let Some(filter) = &self.switcher {
+            place = place.popup(ui::switcher(self.menu(filter), filter));
+        }
+        let mut out = vec![view, widget::space::horizontal().width(8).into(), place.into()];
         // Tabs live in the title bar, as pills, whether or not the sidebar is open.
-        if !now.tabs.is_empty() {
+        if let Some(now) = now.filter(|now| !now.tabs.is_empty()) {
             out.push(widget::space::horizontal().width(12).into());
             out.push(ui::tabs(
                 (now.tabs.iter())
@@ -1016,6 +1097,7 @@ impl Application for App {
 
     fn on_escape(&mut self) -> Task<Message> {
         self.dialog = None;
+        self.switcher = None;
         Task::none()
     }
 
@@ -1041,9 +1123,21 @@ impl Application for App {
         if !self.args.demo {
             all.push(Subscription::run(sleep::resumes).map(|()| Message::Resumed));
         }
-        all.push(cosmic::iced::event::listen_with(|event, _, _| match event {
-            cosmic::iced::Event::Window(cosmic::iced::window::Event::Rescaled(f)) => Some(Message::Scale(f)),
-            _ => None,
+        all.push(cosmic::iced::event::listen_with(|event, status, _| {
+            use cosmic::iced::{Event, event::Status, keyboard};
+            match event {
+                Event::Window(cosmic::iced::window::Event::Rescaled(f)) => Some(Message::Scale(f)),
+                Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) => {
+                    Some(Message::CloseSwitcher)
+                }
+                // Handle app shortcuts when no terminal consumed the key.
+                Event::Keyboard(keyboard::Event::KeyPressed { physical_key, modifiers, repeat: false, .. })
+                    if status == Status::Ignored =>
+                {
+                    grid::shortcut(&physical_key, modifiers).map(Message::Key)
+                }
+                _ => None,
+            }
         }));
         if self.args.stress {
             all.push(cosmic::iced::time::every(Duration::from_millis(16)).map(|_| Message::DemoTick));
@@ -1069,6 +1163,7 @@ impl Application for App {
                 if self.current.as_ref() == Some(&id) {
                     let panes = &self.now[at].1.panes;
                     self.cache.retain(|block| panes.iter().any(|p| p.block == block));
+                    self.remember();
                     let primary = self.offer_primary();
                     return Task::batch([self.retitle(), primary]);
                 }
@@ -1352,6 +1447,7 @@ impl Application for App {
                 self.core.window.show_context = !self.core.window.show_context;
             }
             Message::AddBox => {
+                self.switcher = None;
                 self.dialog = Some(Dialog::Add {
                     label: String::new(),
                     address: String::new(),
@@ -1556,13 +1652,29 @@ impl Application for App {
                 }
             }
             Message::LocalServer(Err(why)) => self.problem = Some(why),
-            Message::NewSession(id) => {
-                if let Some(host) = self.boxes.host(&id) {
-                    host.new_session();
+            Message::NewSession(id) => return self.pick(Some(switcher::Pick::Create { id, label: None })),
+            Message::ToggleSwitcher => {
+                let shown = self.current.as_deref().and_then(|id| self.boxes.config(id)).is_some();
+                if self.switcher.take().is_none() && self.dialog.is_none() && shown {
+                    self.switcher = Some(String::new());
+                    return widget::text_input::focus(switcher_filter());
                 }
-                let shown = self.show_box(&id);
-                return Task::batch([shown, self.refresh()]);
             }
+            Message::CloseSwitcher => self.switcher = None,
+            Message::FocusSwitcher => return widget::text_input::focus(switcher_filter()),
+            Message::SwitcherFilter(text) => {
+                if let Some(filter) = &mut self.switcher {
+                    *filter = text;
+                }
+            }
+            Message::SwitcherEnter => {
+                let pick = self.switcher.as_deref().and_then(|f| self.menu(f).enter());
+                return self.pick(pick);
+            }
+            Message::Pick(pick) => return self.pick(Some(pick)),
+            // Let active dialogs handle their own keyboard input.
+            Message::Key(shortcut) if self.dialog.is_none() => return self.shortcut(shortcut),
+            Message::Key(_) => {}
             Message::EditBox(id) => {
                 self.dialog = self.boxes.config(&id).map(|c| Dialog::Add {
                     label: c.label.clone(),
@@ -1791,7 +1903,8 @@ impl Application for App {
                 let new = widget::button::suggested("New session").on_press(Message::NewSession(config.id.clone()));
                 (format!("No shells open on {}", config.label), vec![new.into()])
             } else if now.connected {
-                (format!("No session open on {}", config.label), Vec::new())
+                let new = widget::button::standard("New session").on_press(Message::NewSession(config.id.clone()));
+                (format!("No session open on {}", config.label), vec![new.into()])
             } else {
                 (
                     format!("Not connected to {}", config.label),
@@ -1823,8 +1936,10 @@ impl Application for App {
             };
             let body = if config.is_local() && now.sessions.is_empty() {
                 "Shells run in this app and end when it closes."
+            } else if now.connected && now.sessions.is_empty() {
+                "It has no sessions yet."
             } else if now.connected {
-                "Choose one in the sidebar."
+                "Choose one in the sidebar or the session menu (Ctrl+Shift+K)."
             } else if now.problem == Some(Problem::ChangedHostKey) {
                 "Its host key changed since this computer trusted it. That happens when a machine is reinstalled, and also when something is in the way, so it is never accepted from here. Check with whoever runs it; if the change is expected, remove the old key in a terminal with ssh-keygen -R and the box's name, then try again."
             } else if let Some(Problem::NoServer { start: false, install: false }) = now.problem {
@@ -1845,7 +1960,7 @@ impl Application for App {
             .map(|(_, block, _)| block.clone())
             .collect();
         let tab = Tab {
-            keyboard: self.dialog.is_none() && !closing,
+            keyboard: self.dialog.is_none() && self.switcher.is_none() && !closing,
             closing,
             closing_panes,
             panes: now.tab_panes,

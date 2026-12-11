@@ -420,6 +420,33 @@ fn sessions(host: &Host, session: &str) -> Check {
     Ok(())
 }
 
+/// Verify creating a named session selects it, then close it by ID.
+fn created(mac: &HostConnection, endpoint: &str, label: &str) -> Check {
+    let host = Host::connect(endpoint.to_owned(), None);
+    until("the box to connect", 20, || host.snapshot().connected.then_some(()))?;
+    host.new_session(Some(label));
+    let id = until("the new session", 20, || {
+        host.snapshot().sessions.iter().find(|s| s.label == label).map(|s| s.id.clone())
+    })?;
+    let shown = until("the new session to be shown", 20, || {
+        (host.snapshot().session.as_deref() == Some(id.as_str())).then_some(())
+    });
+    let _ = mac.commands.send(HostCommand::Close {
+        kind: HumanClose::Session,
+        payload: serde_json::json!({"session_id": id}),
+        epoch: None,
+        undo_for_secs: None,
+    });
+    let removed = until("the new session to be removed", 20, || {
+        (!host.snapshot().sessions.iter().any(|s| s.id == id)).then_some(())
+    });
+    shown?;
+    pass("a session created from here appears with its name and is shown");
+    removed?;
+    pass("and is removed again");
+    Ok(())
+}
+
 fn main() {
     let endpoint = std::env::args().nth(1).expect("usage: live ENDPOINT");
     rex_backend::init();
@@ -467,7 +494,7 @@ fn main() {
             (m.selected.as_ref() == Some(&session)).then(|| m.focused().map(str::to_owned)).flatten()
         })?;
         let _ = mac.commands.send(HostCommand::Claim { session: session.clone(), blocks: vec![block.clone()], mode: OwnMode::Take });
-        let host = Host::connect(endpoint, Some(session.clone()));
+        let host = Host::connect(endpoint.clone(), Some(session.clone()));
         // `live ENDPOINT hold SECONDS`: keep the session for a look with the app instead.
         if let Some(seconds) = std::env::args().nth(3).and_then(|s| s.parse().ok()) {
             until("the pane to go live", 30, || {
@@ -480,6 +507,7 @@ fn main() {
         }
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| checks(&mac, &host, &block, &session)))
             .unwrap_or_else(|_| Err("a check panicked".into()))
+            .and_then(|()| created(&mac, &endpoint, &format!("{label}-new")))
     })();
     // Exactly the session this run created, by ID.
     let _ = mac.commands.send(HostCommand::Close {

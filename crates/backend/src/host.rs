@@ -17,6 +17,7 @@ use std::{
 
 /// Further down than any scrollback, so the view returns to the live screen.
 const TO_BOTTOM: isize = 1 << 30;
+const SESSION_LABEL_MAX: usize = 64;
 
 /// A coalescing "something changed" signal, and an identity that changes when it is replaced.
 #[derive(Clone)]
@@ -164,11 +165,12 @@ impl Host {
             Kind::Local(_) => None,
         }
     }
-    /// A new session with one shell. Only on this computer; a Rex server's sessions are made
-    /// elsewhere.
-    pub fn new_session(&self) {
-        if let Kind::Local(h) = &self.0 {
-            h.new_session();
+    /// Create a new session with a single shell, using `label` if provided or a generated name. Sent once, never retried.
+    pub fn new_session(&self, label: Option<&str>) {
+        let label = label.map(|l| crate::plain(l.trim(), SESSION_LABEL_MAX)).filter(|l| !l.is_empty());
+        match &self.0 {
+            Kind::Rex(h) => h.send(HostCommand::CreateSession { label, shell: None }),
+            Kind::Local(h) => h.new_session(label.as_deref()),
         }
     }
     /// A new session running `program` (its argv), named `label`. Only on this computer.
@@ -833,6 +835,25 @@ mod tests {
             .collect();
         assert_eq!(given, [json!({"session_id": "session:a", "block_ids": ["block:1"]})]);
         assert!(typed.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_new_session_is_asked_for_once_with_a_clean_name_or_none() {
+        let (remote, sent, _typed) = intercepted(None, true);
+        let host = Host(Kind::Rex(remote));
+        host.new_session(Some("  deploy\u{7}\u{202e} "));
+        host.new_session(Some(" \t "));
+        host.new_session(None);
+        host.new_session(Some(&"x".repeat(100)));
+        let asked: Vec<Option<String>> = sent
+            .try_iter()
+            .map(|c| match c {
+                HostCommand::CreateSession { label, shell: None } => label,
+                _ => panic!("unexpected command"),
+            })
+            .collect();
+        let long = format!("{}…", "x".repeat(SESSION_LABEL_MAX));
+        assert_eq!(asked, [Some("deploy".to_owned()), None, None, Some(long)]);
     }
 
     #[test]
