@@ -30,7 +30,9 @@ pub use setup::{
     HostKey, Problem, Started, install_program, scan_host_key, start_local_server, start_preview, start_server, trust_host_key,
 };
 pub use tailnet::{TailnetMachine, tailnet};
-pub use model::{Agent, AgentState, PaneLink, PaneView, Session, Size, Snapshot, Tab, WaitingFor, plain};
+pub use model::{
+    Agent, AgentState, Compatibility, PaneLink, PaneView, ServerView, Session, Size, Snapshot, Tab, WaitingFor, plain,
+};
 
 /// Call once before anything else.
 pub fn init() {

@@ -90,7 +90,7 @@ Three concepts carry the whole design:
 The word "box" is the operator's; "host" stays an internal term.
 
 ### 6.1 Sidebar: boxes and sessions
-Built as View → Toolbar layout, saved in cosmic-config (`toolbar_layout`: `above` or `left`). **Above** is the default: no sidebar and no nav toggle. Boxes and sessions live in the session menu (12), whose box headings carry the link badge and new session, SSH key, and edit buttons, while right-clicking the title-bar session button renames, moves, or closes the active session. **Left** shows the sidebar below and hides the session button, though Ctrl+Shift+K still opens the menu from the same spot. Right and Below are not offered since libcosmic only supports a left sidebar.
+Built as Toolbar layout on the Interface page (View → Interface…), saved in cosmic-config (`toolbar_layout`: `above` or `left`). **Above** is the default: no sidebar and no nav toggle. Boxes and sessions live in the session menu (12), whose box headings carry the link badge and a new session button (keys, addresses, and order live on the Remote Hosts page), while right-clicking the title-bar session button renames, moves, or closes the active session. **Left** shows the sidebar below and hides the session button, though Ctrl+Shift+K still opens the menu from the same spot. Right and Below are not offered since libcosmic only supports a left sidebar.
 - Order is spatial memory: boxes in operator order (drag to reorder), sessions in server order. **Nothing is re-sorted by status**; urgency lives in shapes and in the inbox.
 - Box row: monogram chip, label, link state (shape and word when not online; quiet when online). Collapsible; a collapsed box shows its worst session shape and a count.
 - Session row: status shape for its worst pane, label, count when more than one pane needs attention. The session with keyboard focus has the accent selection pill.
@@ -165,7 +165,7 @@ libcosmic sets `is_condensed` when width is under (280 + 8 + 360) × scale and t
 - Under 420 px the window controls stay, the overflow menu absorbs everything but the monogram and the chip.
 
 ### 7.4 Header bar
-`header_start`: nav toggle (libcosmic, Left layout only), View menu, and the session button (monogram, session, box, ▾, Above layout only), which opens the session menu (12) and whose right-click menu acts on the active session. `header_end`: attention chip, overflow menu (New tab, Split, New session…, Reconnect box, Settings). No toolbar of icons: commands live in the switcher.
+`header_start`: nav toggle (libcosmic, Left layout only), View menu (text size and settings pages in the right-hand context drawer), and the session button (monogram, session, box, ▾, Above layout only), which opens the session menu (12) and whose right-click menu acts on the active session. `header_end`: attention chip, overflow menu (New tab, Split, New session…, Reconnect box, Settings). No toolbar of icons: commands live in the switcher.
 
 ## 8. Box identity
 
@@ -260,7 +260,7 @@ A pane has one size, the owner's. The size chip in every pane header states it:
 
 ## 12. Session menu and quick switcher
 
-Built: the title-bar session menu. Clicking the session button (or pressing Ctrl+Shift+K) opens a non-modal `popover` (`Position::Bottom`, 380 px wide) containing a `search_input` ("Filter or create…"), each box in sidebar order with a "+" button (or "Not connected"), its sessions (✓ on the active one, Ctrl+Shift+1…9 on the first nine), a "Create \"name\" on box" action when the typed name is unused, "New Session" (Ctrl+Shift+N), and "Add Remote Host…". Filtering matches session or box names while preserving slot numbers. Enter opens the first online match or creates a session with the typed name on the active box. Escape or clicking outside closes the menu, and no keystrokes reach a terminal while it is open. Selection starts on the first match or Create row while filtering (otherwise the active session), and ↑/↓ or Ctrl+J/Ctrl+K step through openable sessions and action rows, clamping at the ends. Each box heading shows its monogram and link badge, opens the box's page on click, and provides buttons for new session, SSH key (for SSH boxes), and edit. The last active box and session are persisted in cosmic-config and reopened on launch (`--session` takes precedence).
+Built: the title-bar session menu. Clicking the session button (or pressing Ctrl+Shift+K) opens a non-modal `popover` (`Position::Bottom`, 380 px wide) containing a `search_input` ("Filter or create…"), each box in sidebar order with a "+" button (or "Not connected"), its sessions (✓ on the active one, Ctrl+Shift+1…9 on the first nine), a "Create \"name\" on box" action when the typed name is unused, "New Session" (Ctrl+Shift+N), and "Add Remote Host…". Filtering matches session or box names while preserving slot numbers. Enter opens the first online match or creates a session with the typed name on the active box. Escape or clicking outside closes the menu, and no keystrokes reach a terminal while it is open. Selection starts on the first match or Create row while filtering (otherwise the active session), and ↑/↓ or Ctrl+J/Ctrl+K step through openable sessions and action rows, clamping at the ends. Each box heading shows its monogram and link badge, opens the box's page on click, and has a new session button (SSH keys and editing live on the Remote Hosts page). The last active box and session are persisted in cosmic-config and reopened on launch (`--session` takes precedence).
 
 Planned (item 5): the rest of the quick switcher below.
 
@@ -372,7 +372,7 @@ Programs using the kitty keyboard protocol can see Ctrl+Shift chords; all bindin
 - **Reduced motion**: no reduced-motion token was found in libcosmic at this revision [V by search]; provide an app setting and honour the desktop portal value if one exists [U]. When on: all durations zero, no pulse.
 - **Screen reader**: enable libcosmic's `a11y` feature (off in `crates/cosmic/Cargo.toml` today because default features are disabled [V]). Buttons take `.name()` and `.description()` [V]. Names are composed by the client: "studio, api-refactor, tests: approval request, waiting 4 minutes". Program text is read after the word "says". New blocked items should be announced once; whether libcosmic exposes a live region is [U]. The terminal grid has no accessible text yet; this is a known gap, stated in Settings.
 - **Targets**: at least 32 px high for pointer targets, 40 px in the sidebar and inbox; the size chip and close buttons included.
-- **Text**: chrome follows the desktop font and scale. Terminal font size is its own setting (Ctrl+= / Ctrl+-, as cosmic-term [V]).
+- **Text**: chrome follows the desktop font and scale. The terminal font and size are their own settings on the Terminal page (View → Terminal…): the font starts as COSMIC's monospace font, and Ctrl+= / Ctrl+- zoom for one run, as cosmic-term [V].
 
 ## 18. Notifications and applet
 

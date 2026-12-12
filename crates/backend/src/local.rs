@@ -399,6 +399,7 @@ impl Local {
                 })
                 .collect(),
             agents: Vec::new(),
+            server: None,
         }
     }
 

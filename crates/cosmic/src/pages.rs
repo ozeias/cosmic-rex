@@ -1,0 +1,285 @@
+//! Settings pages and inbox rendered in the right-hand context drawer.
+use crate::{
+    Message,
+    contrast::Contrast,
+    grid,
+    ui::{self, Toolbar, ViewCommand},
+};
+use cosmic::{
+    Element,
+    iced::{Alignment, Length},
+    widget::{self, settings},
+};
+use rex_backend::{BoxConfig, Compatibility, Snapshot};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Page {
+    #[default]
+    Inbox,
+    Server,
+    Hosts,
+    Interface,
+    Terminal,
+    Shortcuts,
+}
+
+impl Page {
+    pub const SETTINGS: [Self; 5] = [Self::Server, Self::Hosts, Self::Interface, Self::Terminal, Self::Shortcuts];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Inbox => "Inbox",
+            Self::Server => "Server",
+            Self::Hosts => "Remote Hosts",
+            Self::Interface => "Interface",
+            Self::Terminal => "Terminal",
+            Self::Shortcuts => "Keyboard shortcuts",
+        }
+    }
+
+    pub fn menu_label(self) -> &'static str {
+        match self {
+            Self::Inbox => "Inbox…",
+            Self::Server => "Server…",
+            Self::Hosts => "Remote Hosts…",
+            Self::Interface => "Interface…",
+            Self::Terminal => "Terminal…",
+            Self::Shortcuts => "Keyboard shortcuts…",
+        }
+    }
+}
+
+fn page<'a>(sections: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+    settings::view_column(sections).into()
+}
+
+fn words<'a>(text: impl Into<std::borrow::Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    widget::text::body(text).into()
+}
+
+pub struct TerminalPage<'a> {
+    /// `"Default (<family>)"` at index 0, followed by installed families.
+    pub fonts: &'a [String],
+    pub font: usize,
+    pub missing: Option<&'a str>,
+    pub all_fonts: bool,
+    pub size: f32,
+    pub sizes: (f32, f32),
+    pub contrast: Contrast,
+}
+
+pub fn terminal(p: TerminalPage<'_>) -> Element<'_, Message> {
+    let mut font = settings::item::builder("Font");
+    if let Some(name) = p.missing {
+        font = font.description(format!("{name} isn't installed, so the default font is used."));
+    }
+    let size = if p.size.fract() == 0.0 { format!("{:.0} px", p.size) } else { format!("{:.1} px", p.size) };
+    let typography = settings::section()
+        .title("Typography")
+        .add(font.control(widget::dropdown(p.fonts, Some(p.font), Message::Font)))
+        .add(
+            settings::item::builder("Show all installed fonts")
+                .description("Fonts that aren't monospaced may not line up in a terminal.")
+                .toggler(p.all_fonts, Message::AllFonts),
+        )
+        .add(
+            settings::item::builder("Font size")
+                .description("Larger and Smaller text in the View menu change it for this run only.")
+                .control(widget::spin_button(size, p.size, 1.0, p.sizes.0, p.sizes.1, Message::FontSize)),
+        );
+    let contrast = Contrast::ALL.iter().position(|c| *c == p.contrast);
+    let colors = settings::section().title("Colors").add(
+        settings::item::builder("Improve text contrast")
+            .description("Text too close to its background's colour moves toward black or white until it reaches this ratio.")
+            .control(widget::dropdown(&Contrast::LABELS[..], contrast, |i| {
+                Message::View(ViewCommand::Contrast(Contrast::ALL[i]))
+            })),
+    );
+    page(vec![typography.into(), colors.into()])
+}
+
+pub fn interface<'a>(toolbar: Toolbar, vim: bool) -> Element<'a, Message> {
+    let layout = Toolbar::ALL.iter().position(|t| *t == toolbar);
+    let toolbar = settings::section().title("Toolbar").add(
+        settings::item::builder("Toolbar layout")
+            .description("Above puts the session menu in the title bar. Left shows the sidebar instead.")
+            .control(widget::dropdown(&Toolbar::LABELS[..], layout, |i| Message::View(ViewCommand::Toolbar(Toolbar::ALL[i])))),
+    );
+    let keyboard = settings::section().title("Keyboard").add(
+        settings::item::builder("Vim motions in list search fields")
+            .description("Ctrl+J and Ctrl+K move the highlight in the session menu.")
+            .toggler(vim, Message::Vim),
+    );
+    page(vec![toolbar.into(), keyboard.into()])
+}
+
+pub fn hosts(rows: Vec<ui::BoxRow<'_>>) -> Element<'_, Message> {
+    let small = |icon: &'static str, tip: &'static str, on: Option<Message>| {
+        widget::button::icon(widget::icon::from_name(icon).symbolic(true)).extra_small().tooltip(tip).on_press_maybe(on)
+    };
+    // Keep This Computer pinned at index 0.
+    let first = usize::from(rows.first().is_some_and(|r| r.config.is_this_computer()));
+    let count = rows.len();
+    let mut list = settings::section().title("Hosts");
+    for (i, row) in rows.into_iter().enumerate() {
+        let config = row.config;
+        let movable = !config.is_this_computer();
+        let id = || config.id.clone();
+        let state = row.badge().unwrap_or("Connected");
+        let name = widget::column::with_capacity(2)
+            .push(widget::text::body(config.label.as_str()))
+            .push(widget::text::caption(format!("{} · {state}", config.endpoint)));
+        let head = widget::row::with_capacity(4)
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .push(ui::monogram(config))
+            .push(widget::container(name).width(Length::Fill))
+            .push(small("go-up-symbolic", "Move up", (movable && i > first).then(|| Message::MoveBox(id(), i - 1))))
+            .push(small("go-down-symbolic", "Move down", (movable && i + 1 < count).then(|| Message::MoveBox(id(), i + 1))));
+        let connect = match row.now {
+            Some(now) if now.connected => widget::button::text("Disconnect").on_press(Message::Disconnect(id())),
+            Some(_) => widget::button::text("Try again").on_press(Message::Connect(id())),
+            None => widget::button::text("Connect").on_press(Message::Connect(id())),
+        };
+        let actions = widget::row::with_capacity(4)
+            .spacing(4)
+            .push(widget::button::text("Edit…").on_press(Message::EditBox(id())))
+            .push_maybe(config.is_ssh().then(|| widget::button::text("SSH key…").on_press(Message::KeySheet(id()))))
+            .push(connect)
+            .push_maybe(movable.then(|| widget::button::text("Remove…").on_press(Message::AskRemove(id()))));
+        list = list.add(widget::column::with_capacity(2).spacing(4).push(head).push(widget::container(actions).padding([0, 0, 0, 36])));
+    }
+    let add = widget::button::standard("Add Remote Host…").on_press(Message::AddBox);
+    let note = widget::text::caption(
+        "Sessions stay on their host. Removing a host only takes it off this list and changes nothing on the machine.",
+    );
+    page(vec![list.into(), widget::column::with_capacity(2).spacing(8).push(add).push(note).into()])
+}
+
+pub fn server<'a>(config: Option<&'a BoxConfig>, now: Option<&'a Snapshot>, unix_now: u64) -> Element<'a, Message> {
+    let Some(config) = config else {
+        return page(vec![words("This computer's Rex server isn't in the list in this run.")]);
+    };
+    let id = || config.id.clone();
+    let status = |text: String, button: Option<Element<'a, Message>>| {
+        let mut row = widget::row::with_capacity(2).spacing(8).align_y(Alignment::Center).push(words(text));
+        if let Some(button) = button {
+            row = row.push(button);
+        }
+        settings::item("Status", row)
+    };
+    let Some(now) = now.filter(|n| n.connected) else {
+        let (text, button) = match now {
+            None => ("Disconnected", "Connect"),
+            Some(_) => ("Not answering", "Try again"),
+        };
+        let mut section = settings::section()
+            .title("Rex Server")
+            .add(status(text.into(), Some(widget::button::standard(button).on_press(Message::Connect(id())).into())));
+        if let Some(said) = now.map(|n| n.status.as_str()).filter(|s| !s.is_empty()) {
+            section = section.add(widget::text::caption(said));
+        }
+        return page(vec![section.into()]);
+    };
+    let Some(server) = &now.server else {
+        return page(vec![settings::section().title("Rex Server").add(status("Running".into(), None)).into()]);
+    };
+    let running = server
+        .started
+        .map_or_else(|| "Running".to_owned(), |at| format!("Running for {}", running_for(unix_now.saturating_sub(at))));
+    let mut rex = settings::section().title("Rex Server").add(status(running, None));
+    if let Some(n) = server.sessions {
+        rex = rex.add(settings::item("Sessions", words(n.to_string())));
+    }
+    let mut version = settings::section()
+        .title("Server Version")
+        .add(settings::item("Installed", words(server.version.as_deref().unwrap_or("Not reported"))));
+    if let Some(fit) = server.compatibility() {
+        version = version.add(settings::item("With this app", words(compatibility(fit))));
+    }
+    if let Some(api) = server.api {
+        let said = server.revisions.map_or_else(|| api.to_string(), |(min, max)| format!("{api} (server supports {min}–{max})"));
+        version = version.add(settings::item("API revision", words(said)));
+    }
+    let mut sections = vec![rex.into(), version.into()];
+    if let Some(address) = &server.address {
+        let copy = widget::button::icon(widget::icon::from_name("edit-copy-symbolic").symbolic(true))
+            .tooltip("Copy")
+            .on_press(Message::Copy(address.clone()));
+        let item = settings::item::builder("Address").description(address.as_str()).control(copy);
+        sections.push(settings::section().title("Local API").add(item).into());
+    }
+    if let Some(state) = &server.tailscale {
+        let words = tailscale(state, server.tailnet_name.as_deref());
+        sections.push(settings::section().title("Tailscale").add(settings::item("Built-in Tailscale", widget::text::body(words))).into());
+    }
+    page(sections)
+}
+
+fn running_for(seconds: u64) -> String {
+    let (days, hours, minutes) = (seconds / 86_400, seconds / 3600 % 24, seconds / 60 % 60);
+    match (days, hours, minutes) {
+        (0, 0, 0) => "less than a minute".to_owned(),
+        (0, 0, m) => format!("{m}m"),
+        (0, h, m) => format!("{h}h {m}m"),
+        (d, h, _) => format!("{d}d {h}h"),
+    }
+}
+
+fn compatibility(fit: Compatibility) -> String {
+    match fit {
+        Compatibility::Full => "Fully compatible".to_owned(),
+        Compatibility::Newer(n) => format!("Newer than this app (requires API revision {n}). Update cosmic-rex."),
+    }
+}
+
+/// Format built-in Tailscale state (unknown future states default to "Starting" per Rex API).
+fn tailscale(state: &str, name: Option<&str>) -> String {
+    match (state, name) {
+        ("disabled", _) => "Off".to_owned(),
+        ("running", Some(name)) => format!("On, as {name}"),
+        ("running", None) => "On".to_owned(),
+        ("needs_login", _) => "Needs you to sign in".to_owned(),
+        ("needs_machine_approval", _) => "Waiting for a tailnet admin to approve this device".to_owned(),
+        _ => "Starting".to_owned(),
+    }
+}
+
+pub fn shortcuts<'a>() -> Element<'a, Message> {
+    let mut sections: Vec<Element<'a, Message>> = Vec::new();
+    let mut rows = grid::KEY_ROWS.iter().peekable();
+    while let Some(first) = rows.next() {
+        let mut section = settings::section().title(first.group).add(settings::item(first.label, words(first.keys())));
+        while let Some(row) = rows.next_if(|r| r.group == first.group) {
+            section = section.add(settings::item(row.label, words(row.keys())));
+        }
+        sections.push(section.into());
+    }
+    page(sections)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_server_page_says_how_long_and_in_what_state() {
+        assert_eq!(running_for(0), "less than a minute");
+        assert_eq!(running_for(59), "less than a minute");
+        assert_eq!(running_for(12 * 60 + 5), "12m");
+        assert_eq!(running_for(4 * 3600 + 5 * 60), "4h 5m");
+        assert_eq!(running_for(3 * 86_400 + 22 * 3600 + 59 * 60), "3d 22h");
+        assert_eq!(tailscale("disabled", Some("x")), "Off");
+        assert_eq!(tailscale("running", Some("box.tail1.ts.net")), "On, as box.tail1.ts.net");
+        assert_eq!(tailscale("something_new", None), "Starting", "unknown states read as starting");
+        assert_eq!(compatibility(Compatibility::Full), "Fully compatible");
+    }
+
+    #[test]
+    fn every_settings_page_has_a_menu_item_naming_it() {
+        for p in Page::SETTINGS {
+            assert_eq!(p.menu_label(), format!("{}…", p.title()));
+        }
+        assert!(!Page::SETTINGS.contains(&Page::Inbox), "the inbox has its own button");
+    }
+}

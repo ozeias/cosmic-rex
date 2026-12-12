@@ -129,6 +129,40 @@ pub fn load_fonts() {
     font_system().write().expect("font system").load_font(std::borrow::Cow::Borrowed(SYMBOLS));
 }
 
+/// Default monospace font family reported by the text engine.
+pub fn engine_font() -> String {
+    let mut fonts = font_system().write().expect("font system");
+    fonts.raw().db().family_name(&ct::Family::Monospace).to_owned()
+}
+
+pub fn installed(family: &str) -> bool {
+    let mut fonts = font_system().write().expect("font system");
+    fonts.raw().db().faces().any(|f| f.families.iter().any(|(name, _)| name == family))
+}
+
+/// Set the active monospace font family for terminal rendering. Call `Cache::reset()` afterwards.
+pub fn use_font(family: &str) {
+    font_system().write().expect("font system").raw().db_mut().set_monospace_family(family);
+}
+
+/// Installed font family names, optionally including non-monospace fonts.
+pub fn families(all: bool) -> Vec<String> {
+    let mut fonts = font_system().write().expect("font system");
+    let faces = fonts.raw().db().faces().map(|f| (f.families.first().map_or("", |(name, _)| name.as_str()), f.monospaced));
+    family_names(faces, all)
+}
+
+/// Deduplicated, sorted family names, excluding the bundled icon font.
+fn family_names<'a>(faces: impl Iterator<Item = (&'a str, bool)>, all: bool) -> Vec<String> {
+    let mut names: Vec<String> = faces
+        .filter(|(name, monospaced)| (all || *monospaced) && !name.trim().is_empty() && *name != SYMBOLS_FAMILY)
+        .map(|(name, _)| name.to_owned())
+        .collect();
+    names.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
+    names.dedup();
+    names
+}
+
 fn attrs() -> ct::Attrs<'static> {
     ct::Attrs::new().family(ct::Family::Monospace)
 }
@@ -161,6 +195,13 @@ impl Cache {
     /// Rows reshape at their next draw, since their hash takes the ratio in.
     pub fn set_contrast(&self, ratio: f32) {
         self.contrast.set(ratio);
+    }
+
+    /// Clear cached shaped text and metrics (call after changing the font).
+    pub fn reset(&self) {
+        self.panes.borrow_mut().clear();
+        self.guesses.borrow_mut().clear();
+        self.fits.borrow_mut().clear();
     }
 
     pub fn retain(&self, keep: impl Fn(&str) -> bool) {
@@ -1153,9 +1194,119 @@ pub(crate) fn shortcut(key: &keyboard::key::Physical, m: keyboard::Modifiers) ->
     })
 }
 
+pub(crate) struct KeyRow {
+    pub group: &'static str,
+    pub label: &'static str,
+    keys: Keys,
+}
+
+enum Keys {
+    /// Verified against [`shortcut`] by tests (Ctrl, plus Shift when true).
+    Press(Shortcut, keyboard::key::Code, bool),
+    /// Shortcuts handled only inside the session menu.
+    Menu(&'static str),
+}
+
+impl KeyRow {
+    pub fn keys(&self) -> String {
+        use keyboard::key::Code;
+        let (s, code, shift) = match self.keys {
+            Keys::Press(s, code, shift) => (s, code, shift),
+            Keys::Menu(keys) => return keys.to_owned(),
+        };
+        let key = match (s, code) {
+            (Shortcut::Number(_), _) => "1…9".to_owned(),
+            (_, Code::Equal) => "=".to_owned(),
+            (_, Code::Minus) => "-".to_owned(),
+            (_, Code::Digit0) => "0".to_owned(),
+            (_, other) => format!("{other:?}").trim_start_matches("Key").to_owned(),
+        };
+        format!("Ctrl+{}{key}", if shift { "Shift+" } else { "" })
+    }
+}
+
+/// Shortcut list for the Keyboard shortcuts page (tested against [`shortcut`]).
+pub(crate) const KEY_ROWS: &[KeyRow] = {
+    use keyboard::key::Code;
+    const fn row(group: &'static str, label: &'static str, s: Shortcut, code: Code, shift: bool) -> KeyRow {
+        KeyRow { group, label, keys: Keys::Press(s, code, shift) }
+    }
+    const fn menu(label: &'static str, keys: &'static str) -> KeyRow {
+        KeyRow { group: "In the session menu", label, keys: Keys::Menu(keys) }
+    }
+    &[
+        row("Terminal", "Copy", Shortcut::Copy, Code::KeyC, true),
+        row("Terminal", "Paste", Shortcut::Paste, Code::KeyV, true),
+        row("Terminal", "Larger text", Shortcut::FontBigger, Code::Equal, false),
+        row("Terminal", "Smaller text", Shortcut::FontSmaller, Code::Minus, false),
+        row("Terminal", "Default text size", Shortcut::FontReset, Code::Digit0, false),
+        row("Tabs and panes", "New tab", Shortcut::NewTab, Code::KeyT, true),
+        row("Tabs and panes", "Go to tab 1 to 9", Shortcut::Number(1), Code::Digit1, true),
+        row("Tabs and panes", "Split right", Shortcut::SplitRight, Code::KeyD, true),
+        row("Tabs and panes", "Split down", Shortcut::SplitDown, Code::KeyE, true),
+        row("Tabs and panes", "Zoom or restore pane", Shortcut::Zoom, Code::Enter, true),
+        row("Tabs and panes", "Close pane", Shortcut::ClosePane, Code::KeyW, true),
+        row("Tabs and panes", "Fit pane here", Shortcut::Fit, Code::KeyS, true),
+        row("Sessions", "Session menu", Shortcut::Sessions, Code::KeyK, true),
+        row("Sessions", "New session", Shortcut::NewSession, Code::KeyN, true),
+        row("Sessions", "Inbox", Shortcut::Agents, Code::KeyA, true),
+        menu("Open session 1 to 9", "Ctrl+Shift+1…9"),
+        menu("Move the highlight", "↑ ↓"),
+        menu("Move the highlight (Vim motions)", "Ctrl+K Ctrl+J"),
+        menu("Open or create the highlighted row", "Enter"),
+        menu("Close the menu", "Esc"),
+    ]
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shortcuts_page_names_every_shortcut_by_the_keys_that_press_it() {
+        use keyboard::key::Physical;
+        let mods = |shift| if shift { keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT } else { keyboard::Modifiers::CTRL };
+        let pressed = |row: &KeyRow| match row.keys {
+            Keys::Press(s, ..) => Some(s),
+            Keys::Menu(_) => None,
+        };
+        for row in KEY_ROWS {
+            if let Keys::Press(wanted, code, shift) = row.keys {
+                assert_eq!(shortcut(&Physical::Code(code), mods(shift)), Some(wanted), "{}", row.label);
+            }
+        }
+        let named = |label: &str| KEY_ROWS.iter().find(|r| r.label == label).unwrap().keys();
+        assert_eq!(named("Copy"), "Ctrl+Shift+C");
+        assert_eq!(named("Larger text"), "Ctrl+=");
+        assert_eq!(named("Go to tab 1 to 9"), "Ctrl+Shift+1…9");
+        assert_eq!(named("Zoom or restore pane"), "Ctrl+Shift+Enter");
+        assert_eq!(named("Move the highlight"), "↑ ↓");
+        let every = [
+            Shortcut::Copy, Shortcut::Paste, Shortcut::NewTab, Shortcut::SplitRight, Shortcut::SplitDown, Shortcut::Zoom,
+            Shortcut::ClosePane, Shortcut::Agents, Shortcut::Fit, Shortcut::FontBigger, Shortcut::FontSmaller,
+            Shortcut::FontReset, Shortcut::Number(1), Shortcut::NewSession, Shortcut::Sessions,
+        ];
+        for s in every {
+            // Exhaustive match ensures every Shortcut variant is checked here.
+            match s {
+                Shortcut::Copy | Shortcut::Paste | Shortcut::NewTab | Shortcut::SplitRight | Shortcut::SplitDown
+                | Shortcut::Zoom | Shortcut::ClosePane | Shortcut::Agents | Shortcut::Fit | Shortcut::FontBigger
+                | Shortcut::FontSmaller | Shortcut::FontReset | Shortcut::Number(_) | Shortcut::NewSession
+                | Shortcut::Sessions => {}
+            }
+            assert!(KEY_ROWS.iter().any(|r| pressed(r) == Some(s)), "{s:?} is not on the page");
+        }
+    }
+
+    #[test]
+    fn the_font_list_is_sorted_once_each_and_leaves_out_the_icon_font() {
+        let faces = [
+            ("Noto Sans Mono", true), ("berkeley Mono", true), ("Berkeley Mono", true), ("Berkeley Mono", false),
+            ("Noto Sans", false), (SYMBOLS_FAMILY, true), ("", true), ("Fira Code", true), ("Fira Code", true),
+        ];
+        assert_eq!(family_names(faces.into_iter(), false), ["Berkeley Mono", "berkeley Mono", "Fira Code", "Noto Sans Mono"]);
+        assert_eq!(family_names(faces.into_iter(), true), ["Berkeley Mono", "berkeley Mono", "Fira Code", "Noto Sans", "Noto Sans Mono"]);
+    }
 
     #[test]
     fn only_a_pane_that_showed_a_screen_is_called_paused() {

@@ -148,6 +148,102 @@ pub struct Snapshot {
     pub panes: Vec<PaneView>,
     /// Most urgent first.
     pub agents: Vec<Agent>,
+    /// Server metadata from `server.version` and `server.status` (None for local shells and demo).
+    pub server: Option<ServerView>,
+}
+
+/// Sanitized metadata reported by a Rex server. Fields may be None on older servers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServerView {
+    pub version: Option<String>,
+    /// Supported API revision range `(min, max)`.
+    pub revisions: Option<(u32, u32)>,
+    /// Negotiated API revision for this connection.
+    pub api: Option<u32>,
+    /// Server start time in Unix seconds.
+    pub started: Option<u64>,
+    pub sessions: Option<u64>,
+    pub address: Option<String>,
+    /// Built-in Tailscale state (e.g. `disabled`, `running`, `needs_login`).
+    pub tailscale: Option<String>,
+    pub tailnet_name: Option<String>,
+}
+
+/// Whether the server's minimum API revision is supported by this client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compatibility {
+    Full,
+    /// Server requires at least this API revision.
+    Newer(u32),
+}
+
+impl ServerView {
+    fn new(m: &HostModel) -> Option<Self> {
+        let info = &m.server_info;
+        let process = info.process.reported();
+        let text = |s: &Option<String>, max| s.as_deref().map(|s| plain(s, max).trim().to_owned()).filter(|s| !s.is_empty());
+        let view = Self {
+            version: text(&info.build.reported().and_then(|b| b.rex_version.clone()), 40),
+            revisions: info.api_revisions,
+            api: m.protocol.api_revision.filter(|_| m.connected),
+            started: process.and_then(|p| p.started_at.as_deref()).and_then(unix_seconds),
+            sessions: process.and_then(|p| p.session_count),
+            address: process.and_then(|p| text(&p.listeners.first().map(|l| l.endpoint.clone()), 300)),
+            tailscale: process.and_then(|p| text(&p.tailscale.as_ref().map(|t| t.state.clone()), 40)),
+            tailnet_name: process.and_then(|p| text(&p.tailscale.as_ref().and_then(|t| t.dns_name.clone()), 200)),
+        };
+        (view != Self::default()).then_some(view)
+    }
+
+    pub fn compatibility(&self) -> Option<Compatibility> {
+        let (min, _) = self.revisions?;
+        Some(if min > rex_rune::transport::API_REVISION { Compatibility::Newer(min) } else { Compatibility::Full })
+    }
+}
+
+/// Parse an RFC 3339 timestamp into Unix seconds (returns None if invalid or before 1970).
+fn unix_seconds(text: &str) -> Option<u64> {
+    let b = text.as_bytes();
+    let digits = |from: usize, len: usize| -> Option<i64> {
+        let part = b.get(from..from + len)?;
+        part.iter().all(u8::is_ascii_digit).then(|| part.iter().fold(0, |n, d| n * 10 + i64::from(d - b'0')))
+    };
+    let (year, month, day) = (digits(0, 4)?, digits(5, 2)?, digits(8, 2)?);
+    let (hour, minute, second) = (digits(11, 2)?, digits(14, 2)?, digits(17, 2)?);
+    let separated = b.get(4) == Some(&b'-') && b.get(7) == Some(&b'-') && matches!(b.get(10), Some(b'T' | b't' | b' '));
+    if !separated || b.get(13) != Some(&b':') || b.get(16) != Some(&b':') {
+        return None;
+    }
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let mut at = 19;
+    if b.get(at) == Some(&b'.') {
+        at += 1;
+        let start = at;
+        while b.get(at).is_some_and(u8::is_ascii_digit) {
+            at += 1;
+        }
+        if at == start {
+            return None;
+        }
+    }
+    let offset = match b.get(at) {
+        Some(b'Z' | b'z') if at + 1 == b.len() => 0,
+        Some(sign @ (b'+' | b'-')) if at + 6 == b.len() && b[at + 3] == b':' => {
+            let minutes = digits(at + 1, 2)? * 60 + digits(at + 4, 2)?;
+            if *sign == b'+' { minutes } else { -minutes }
+        }
+        _ => return None,
+    };
+    // Days from 1970-01-01 to the date (Howard Hinnant's days_from_civil).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + hour * 3600 + minute * 60 + second - offset * 60).ok()
 }
 
 impl Snapshot {
@@ -231,6 +327,7 @@ impl Snapshot {
                 })
                 .collect(),
             agents,
+            server: ServerView::new(m),
         }
     }
 }
@@ -408,6 +505,54 @@ fn hidden(c: char) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn server_times_are_read_as_rfc_3339_and_nothing_else() {
+        assert_eq!(unix_seconds("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(unix_seconds("2026-12-11T22:22:25.508038979Z"), Some(1_797_027_745));
+        assert_eq!(unix_seconds("2026-12-11T23:22:25+01:00"), Some(1_797_027_745), "an offset is taken off");
+        assert_eq!(unix_seconds("2024-02-29T12:00:00-03:30"), Some(1_709_220_600));
+        for bad in ["", "yesterday", "2026-12-11", "2026-13-01T00:00:00Z", "2026-12-11T22:22:25", "2026-12-11T22:22:25.Z",
+            "2026-12-11T22:22:25Zjunk", "1969-12-31T23:59:59Z", "2026-12-11T24:00:00Z", "２026-12-11T22:22:25Z"]
+        {
+            assert_eq!(unix_seconds(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_server_says_what_it_is_cleaned_and_how_it_meets_this_app() {
+        use rex_rune::connection::server_info::{Answer, Build, Process, ServerInfo};
+        let ours = rex_rune::transport::API_REVISION;
+        let mut m = HostModel::default();
+        assert_eq!(ServerView::new(&m), None, "nothing said yet");
+        m.server_info = ServerInfo {
+            api_revisions: Some((0, ours)),
+            build: Answer::Reported(Build { rex_version: Some(" 1.0.1\u{202e}\n".into()), ..Default::default() }),
+            process: Answer::Reported(Process {
+                started_at: Some("2026-12-11T22:22:25.5Z".into()),
+                session_count: Some(6),
+                listeners: vec![serde_json::from_value(json!({"endpoint": "unix:///run/rex.sock", "transport": "unix"})).unwrap()],
+                tailscale: Some(serde_json::from_value(json!({"state": "running", "dns_name": "box.tail1.ts.net", "allow_tailnet_members": false})).unwrap()),
+                ..Default::default()
+            }),
+            tailscale_stale: false,
+        };
+        assert_eq!(ServerView::new(&m).unwrap().api, None, "no revision is settled while disconnected");
+        m.connected = true;
+        m.protocol.api_revision = Some(ours);
+        let view = ServerView::new(&m).unwrap();
+        assert_eq!(view.api, Some(ours));
+        assert_eq!(view.version.as_deref(), Some("1.0.1"), "control and bidi characters are dropped");
+        assert_eq!((view.started, view.sessions), (Some(1_797_027_745), Some(6)));
+        assert_eq!(view.address.as_deref(), Some("unix:///run/rex.sock"));
+        assert_eq!((view.tailscale.as_deref(), view.tailnet_name.as_deref()), (Some("running"), Some("box.tail1.ts.net")));
+        assert_eq!(view.compatibility(), Some(Compatibility::Full));
+        let older = ServerView { revisions: Some((0, ours - 6)), ..view.clone() };
+        assert_eq!(older.compatibility(), Some(Compatibility::Full), "the core speaks older revisions too");
+        let newer = ServerView { revisions: Some((ours + 1, ours + 3)), ..view };
+        assert_eq!(newer.compatibility(), Some(Compatibility::Newer(ours + 1)));
+        assert_eq!(ServerView::default().compatibility(), None);
+    }
 
     /// Contract with the core: built from server JSON, so a core upgrade that changes parsing,
     /// layout or status handling fails here rather than in a frontend.

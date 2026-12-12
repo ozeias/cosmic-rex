@@ -4,11 +4,13 @@ mod claim;
 mod contrast;
 mod grid;
 mod keys;
+mod pages;
 mod reorder;
 mod sleep;
 mod switcher;
 mod ui;
 
+use cosmic::cosmic_config::{ConfigGet as _, ConfigSet as _};
 use cosmic::{
     Application, ApplicationExt as _, Core, Element,
     app::{Settings, Task, context_drawer},
@@ -33,11 +35,19 @@ const FONT_MIN: f32 = 6.0;
 const FONT_MAX: f32 = 72.0;
 const FONT_STEP: f32 = 1.0;
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
-/// View menu choices saved through cosmic-config, under the app's ID.
+const FONT_DEFAULT: f32 = 14.0;
+/// cosmic-config schema version and keys for persisted settings.
 const SETTINGS_VERSION: u64 = 1;
 const CONTRAST_KEY: &str = "minimum_contrast";
 const LAST_SESSION_KEY: &str = "last_session";
 const TOOLBAR_KEY: &str = "toolbar_layout";
+/// Saved font family (empty means COSMIC's default monospace font).
+const FONT_KEY: &str = "terminal_font";
+const FONT_SIZE_KEY: &str = "font_size";
+const ALL_FONTS_KEY: &str = "all_fonts";
+const VIM_KEY: &str = "vim_motions";
+/// Sanity bound for persisted font family names.
+const FAMILY_MAX: usize = 200;
 fn switcher_filter() -> widget::Id {
     widget::Id::new("session-filter")
 }
@@ -52,9 +62,9 @@ struct Args {
     /// Session to open there, by ID or exact label
     #[arg(long, requires = "endpoint")]
     session: Option<String>,
-    /// Terminal font size in pixels
-    #[arg(long, default_value_t = 14.0)]
-    font_size: f32,
+    /// Terminal font size in pixels for this run (overrides saved setting)
+    #[arg(long)]
+    font_size: Option<f32>,
     /// Draw local synthetic terminals; connects to nothing
     #[arg(long)]
     demo: bool,
@@ -84,6 +94,10 @@ struct Args {
     screenshot: Option<std::path::PathBuf>,
 }
 
+fn size_allowed(size: f32) -> bool {
+    size.is_finite() && (FONT_MIN..=FONT_MAX).contains(&size)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use clap::Parser as _;
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
@@ -91,7 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parse_filters("tungstenite=warn,tokio_tungstenite=warn")
         .init();
     let args = Args::parse();
-    if !args.font_size.is_finite() || !(FONT_MIN..=FONT_MAX).contains(&args.font_size) {
+    if args.font_size.is_some_and(|size| !size_allowed(size)) {
         return Err("--font-size must be between 6 and 72".into());
     }
     rex_backend::init();
@@ -138,6 +152,14 @@ enum Message {
     OpenAgent(String, String, String),
     Pasted(String, String, Option<String>),
     ToggleInbox,
+    ClosePage,
+    /// Font dropdown index (0 selects the default font).
+    Font(usize),
+    AllFonts(bool),
+    FontSize(f32),
+    Vim(bool),
+    MoveBox(String, usize),
+    Copy(String),
     AddBox,
     /// Result of checking/starting the local Rex server on launch (`Ok(true)` if newly started).
     LocalServer(Result<bool, String>),
@@ -148,6 +170,8 @@ enum Message {
     SwitcherFilter(String),
     /// Move session menu selection (-1 up, 1 down).
     SwitcherMove(isize),
+    /// Move session menu selection via Ctrl+K (-1) or Ctrl+J (1) when Vim motions are enabled.
+    SwitcherVim(isize),
     SwitcherEnter,
     Pick(switcher::Pick),
     /// App shortcut pressed while no terminal has keyboard focus.
@@ -285,11 +309,21 @@ struct App {
     demo: Option<Demo>,
     cache: Cache,
     metrics: Metrics,
-    /// The terminal font size asked for: `--font-size` until the View menu changes it.
+    /// Active terminal font size (may differ from `base_size` during a run).
     font_size: f32,
-    /// The View menu's minimum contrast, kept in `settings` between runs.
+    /// Saved (or `--font-size`) font size that Default text size resets to.
+    base_size: f32,
+    /// Selected font family (empty for default).
+    font: String,
+    font_missing: bool,
+    /// COSMIC's monospace font if installed, otherwise the engine default.
+    default_font: String,
+    fonts: Vec<String>,
+    all_fonts: bool,
+    page: pages::Page,
+    vim: bool,
     contrast: contrast::Contrast,
-    /// Where View menu choices are saved; none in the demo, whose screenshots must not vary.
+    /// Persisted settings handle (None in demo mode so screenshots stay deterministic).
     settings: Option<cosmic::cosmic_config::Config>,
     title: String,
     /// Answer sheets and close questions opened so far.
@@ -626,6 +660,36 @@ impl App {
         }
     }
 
+    fn apply_font(&mut self) {
+        let chosen = !self.font.is_empty() && grid::installed(&self.font);
+        self.font_missing = !self.font.is_empty() && !chosen;
+        grid::use_font(if chosen { &self.font } else { &self.default_font });
+        self.cache.reset();
+        self.metrics = Metrics::measure(self.font_size, self.metrics.scale);
+    }
+
+    /// Refresh available font families (re-read when opening the Terminal page).
+    fn list_fonts(&mut self) {
+        self.fonts = std::iter::once(format!("Default ({})", self.default_font)).chain(grid::families(self.all_fonts)).collect();
+    }
+
+    fn show_page(&mut self, page: pages::Page) {
+        let open = self.core.window.show_context && self.page == page;
+        self.page = page;
+        self.core.window.show_context = !open;
+        if page == pages::Page::Terminal && !open {
+            self.list_fonts();
+        }
+    }
+
+    fn save(&self, what: &str, set: impl FnOnce(&cosmic::cosmic_config::Config) -> Result<(), cosmic::cosmic_config::Error>) {
+        if let Some(settings) = &self.settings
+            && let Err(error) = set(settings)
+        {
+            eprintln!("could not save {what}: {error}");
+        }
+    }
+
     fn remember(&mut self) {
         let Some(now) = self.here().and_then(|(c, s)| Some((c.endpoint.clone(), s.session.clone()?))) else {
             return;
@@ -728,13 +792,30 @@ impl Application for App {
             .and_then(|s| cosmic::cosmic_config::ConfigGet::get::<String>(s, TOOLBAR_KEY).ok())
             .and_then(|key| ui::Toolbar::from_key(&key))
             .unwrap_or_default();
+        let vim = settings.as_ref().and_then(|s| s.get::<bool>(VIM_KEY).ok()).unwrap_or(true);
+        let all_fonts = settings.as_ref().and_then(|s| s.get::<bool>(ALL_FONTS_KEY).ok()).unwrap_or(false);
+        let font = settings.as_ref().and_then(|s| s.get::<String>(FONT_KEY).ok()).filter(|f| f.len() <= FAMILY_MAX).unwrap_or_default();
+        let saved_size = settings.as_ref().and_then(|s| s.get::<f32>(FONT_SIZE_KEY).ok()).filter(|s| size_allowed(*s));
+        let base_size = args.font_size.or(saved_size).unwrap_or(FONT_DEFAULT);
+        // Use the engine default font in demo mode so screenshots don't depend on desktop config.
+        let engine = grid::engine_font();
+        let default_font =
+            if args.demo { engine } else { cosmic_monospace().filter(|f| grid::installed(f)).unwrap_or(engine) };
         let cache = Cache::default();
         cache.set_contrast(contrast.ratio());
         let mut app = Self {
             contrast,
             settings,
-            metrics: Metrics::measure(args.font_size, 1.0),
-            font_size: args.font_size,
+            metrics: Metrics::measure(base_size, 1.0),
+            font_size: base_size,
+            base_size,
+            font,
+            font_missing: false,
+            default_font,
+            fonts: Vec::new(),
+            all_fonts,
+            page: pages::Page::Inbox,
+            vim,
             demo: args.demo.then(|| if args.links { Demo::links() } else { Demo::new() }),
             nav: nav_bar::Model::default(),
             boxes,
@@ -760,6 +841,7 @@ impl Application for App {
             core,
             args,
         };
+        app.apply_font();
         app.core.window.context_is_overlay = false;
         app.core.window.show_context = app.args.inbox;
         if app.args.quiet && !app.args.demo {
@@ -799,9 +881,7 @@ impl Application for App {
         let view = ui::view_menu(ui::ViewMenu {
             bigger: self.font_size < FONT_MAX,
             smaller: self.font_size > FONT_MIN,
-            reset: self.font_size != self.args.font_size,
-            contrast: self.contrast,
-            toolbar: self.toolbar,
+            reset: self.font_size != self.base_size,
         });
         // Render the switcher even when disconnected so the user can switch away.
         let Some(config) = self.current.as_deref().and_then(|id| self.boxes.config(id)) else { return vec![view] };
@@ -852,10 +932,30 @@ impl Application for App {
     }
 
     fn context_drawer(&self) -> Option<context_drawer::ContextDrawer<'_, Message>> {
-        self.core.window.show_context.then(|| {
-            context_drawer::context_drawer(ui::inbox(self.inbox()), Message::ToggleInbox)
-                .title("Inbox")
-        })
+        use pages::Page;
+        if !self.core.window.show_context {
+            return None;
+        }
+        let content = match self.page {
+            Page::Inbox => ui::inbox(self.inbox()),
+            Page::Server => {
+                let here = self.configs().find(|c| c.is_this_computer());
+                pages::server(here, here.and_then(|c| self.snapshot(&c.id)), unix_now())
+            }
+            Page::Hosts => pages::hosts(self.rows()),
+            Page::Interface => pages::interface(self.toolbar, self.vim),
+            Page::Terminal => pages::terminal(pages::TerminalPage {
+                fonts: &self.fonts,
+                font: self.fonts.iter().skip(1).position(|f| *f == self.font).map_or(0, |i| i + 1),
+                missing: self.font_missing.then_some(self.font.as_str()),
+                all_fonts: self.all_fonts,
+                size: self.base_size,
+                sizes: (FONT_MIN, FONT_MAX),
+                contrast: self.contrast,
+            }),
+            Page::Shortcuts => pages::shortcuts(),
+        };
+        Some(context_drawer::context_drawer(content, Message::ClosePage).title(self.page.title()))
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
@@ -1190,13 +1290,12 @@ impl Application for App {
                 let Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, .. }) = event else {
                     return None;
                 };
-                // Support Ctrl+J/Ctrl+K alongside arrow keys.
-                let vim = modifiers.control() && !modifiers.shift() && !modifiers.alt() && !modifiers.logo();
+                let ctrl = modifiers.control() && !modifiers.shift() && !modifiers.alt() && !modifiers.logo();
                 match (key, physical_key) {
                     (Key::Named(Named::ArrowUp), _) => Some(Message::SwitcherMove(-1)),
                     (Key::Named(Named::ArrowDown), _) => Some(Message::SwitcherMove(1)),
-                    (_, Physical::Code(Code::KeyK)) if vim => Some(Message::SwitcherMove(-1)),
-                    (_, Physical::Code(Code::KeyJ)) if vim => Some(Message::SwitcherMove(1)),
+                    (_, Physical::Code(Code::KeyK)) if ctrl => Some(Message::SwitcherVim(-1)),
+                    (_, Physical::Code(Code::KeyJ)) if ctrl => Some(Message::SwitcherVim(1)),
                     // Reclaim menu shortcuts even when the search input captures Ctrl keys.
                     (_, physical) if status == Status::Captured => grid::shortcut(&physical, modifiers)
                         .filter(|s| matches!(s, Shortcut::Number(_) | Shortcut::Sessions | Shortcut::NewSession))
@@ -1330,11 +1429,7 @@ impl Application for App {
             Message::View(ui::ViewCommand::Contrast(contrast)) => {
                 self.contrast = contrast;
                 self.cache.set_contrast(contrast.ratio());
-                if let Some(settings) = &self.settings
-                    && let Err(error) = cosmic::cosmic_config::ConfigSet::set(settings, CONTRAST_KEY, contrast.ratio())
-                {
-                    eprintln!("could not save the contrast setting: {error}");
-                }
+                self.save("the contrast setting", |s| s.set(CONTRAST_KEY, contrast.ratio()));
             }
             Message::View(ui::ViewCommand::Toolbar(toolbar)) => {
                 self.toolbar = toolbar;
@@ -1342,19 +1437,20 @@ impl Application for App {
                 if toolbar == ui::Toolbar::Left {
                     self.core.nav_bar_set_toggled(true);
                 }
-                if let Some(settings) = &self.settings
-                    && let Err(error) = cosmic::cosmic_config::ConfigSet::set(settings, TOOLBAR_KEY, toolbar.key())
-                {
-                    eprintln!("could not save the toolbar layout: {error}");
-                }
+                self.save("the toolbar layout", |s| s.set(TOOLBAR_KEY, toolbar.key()));
+            }
+            Message::View(ui::ViewCommand::Page(page)) => {
+                self.switcher = None;
+                self.show_page(page);
             }
             Message::View(command) => {
                 let size = match command {
                     ui::ViewCommand::Bigger => self.font_size + FONT_STEP,
                     ui::ViewCommand::Smaller => self.font_size - FONT_STEP,
-                    ui::ViewCommand::Reset | ui::ViewCommand::Contrast(_) | ui::ViewCommand::Toolbar(_) => {
-                        self.args.font_size
-                    }
+                    ui::ViewCommand::Reset
+                    | ui::ViewCommand::Contrast(_)
+                    | ui::ViewCommand::Toolbar(_)
+                    | ui::ViewCommand::Page(_) => self.base_size,
                 }
                 .clamp(FONT_MIN, FONT_MAX);
                 if size != self.font_size {
@@ -1526,9 +1622,38 @@ impl Application for App {
                 }
                 return self.show_box(&id);
             }
-            Message::ToggleInbox => {
-                self.core.window.show_context = !self.core.window.show_context;
+            Message::ToggleInbox => self.show_page(pages::Page::Inbox),
+            Message::ClosePage => self.core.window.show_context = false,
+            Message::Font(at) => {
+                let family = if at == 0 { Some(String::new()) } else { self.fonts.get(at).cloned() };
+                let Some(family) = family else { return Task::none() };
+                self.font = family;
+                self.save("the terminal font", |s| s.set(FONT_KEY, &self.font));
+                self.apply_font();
             }
+            Message::AllFonts(all) => {
+                self.all_fonts = all;
+                self.save("the font list choice", |s| s.set(ALL_FONTS_KEY, all));
+                self.list_fonts();
+            }
+            Message::FontSize(size) => {
+                if !size_allowed(size) {
+                    return Task::none();
+                }
+                self.base_size = size;
+                self.font_size = size;
+                self.metrics = Metrics::measure(size, self.metrics.scale);
+                self.save("the font size", |s| s.set(FONT_SIZE_KEY, size));
+            }
+            Message::Vim(on) => {
+                self.vim = on;
+                self.save("the Vim motions setting", |s| s.set(VIM_KEY, on));
+            }
+            Message::MoveBox(id, slot) => {
+                self.problem = self.boxes.move_box(&id, slot).err();
+                return self.refresh();
+            }
+            Message::Copy(text) => return clipboard::write(text),
             Message::AddBox => {
                 self.switcher = None;
                 self.dialog = Some(Dialog::Add {
@@ -1756,6 +1881,11 @@ impl Application for App {
                 let cursor = self.menu(&open.filter).moved(open.cursor.as_ref(), step);
                 if let Some(open) = &mut self.switcher {
                     open.cursor = cursor;
+                }
+            }
+            Message::SwitcherVim(step) => {
+                if self.vim {
+                    return self.update(Message::SwitcherMove(step));
                 }
             }
             Message::SwitcherEnter => {
@@ -2092,6 +2222,17 @@ impl App {
     fn configs(&self) -> impl Iterator<Item = &BoxConfig> {
         self.boxes.iter()
     }
+}
+
+/// Read COSMIC's configured monospace font directly from CosmicTk config.
+fn cosmic_monospace() -> Option<String> {
+    let config = cosmic::cosmic_config::Config::new("com.system76.CosmicTk", 1).ok()?;
+    let font = config.get::<cosmic::cosmic_theme::FontConfig>("monospace_font").ok()?;
+    Some(font.family).filter(|f| !f.trim().is_empty() && f.len() <= FAMILY_MAX)
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 fn notice<'a>(

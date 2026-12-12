@@ -354,6 +354,8 @@ fn next_serial() -> u64 {
 impl Remote {
     fn connect(endpoint: String, session: Option<String>) -> Self {
         let core = HostConnection::spawn(endpoint.clone(), session, None, None, true, None);
+        // Fetch server version and status on connect for the Server page.
+        let _ = core.commands.send(HostCommand::Identify);
         let target = rex_rune::ssh::Target::parse(&endpoint).ok().flatten().map(Box::new);
         let input = Input::spawn(endpoint, core.model.clone());
         Self {

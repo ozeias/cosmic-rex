@@ -285,6 +285,25 @@ impl Boxes {
         Ok(())
     }
 
+    /// Move a box to `slot` and save. The local Rex server stays pinned at index 0.
+    pub fn move_box(&mut self, id: &str, slot: usize) -> Result<(), String> {
+        let Some(from) = self.boxes.iter().position(|(c, _)| c.id == id) else { return Ok(()) };
+        let first = usize::from(self.boxes.first().is_some_and(|(c, _)| c.is_this_computer()));
+        if from < first {
+            return Ok(());
+        }
+        let to = slot.clamp(first, self.boxes.len() - 1);
+        if to == from {
+            return Ok(());
+        }
+        let moving = self.boxes.remove(from);
+        self.boxes.insert(to, moving);
+        self.save().inspect_err(|_| {
+            let moved = self.boxes.remove(to);
+            self.boxes.insert(from, moved);
+        })
+    }
+
     /// Connect in the background, if not already.
     pub fn connect(&mut self, id: &str, session: Option<String>) {
         self.paused.remove(id);
@@ -571,6 +590,33 @@ mod tests {
         std::fs::write(&path, "{oops").unwrap();
         assert!(Boxes::load(&path).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{oops");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn boxes_reorder_below_this_computer_and_the_order_is_saved() {
+        let dir = std::env::temp_dir().join(format!("cosmic-rex-order-{}", std::process::id()));
+        let path = dir.join("boxes.json");
+        let mut boxes = Boxes::load(&path).unwrap();
+        for name in ["studio", "forge", "attic"] {
+            let new = BoxConfig::new(name, &format!("ssh://{name}"), &boxes.configs()).unwrap();
+            boxes.add(new).unwrap();
+        }
+        let names = |b: &Boxes| b.iter().skip(1).map(|c| c.label.clone()).collect::<Vec<_>>();
+        let id = |b: &Boxes, name: &str| b.iter().find(|c| c.label == name).unwrap().id.clone();
+        let attic = id(&boxes, "attic");
+        boxes.move_box(&attic, 1).unwrap();
+        assert_eq!(names(&boxes), ["attic", "studio", "forge"]);
+        boxes.move_box(&attic, 0).unwrap();
+        assert_eq!(names(&boxes), ["attic", "studio", "forge"], "nothing goes above this computer");
+        let studio = id(&boxes, "studio");
+        boxes.move_box(&studio, 99).unwrap();
+        assert_eq!(names(&boxes), ["attic", "forge", "studio"], "past the end is the end");
+        let here = boxes.iter().next().unwrap().id.clone();
+        boxes.move_box(&here, 2).unwrap();
+        assert!(boxes.iter().next().unwrap().is_this_computer(), "this computer doesn't move");
+        assert_eq!(names(&Boxes::load(&path).unwrap()), ["attic", "forge", "studio"]);
+        boxes.move_box("box-gone", 1).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

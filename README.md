@@ -6,8 +6,13 @@ An unofficial [Rex](https://www.superlogical.com/rex) client for the COSMIC desk
 
 ## What it does
 
-- **Toolbar layout.** Switch between **Above** (default, everything in the title bar) and **Left** (adds a sidebar listing boxes, sessions, status, drag-to-reorder, and a session menu) in View → Toolbar layout. Saved between runs.
-- **Session menu.** Click the session name in the title bar (or press Ctrl+Shift+K) to see sessions across all machines in one list. Type to filter, move the highlight with arrow keys or Ctrl+J / Ctrl+K, and press Enter to open it or create a new session. Each machine's heading shows its connection status with buttons for new session, SSH key, and edit, and clicking the name opens its page. Right-click the title-bar session name to rename, move, or close it. The app reopens your last session on launch.
+- **Settings pages.** Open any settings page from the View menu in the right-hand drawer. Changes apply immediately and are saved between runs.
+  - **Server…** shows the local Rex server's uptime, session count, version, API revision, listener address (with a copy button), and Tailscale status.
+  - **Remote Hosts…** lists every machine and its status, with controls to edit, set up SSH keys, connect or disconnect, reorder, remove, or add a host.
+  - **Interface…** switches between **Above** (default, everything in the title bar) and **Left** (adds a sidebar) toolbar layouts, and toggles Ctrl+J / Ctrl+K navigation in the session menu.
+  - **Terminal…** sets the terminal font, font size, and minimum contrast. Defaults to COSMIC's system monospace font, with a toggle to show non-monospace fonts. Larger and Smaller text zoom for the current run only, and Default text size resets to the saved size.
+  - **Keyboard shortcuts…** lists every shortcut.
+- **Session menu.** Click the session name in the title bar (or press Ctrl+Shift+K) to see sessions across all machines in one list. Type to filter, move the highlight with arrow keys or Ctrl+J / Ctrl+K, and press Enter to open it or create a new session. Each machine's heading shows its connection status and a new session button, and clicking the name opens its page. Right-click the title-bar session name to rename, move, or close it. The app reopens your last session on launch.
 - **Tabs and splits.** Tabs sit in the title bar and have their own menu for renaming and closing. A tab nobody named shows the title of its pane's program, as in Rex. Each pane has buttons to split right or down, zoom and close, and a right-click menu with copy, paste, select all and clear. Closing asks first.
 - **Sizes are shared fairly.** A pane sized by another device names it ("Sized by MacBook Pro · Fit here"). Typing never takes its size, and fitting it here is one click.
 - **Select and copy** on this client's own copy of the screen, so nothing reaches the program. Programs that ask for the mouse get it unless Shift is held.
@@ -21,11 +26,11 @@ An unofficial [Rex](https://www.superlogical.com/rex) client for the COSMIC desk
 
 - **This Computer comes first.** Your local Rex server is always listed first so the app opens straight to its sessions. If it isn't running, the app starts it with `rex server start` (or tells you if Rex isn't installed). It can be renamed but not removed. Add other machines with **Add Remote Host…**.
 - **Your tailnet's machines** are listed when adding a box, from the local `tailscale` command. Choosing one fills in `ssh://name.tailnet.ts.net`: plain SSH with your own keys over the tailnet, never `tailscale ssh`. A machine running Tailscale SSH is marked, since it answers port 22 there instead of sshd.
-- **SSH keys** for any `ssh://` box (the key button beside it): make a key, install it with `ssh-copy-id`, check that it logs in with passwords refused, and then turn off password login on that machine. Anything that asks for a passphrase, a password or sudo runs in a terminal in this app, so the app never sees it. Turning passwords off writes `/etc/ssh/sshd_config.d/00-cosmic-rex-keys-only.conf`, which sshd checks before reloading. It is only offered after the key check passes.
+- **SSH keys** for any `ssh://` box (SSH key… on the Remote Hosts page): make a key, install it with `ssh-copy-id`, check that it logs in with passwords refused, and then turn off password login on that machine. Anything that asks for a passphrase, a password or sudo runs in a terminal in this app, so the app never sees it. Turning passwords off writes `/etc/ssh/sshd_config.d/00-cosmic-rex-keys-only.conf`, which sshd checks before reloading. It is only offered after the key check passes.
 - **Setup when a box won't connect.** The session menu (and the sidebar) says why ("! key", "! host key", "! no Rex server"), and the box's page offers the fix: the SSH key sheet, comparing and trusting a host key, starting Rex once where it is installed, or `rex server install` in a terminal here. None of these run unless chosen. A changed host key is never accepted from here. A refused login stops retrying, so the box isn't hit with failed logins (and fail2ban doesn't ban you), until you try again.
 - **Passphrase keys:** the key sheet notices a key the SSH agent doesn't hold, which connections can't use, and offers `ssh-add` in a terminal.
 - **Local echo** draws typing before the server confirms it, underlined until it does.
-- **Minimum contrast,** as in Ghostty: View → Minimum contrast moves text that is too close to its background toward black or white until it reaches 3:1, 4.5:1 or 7:1, keeping its hue. It is saved between runs.
+- **Minimum contrast,** as in Ghostty: Improve text contrast on the Terminal page moves text that is too close to its background toward black or white until it reaches 3:1, 4.5:1 or 7:1, keeping its hue. It is saved between runs.
 - **Nerd Font icons** in prompts and status lines draw without installing anything: the app bundles Symbols Nerd Font Mono ([MIT](docs/licenses/nerd-fonts.txt), v3.4.0).
 
 ### Keys
@@ -43,7 +48,7 @@ An unofficial [Rex](https://www.superlogical.com/rex) client for the COSMIC desk
 | Ctrl+Shift+1…9 | Go to tab 1 to 9 (or session 1 to 9 when the session menu is open) |
 | ↑ / ↓, Ctrl+J / Ctrl+K | Move selection in the session menu (Enter opens it) |
 | Ctrl+Shift+N | New session on the active machine |
-| Ctrl+= / Ctrl+- / Ctrl+0 | Font bigger / smaller / default (also in the View menu) |
+| Ctrl+= / Ctrl+- / Ctrl+0 | Larger / smaller / default text size (also in the View menu) |
 
 ## Built on rex-rune
 

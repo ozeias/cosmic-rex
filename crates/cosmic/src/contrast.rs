@@ -5,7 +5,6 @@
 //! Ratios are WCAG's, from 1 (the same colour) to 21 (black on white). 4.5 is the usual
 //! minimum for body text, 7 the stricter one.
 
-/// The View menu's choices.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Contrast {
     /// Colours as the program sent them.
@@ -36,7 +35,9 @@ impl Contrast {
         Self::ALL.into_iter().find(|c| c.ratio() == ratio).unwrap_or_default()
     }
 
-    pub fn label(self) -> &'static str {
+    pub const LABELS: [&'static str; 4] = [Contrast::Off.label(), Contrast::Low.label(), Contrast::Medium.label(), Contrast::High.label()];
+
+    pub const fn label(self) -> &'static str {
         match self {
             Contrast::Off => "Off",
             Contrast::Low => "Low (3:1)",

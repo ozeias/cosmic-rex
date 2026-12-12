@@ -202,15 +202,7 @@ pub fn switcher<'a>(
             let on = Message::Pick(Pick::Create { id: config.id.clone(), label: None });
             small("list-add-symbolic", format!("New session on {}", config.label), on)
         });
-        let key = config.is_ssh().then(|| small("dialog-password-symbolic", "SSH key".into(), Message::KeySheet(config.id.clone())));
-        let edit = small("edit-symbolic", "Edit name or address".into(), Message::EditBox(config.id.clone()));
-        let head = widget::row::with_capacity(4)
-            .spacing(2)
-            .align_y(Alignment::Center)
-            .push(show)
-            .push_maybe(new)
-            .push_maybe(key)
-            .push(edit);
+        let head = widget::row::with_capacity(2).spacing(2).align_y(Alignment::Center).push(show).push_maybe(new);
         list = list.push(widget::container(head).padding([6, 4, 2, 4]));
         if group.online && group.sessions.is_empty() {
             list = list.push(widget::container(muted("No sessions")).padding([2, 8, 4, 32]));
@@ -885,6 +877,7 @@ pub(crate) enum ViewCommand {
     Reset,
     Contrast(crate::contrast::Contrast),
     Toolbar(Toolbar),
+    Page(crate::pages::Page),
 }
 
 /// Where boxes and sessions appear: title-bar menu (Above) or left sidebar (Left).
@@ -897,8 +890,9 @@ pub enum Toolbar {
 
 impl Toolbar {
     pub const ALL: [Self; 2] = [Self::Above, Self::Left];
+    pub const LABELS: [&'static str; 2] = [Self::Above.label(), Self::Left.label()];
 
-    pub fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Above => "Above",
             Self::Left => "Left (sidebar)",
@@ -928,10 +922,8 @@ impl widget::menu::Action for ViewCommand {
 pub struct ViewMenu {
     pub bigger: bool,
     pub smaller: bool,
-    /// The size is not the one the app started with.
+    /// True when zoomed away from the saved default size.
     pub reset: bool,
-    pub contrast: crate::contrast::Contrast,
-    pub toolbar: Toolbar,
 }
 
 pub fn view_menu<'a>(v: ViewMenu) -> Element<'a, Message> {
@@ -950,26 +942,15 @@ pub fn view_menu<'a>(v: ViewMenu) -> Element<'a, Message> {
     ]);
     let items = widget::menu::items(
         &binds,
-        vec![
-            when(v.reset, "Reset font size", ViewCommand::Reset),
-            when(v.bigger, "Increase font size", ViewCommand::Bigger),
-            when(v.smaller, "Decrease font size", ViewCommand::Smaller),
+        [
+            when(v.bigger, "Larger text", ViewCommand::Bigger),
+            when(v.reset, "Default text size", ViewCommand::Reset),
+            when(v.smaller, "Smaller text", ViewCommand::Smaller),
             Item::Divider,
-            Item::Folder(
-                "Minimum contrast",
-                crate::contrast::Contrast::ALL
-                    .into_iter()
-                    .map(|c| Item::CheckBox(c.label(), None, c == v.contrast, ViewCommand::Contrast(c)))
-                    .collect(),
-            ),
-            Item::Folder(
-                "Toolbar layout",
-                Toolbar::ALL
-                    .into_iter()
-                    .map(|t| Item::CheckBox(t.label(), None, t == v.toolbar, ViewCommand::Toolbar(t)))
-                    .collect(),
-            ),
-        ],
+        ]
+        .into_iter()
+        .chain(crate::pages::Page::SETTINGS.map(|p| Item::Button(p.menu_label(), None, ViewCommand::Page(p))))
+        .collect(),
     );
     widget::menu::bar(vec![Tree::with_children(
         widget::RcElementWrapper::new(Element::from(widget::menu::root("View"))),

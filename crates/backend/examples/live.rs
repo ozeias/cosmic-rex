@@ -233,6 +233,20 @@ fn checks(mac: &HostConnection, host: &Host, block: &str, session: &str) -> Chec
     let sized_by = until("the other device's name", 20, || host.snapshot().panes.first().and_then(|p| p.owner.clone()))?;
     println!("      sized by: {sized_by:?}");
     pass("the device that sizes the pane is named");
+    let server = until("the server's version and start time", 15, || {
+        host.snapshot().server.filter(|s| s.version.is_some() && s.started.is_some() && s.sessions.is_some())
+    })?;
+    println!(
+        "      server: version {:?}, API {:?} of {:?}, {:?} sessions, at {:?}, tailscale {:?}",
+        server.version, server.api, server.revisions, server.sessions, server.address, server.tailscale
+    );
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    ensure(
+        server.started.is_some_and(|at| at <= now + 60)
+            && server.api.is_some()
+            && server.compatibility() == Some(rex_backend::Compatibility::Full),
+        "the server says its version, start time, sessions and API revision, and works with this app",
+    )?;
     let size = grid(&first);
     let owner = || {
         let m = mac.model.lock().unwrap();
