@@ -1,9 +1,11 @@
 //! Rex for COSMIC: a libcosmic frontend over `rex-backend`.
 #![forbid(unsafe_code)]
+mod activity;
 mod claim;
 mod contrast;
 mod grid;
 mod keys;
+mod notify;
 mod pages;
 mod reorder;
 mod sleep;
@@ -158,6 +160,10 @@ enum Message {
     AllFonts(bool),
     FontSize(f32),
     Vim(bool),
+    Notifications(activity::Settings),
+    TestNotification,
+    Notified(notify::Event),
+    WindowFocus(cosmic::iced::window::Id, bool),
     MoveBox(String, usize),
     Copy(String),
     AddBox,
@@ -322,6 +328,12 @@ struct App {
     all_fonts: bool,
     page: pages::Page,
     vim: bool,
+    notifications: activity::Settings,
+    tracker: activity::Tracker,
+    notifier: (flume::Sender<notify::Command>, flume::Receiver<notify::Command>),
+    notified: std::collections::HashSet<notify::Target>,
+    tested: Option<Result<(), String>>,
+    focus: Vec<cosmic::iced::window::Id>,
     contrast: contrast::Contrast,
     /// Persisted settings handle (None in demo mode so screenshots stay deterministic).
     settings: Option<cosmic::cosmic_config::Config>,
@@ -426,6 +438,7 @@ impl App {
         }
         self.boxes.pause_stuck();
         self.now = self.boxes.snapshots();
+        self.track_all();
         let keep: Vec<String> =
             self.here().map_or_else(Vec::new, |(_, s)| s.panes.iter().map(|p| p.block.clone()).collect());
         self.cache.retain(|block| keep.iter().any(|b| b == block));
@@ -514,6 +527,7 @@ impl App {
             if let Some(host) = self.host() {
                 host.set_visible(true);
             }
+            self.track_all();
         }
         self.retitle()
     }
@@ -531,6 +545,39 @@ impl App {
             .flat_map(|(_, s)| &s.agents)
             .filter(|a| matches!(a.state, AgentState::Blocked | AgentState::Error))
             .count()
+    }
+
+    /// Diff box `id`'s tab activity, dismiss seen notifications, and send new ones.
+    fn track(&mut self, id: &str) {
+        if self.demo.is_some() {
+            return;
+        }
+        let Some((_, now)) = self.now.iter().find(|(b, _)| b == id) else { return };
+        let in_front = !self.focus.is_empty() && self.current.as_deref() == Some(id);
+        let (news, seen) = self.tracker.track(id, now, |t| {
+            in_front && now.session.as_ref() == Some(&t.session) && now.tab.as_ref() == Some(&t.window)
+        });
+        let session = now.session.clone().unwrap_or_default();
+        for window in seen {
+            let target = notify::Target { id: id.to_owned(), session: session.clone(), window };
+            if self.notified.remove(&target) {
+                let _ = self.notifier.0.send(notify::Command::Seen(target));
+            }
+        }
+        let label = self.boxes.config(id).map_or("", |c| c.label.as_str());
+        for note in news.iter().filter_map(|n| activity::note(n, id, label, self.notifications)) {
+            self.notified.extend(note.target.clone());
+            let _ = self.notifier.0.send(notify::Command::Send(note));
+        }
+    }
+
+    fn track_all(&mut self) {
+        let now = &self.now;
+        self.tracker.retain(|b| now.iter().any(|(id, _)| id == b));
+        let ids: Vec<String> = self.now.iter().map(|(id, _)| id.clone()).collect();
+        for id in ids {
+            self.track(&id);
+        }
     }
 
     /// Every box's agents as one queue.
@@ -793,6 +840,7 @@ impl Application for App {
             .and_then(|key| ui::Toolbar::from_key(&key))
             .unwrap_or_default();
         let vim = settings.as_ref().and_then(|s| s.get::<bool>(VIM_KEY).ok()).unwrap_or(true);
+        let notifications = activity::Settings::load(|key| settings.as_ref()?.get::<bool>(key).ok());
         let all_fonts = settings.as_ref().and_then(|s| s.get::<bool>(ALL_FONTS_KEY).ok()).unwrap_or(false);
         let font = settings.as_ref().and_then(|s| s.get::<String>(FONT_KEY).ok()).filter(|f| f.len() <= FAMILY_MAX).unwrap_or_default();
         let saved_size = settings.as_ref().and_then(|s| s.get::<f32>(FONT_SIZE_KEY).ok()).filter(|s| size_allowed(*s));
@@ -816,6 +864,12 @@ impl Application for App {
             all_fonts,
             page: pages::Page::Inbox,
             vim,
+            notifications,
+            tracker: activity::Tracker::default(),
+            notifier: flume::unbounded(),
+            notified: std::collections::HashSet::new(),
+            tested: None,
+            focus: core.main_window_id().into_iter().collect(),
             demo: args.demo.then(|| if args.links { Demo::links() } else { Demo::new() }),
             nav: nav_bar::Model::default(),
             boxes,
@@ -912,7 +966,19 @@ impl Application for App {
             out.push(ui::tabs(
                 (now.tabs.iter())
                     .filter(|t| !self.closing(&t.id))
-                    .map(|t| ui::TabItem { id: &t.id, label: &t.label, active: now.tab.as_ref() == Some(&t.id) })
+                    .map(|t| {
+                        let a = (self.notifications.in_tabs)
+                            .then(|| now.activity.iter().find(|a| now.session.as_ref() == Some(&a.session) && a.window == t.id))
+                            .flatten();
+                        let unseen = self.current.as_deref().is_some_and(|id| self.tracker.unseen(id, &t.id));
+                        ui::TabItem {
+                            id: &t.id,
+                            label: &t.label,
+                            active: now.tab.as_ref() == Some(&t.id),
+                            word: a.and_then(|a| activity::word(a, unseen, self.notifications.working_in_tabs)),
+                            bar: a.and_then(activity::bar),
+                        }
+                    })
                     .collect(),
                 self.hovered_tab.as_deref(),
                 self.can_open_tab().then_some(Message::Grid(Action::Shortcut(Shortcut::NewTab))),
@@ -944,6 +1010,7 @@ impl Application for App {
             }
             Page::Hosts => pages::hosts(self.rows()),
             Page::Interface => pages::interface(self.toolbar, self.vim),
+            Page::Notifications => pages::notifications(self.notifications, self.tested.as_ref()),
             Page::Terminal => pages::terminal(pages::TerminalPage {
                 fonts: &self.fonts,
                 font: self.fonts.iter().skip(1).position(|f| *f == self.font).map_or(0, |i| i + 1),
@@ -1266,11 +1333,14 @@ impl Application for App {
         all.push(cosmic::iced::time::every(Duration::from_secs(30)).map(|_| Message::Minute));
         if !self.args.demo {
             all.push(Subscription::run(sleep::resumes).map(|()| Message::Resumed));
+            all.push(Subscription::run_with(notify::Worker(self.notifier.1.clone()), notify::run).map(Message::Notified));
         }
-        all.push(cosmic::iced::event::listen_with(|event, status, _| {
+        all.push(cosmic::iced::event::listen_with(|event, status, window| {
             use cosmic::iced::{Event, event::Status, keyboard};
             match event {
                 Event::Window(cosmic::iced::window::Event::Rescaled(f)) => Some(Message::Scale(f)),
+                Event::Window(cosmic::iced::window::Event::Focused) => Some(Message::WindowFocus(window, true)),
+                Event::Window(cosmic::iced::window::Event::Unfocused) => Some(Message::WindowFocus(window, false)),
                 Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) => {
                     Some(Message::CloseSwitcher)
                 }
@@ -1324,6 +1394,7 @@ impl Application for App {
                     return self.refresh();
                 };
                 self.now[at].1 = new;
+                self.track(&id);
                 // Only the box on screen has a title and a glyph cache to keep in step.
                 if self.current.as_ref() == Some(&id) {
                     let panes = &self.now[at].1.panes;
@@ -1648,6 +1719,32 @@ impl Application for App {
             Message::Vim(on) => {
                 self.vim = on;
                 self.save("the Vim motions setting", |s| s.set(VIM_KEY, on));
+            }
+            Message::Notifications(new) => {
+                for (key, on) in new.changes(self.notifications) {
+                    self.save("a notification setting", |s| s.set(key, on));
+                }
+                self.notifications = new;
+            }
+            Message::TestNotification => {
+                self.tested = None;
+                let _ = self.notifier.0.send(notify::Command::Test);
+            }
+            Message::Notified(notify::Event::Tested(result)) => self.tested = Some(result),
+            Message::Notified(notify::Event::Clicked(target, token)) => {
+                self.notified.remove(&target);
+                let _ = self.notifier.0.send(notify::Command::Seen(target.clone()));
+                // Pass Wayland activation token so the compositor raises the window.
+                let raise = token.map_or_else(Task::none, |t| Task::done(cosmic::Action::Cosmic(cosmic::app::Action::Activate(t))));
+                let open = self.update(Message::OpenAgent(target.id, target.session, target.window));
+                return Task::batch([raise, open]);
+            }
+            Message::WindowFocus(window, on) => {
+                self.focus.retain(|w| *w != window);
+                if on {
+                    self.focus.push(window);
+                }
+                self.track_all();
             }
             Message::MoveBox(id, slot) => {
                 self.problem = self.boxes.move_box(&id, slot).err();

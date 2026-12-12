@@ -111,6 +111,8 @@ Accept when: one transition gives one notification; ten agents blocking within 5
 
 Usability check: a working day with it on. Tally notifications that were useful, redundant or missed. Change defaults if redundant exceeds useful. Also try the default action on COSMIC and record whether clicks arrive ([U] today).
 
+Built to match the official client instead of the draft above (see `ux-spec.md` 18): program text is included, each tab replaces a single notification instead of summarizing storms, and Done is enabled by default. COSMIC's daemon advertises actions, so clicks should arrive (still needs on-screen verification). Box-needs-you notifications are not built yet.
+
 ## Slice 8. Narrow and tiled
 
 Frontend only.

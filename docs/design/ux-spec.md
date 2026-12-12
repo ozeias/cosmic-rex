@@ -376,19 +376,22 @@ Programs using the kitty keyboard protocol can see Ctrl+Shift chords; all bindin
 
 ## 18. Notifications and applet
 
-| Event (only for changes observed live, never for states read on connect [V core `live`]) | Window focused, pane visible | Window focused, pane not visible | Window not focused |
-| --- | --- | --- | --- |
-| Blocked | Shapes update | Chip count, toast naming the box | Desktop notification |
-| Error | Shapes update | Chip count | Desktop notification |
-| Done | Shapes update | Check beside chip | Notification if enabled (default off) |
-| Box needs you (host key, sign-in) | Banner | Banner | Notification |
-| Box lost for over 60 s | Sidebar | Sidebar | None by default |
+Built as the official client does it: the rules are the core's own (rex-rune `src/app/activity.rs` and `src/app/notify`), and the settings are the Mac's Program Activity and System Notifications (View → Notifications…). This replaces the earlier draft here (client-written text only, a 30 s limit and storm summaries), which the official client does not do.
 
-- Text is the client's: "studio · api-refactor › tests" as title, "An agent is waiting for approval" as body. The program's own message is included only if "Show agent text in notifications" is on (default off: lock screens and screen sharing), escaped and cut at 120 characters.
-- One notification per pane per transition; at most one per pane per 30 s; more than three in 10 s collapse into "4 agents need you on 2 boxes".
-- The only action is the default one: open the window on that inbox row. No approve, deny or close. Whether COSMIC's notification daemon delivers action clicks is [U]; without them the notification is informative and the applet is the way in.
-- A notification is withdrawn when its item leaves the inbox (if the daemon supports closing by id [U]).
-- No sounds by default.
+| Event (live change or working/waiting program finishing, never states read on connect [V core `live`]) | Tab in front and window focused | Otherwise |
+| --- | --- | --- |
+| Blocked | Tab word ("Needs approval", "Question", "Needs sign-in", "Needs input") | Tab word, desktop notification (critical urgency) |
+| Error | Tab word "Error" | Tab word, desktop notification (critical urgency) |
+| Done, or a working program's report going away | Nothing | Tab word "Done" until the tab is seen, desktop notification |
+| Working | Bottom progress bar ("Working" label only if enabled) | Same, plus notification only if enabled (off by default) |
+| Box needs you (host key, sign-in) | Banner | Banner (no notification yet) |
+
+- Tab word order matches the core: trouble, then a paused or failed progress report, then Done until seen, then opt-in Working. A tab's state is folded from all its panes: Blocked, Error, Working, Done, Idle.
+- Text matches the official client: "program · word" (or tab name if unknown) as summary, with the program message and "session · box" as body. Program text uses the backend's plain text (control and bidi characters stripped, max 200 chars), NUL-stripped and markup-escaped when supported.
+- One notification per tab, replaced as its state changes and closed once the tab is seen (up to 64 tracked).
+- The only action is the default one: open that tab and raise the window with the desktop's activation token. COSMIC's service (cosmic-notifications 1.12) advertises actions and body markup [V `GetCapabilities`]. No approve, deny or close.
+- A test button on the page posts one notification without a target.
+- No sounds. Not built yet: notifications for a box that needs you, programs' own notifications (OSC 9 / 777), bells, and the Dock-style count.
 
 **Panel applet** (separate small binary, `cosmic::applet::run`, feature `applet` [V]): the diamond with the count, or a quiet outline when nothing waits; paused boxes add the dashed ring. Popup (`popup_container` [V]): the top of the inbox, each row with monogram and waited time; pressing a row raises the main window on that row; footer "Open cosmic-rex". It reads state from the running app over the session bus and opens no connection of its own, so it adds no client to any box. App not running: "Not running · Open".
 

@@ -4,7 +4,7 @@ use std::time::Instant;
 use rex_rune::{
     connection::{
         DEFAULT_TAB_LABEL, HostModel,
-        activity::{BlockedKind, ProgramState, StatusRecord, TERMINAL},
+        activity::{BlockedKind, ProgramState, StatusRecord, TERMINAL, TerminalProgress},
     },
     layout,
 };
@@ -73,6 +73,31 @@ pub struct Session {
 pub struct Tab {
     pub id: String,
     pub label: String,
+}
+
+/// Terminal progress state from OSC 9/4 or a working program's reported percentage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Working(Option<u8>),
+    Paused(Option<u8>),
+    Failed(Option<u8>),
+}
+
+/// Folded program state for one tab (Blocked > Error > Working > Done > Idle). All text is sanitized.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabActivity {
+    pub session: String,
+    pub window: String,
+    pub tab: String,
+    pub session_label: String,
+    pub state: AgentState,
+    pub waiting_for: Option<WaitingFor>,
+    pub message: Option<String>,
+    /// Reporting program name, or the focused pane's foreground program.
+    pub program: Option<String>,
+    /// True if the deciding report arrived live rather than on connect.
+    pub live: bool,
+    pub progress: Option<Progress>,
 }
 
 /// Whose size a pane has. Everyone viewing it sees that size.
@@ -148,6 +173,10 @@ pub struct Snapshot {
     pub panes: Vec<PaneView>,
     /// Most urgent first.
     pub agents: Vec<Agent>,
+    /// Folded activity per tab across sessions with known layouts.
+    pub activity: Vec<TabActivity>,
+    /// Incremented when the core clears activity on reconnect so diffing resets.
+    pub activity_epoch: u64,
     /// Server metadata from `server.version` and `server.status` (None for local shells and demo).
     pub server: Option<ServerView>,
 }
@@ -327,9 +356,62 @@ impl Snapshot {
                 })
                 .collect(),
             agents,
+            activity: activity(m),
+            activity_epoch: m.activity_epoch,
             server: ServerView::new(m),
         }
     }
+}
+
+/// Pick the highest-priority status record (state, then presence of progress, then latest start).
+fn deciding<'a>(records: impl Iterator<Item = &'a StatusRecord>) -> Option<&'a StatusRecord> {
+    records.max_by(|a, b| {
+        (a.state, a.progress.is_some()).cmp(&(b.state, b.progress.is_some())).then_with(|| match (a.age, b.age) {
+            (Some(a), Some(b)) => a.cmp_start(b),
+            (a, b) => a.is_some().cmp(&b.is_some()),
+        })
+    })
+}
+
+fn activity(m: &HostModel) -> Vec<TabActivity> {
+    let mut all = Vec::new();
+    for (session, view) in &m.views {
+        let session_label = m
+            .sessions
+            .iter()
+            .find(|s| &s.session_id == session)
+            .map_or_else(|| view.label.clone().unwrap_or_default(), |s| s.label.clone());
+        for w in &view.windows {
+            let Some(window) = &w.window_id else { continue };
+            let blocks = || w.layers.iter().flat_map(|l| &l.blocks).filter_map(|b| b.block_id.as_deref());
+            let top = deciding(blocks().filter_map(|b| m.activity.get(b)).flat_map(|r| r.values()));
+            let focused = focused_block(w).and_then(|b| b.block_id.as_deref());
+            let program = top.and_then(|r| r.app.as_deref()).or_else(|| m.programs.get(focused?).map(String::as_str));
+            // Prefer explicit terminal progress over status-record percentages.
+            let clamp = |n: Option<u8>| n.map(|n| n.min(100));
+            let progress = match blocks().filter_map(|b| m.progress.get(b).copied()).max_by_key(|p| p.rank()) {
+                Some(TerminalProgress::Set(n)) => Some(Progress::Working(clamp(n))),
+                Some(TerminalProgress::Indeterminate) => Some(Progress::Working(None)),
+                Some(TerminalProgress::Paused(n)) => Some(Progress::Paused(clamp(n))),
+                Some(TerminalProgress::Error(n)) => Some(Progress::Failed(clamp(n))),
+                None => top.filter(|r| r.state == ProgramState::Working).and_then(|r| r.progress).map(|n| Progress::Working(clamp(Some(n)))),
+            };
+            all.push(TabActivity {
+                session: session.clone(),
+                window: window.clone(),
+                tab: tab_label(m, w),
+                session_label: plain(&session_label, 40),
+                state: top.map_or(AgentState::Idle, |r| state(r.state)),
+                waiting_for: top.and_then(|r| r.kind).map(waiting_for),
+                message: top.and_then(|r| r.msg.as_deref().or(r.title.as_deref())).map(|t| plain(t, 200)),
+                program: program.map(|p| plain(p, 32)),
+                live: top.is_some_and(|r| r.live),
+                progress,
+            });
+        }
+    }
+    all.sort_by(|a, b| (&a.session, &a.window).cmp(&(&b.session, &b.window)));
+    all
 }
 
 fn creator<'a>(window: Option<&'a rexrs::api::session::Window>, block: &str) -> Option<&'a str> {
@@ -398,6 +480,14 @@ fn state(s: ProgramState) -> AgentState {
     }
 }
 
+const fn waiting_for(kind: BlockedKind) -> WaitingFor {
+    match kind {
+        BlockedKind::Permission => WaitingFor::Permission,
+        BlockedKind::Question => WaitingFor::Question,
+        BlockedKind::Auth => WaitingFor::Auth,
+    }
+}
+
 const UNNAMED: &str = "Terminal";
 
 /// Returns true if the tab still has a default label (empty, "Shell", or "Window <last-8-of-id>"),
@@ -436,11 +526,7 @@ fn agents(m: &HostModel) -> Vec<Agent> {
             let Some(window) = &w.window_id else { continue };
             for block in w.layers.iter().flat_map(|l| &l.blocks).filter_map(|b| b.block_id.as_ref())
             {
-                let Some(r) = m
-                    .activity
-                    .get(block)
-                    .and_then(|records| records.values().max_by_key(|r| state(r.state)))
-                else {
+                let Some(r) = m.activity.get(block).and_then(|records| deciding(records.values())) else {
                     continue;
                 };
                 all.push(agent(r, session, window, block, &label, &tab_label(m, w)));
@@ -464,11 +550,7 @@ fn agent(
         window: window.to_owned(),
         block: block.to_owned(),
         state: state(r.state),
-        waiting_for: r.kind.map(|k| match k {
-            BlockedKind::Permission => WaitingFor::Permission,
-            BlockedKind::Question => WaitingFor::Question,
-            BlockedKind::Auth => WaitingFor::Auth,
-        }),
+        waiting_for: r.kind.map(waiting_for),
         app: plain(r.app.as_deref().unwrap_or("program"), 32),
         message: r.msg.as_deref().or(r.title.as_deref()).map(|t| plain(t, 200)),
         place: format!("{} / {tab}", plain(session_label, 40)),
@@ -626,6 +708,50 @@ mod tests {
         assert_eq!(s.agents[1].app, "cargo");
         assert_eq!(s.sessions[0].state, AgentState::Blocked);
         assert_eq!(s.sessions[1].state, AgentState::Idle);
+    }
+
+    #[test]
+    fn a_tab_speaks_with_its_most_pressing_program_as_the_core_folds_it() {
+        let mut m = model();
+        m.activity_epoch = 3;
+        let s = Snapshot::new(&m);
+        assert_eq!((s.activity.len(), s.activity_epoch), (1, 3), "only sessions whose layout is known");
+        let tab = |m: &HostModel| Snapshot::new(m).activity.into_iter().next().expect("one tab");
+        let t = tab(&m);
+        assert_eq!((t.session.as_str(), t.window.as_str()), ("session:a", "window:1"));
+        assert_eq!((t.tab.as_str(), t.session_label.as_str()), ("Shell", "work"));
+        assert_eq!((t.state, t.waiting_for), (AgentState::Blocked, Some(WaitingFor::Permission)));
+        assert_eq!(t.message.as_deref(), Some("Run tests?"), "plain text only");
+        assert_eq!(t.program.as_deref(), Some("claude-code"));
+        assert!(!t.live, "read back on connecting, not watched");
+        assert_eq!(t.progress, None);
+
+        // Working outranks Done here (matching the core).
+        let record = |v| StatusRecord::parse(&v);
+        let report = |m: &mut HostModel, block: &str, v| {
+            m.activity.entry(block.into()).or_default().insert(String::new(), record(v));
+        };
+        m.activity.clear();
+        report(&mut m, "block:1", json!({"state": "done", "app": "make"}));
+        report(&mut m, "block:2", json!({"state": "working", "app": "cargo", "progress": 40}));
+        let t = tab(&m);
+        assert_eq!((t.state, t.program.as_deref()), (AgentState::Working, Some("cargo")));
+        assert_eq!(t.progress, Some(Progress::Working(Some(40))), "a working program's own percentage");
+        m.progress.insert("block:1".into(), TerminalProgress::Paused(Some(60)));
+        assert_eq!(tab(&m).progress, Some(Progress::Paused(Some(60))), "a progress report wins");
+        m.progress.insert("block:2".into(), TerminalProgress::Error(None));
+        assert_eq!(tab(&m).progress, Some(Progress::Failed(None)), "a failed report outranks a pause");
+
+        m.activity.clear();
+        m.progress.clear();
+        m.programs.insert("block:2".into(), "htop".into());
+        let t = tab(&m);
+        assert_eq!((t.state, t.program.as_deref(), t.progress, t.live), (AgentState::Idle, Some("htop"), None, false));
+        let mut watched = record(json!({"state": "blocked"}));
+        watched.live = true;
+        m.activity.entry("block:1".into()).or_default().insert(String::new(), watched);
+        let t = tab(&m);
+        assert_eq!((t.state, t.waiting_for, t.live), (AgentState::Blocked, None, true), "reported while connected");
     }
 
     #[test]

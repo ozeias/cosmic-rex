@@ -3,7 +3,7 @@
 //! Creates one throwaway session, uses only that, and destroys it at the end whatever happens.
 //! A second client stands in for the Mac app. Prints nothing about any other session.
 use rex_backend::{
-    AgentState, AnswerKey, Host, Key, KeyAction, Outcome, Pointer, Reply, Select, Size, Snapshot, WaitingFor,
+    AgentState, AnswerKey, Host, Key, KeyAction, Outcome, Pointer, Progress, Reply, Select, Size, Snapshot, WaitingFor,
 };
 use rex_rune::connection::{HostCommand, HostConnection, HumanClose, NewSession, OwnMode};
 use std::{
@@ -191,6 +191,34 @@ fn titled(host: &Host, block: &str) -> Check {
     ensure(agent.message.as_deref() == Some("Building docs"), "a status with only a title shows the title")
 }
 
+/// Verify that tab activity folds live OSC 7501 reports (working with progress, blocked, then cleared).
+fn tab_activity(host: &Host, block: &str) -> Check {
+    let report = |pairs: &str| format!(r"printf '\033]7501;{pairs}\033\\'");
+    let script = [
+        report("state=working:app=live-activity:progress=40"),
+        report("state=blocked:kind=question:app=live-activity"),
+        report("state=clear"),
+    ]
+    .join("; sleep 4; ");
+    run(host, block, &format!("sh -c {}", quote(&script)));
+    let tab = || {
+        let s = host.snapshot();
+        let window = s.tab.clone()?;
+        s.activity.into_iter().find(|a| a.window == window && s.session.as_ref() == Some(&a.session))
+    };
+    let t = until("the working report on its tab", 15, || tab().filter(|t| t.state == AgentState::Working))?;
+    println!("      tab activity: {:?}, {:?}, live {}, {:?}", t.state, t.progress, t.live, t.program);
+    ensure(
+        t.live && t.progress == Some(Progress::Working(Some(40))) && t.program.as_deref() == Some("live-activity"),
+        "a tab carries its program's live report and progress",
+    )?;
+    let t = until("the blocked report on its tab", 15, || tab().filter(|t| t.state == AgentState::Blocked))?;
+    ensure(t.live && t.waiting_for == Some(WaitingFor::Question), "and says when the program waits on you")?;
+    until("the report to clear", 15, || tab().filter(|t| t.state == AgentState::Idle))?;
+    pass("and goes idle when the program clears it");
+    Ok(())
+}
+
 /// Verify that an unnamed tab and its pane display the program's terminal title.
 fn tab_titled(host: &Host, block: &str) -> Check {
     // Sleep so the shell prompt doesn't immediately overwrite the title.
@@ -341,6 +369,7 @@ fn checks(mac: &HostConnection, host: &Host, block: &str, session: &str) -> Chec
     selecting(host, block)?;
     answers(host, block, session)?;
     titled(host, block)?;
+    tab_activity(host, block)?;
     tab_titled(host, block)?;
     rechecked(host, block)?;
 

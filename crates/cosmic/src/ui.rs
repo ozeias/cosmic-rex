@@ -5,6 +5,7 @@ use cosmic::{
     iced::{Alignment, Background, Border, Color, Length},
     theme, widget,
 };
+use crate::activity::Tone;
 use rex_backend::{Agent, AgentState, BoxConfig, Session, Snapshot, TailnetMachine, WaitingFor};
 
 /// Box identity only, never status. Dark enough for white text, far apart in hue and lightness.
@@ -280,6 +281,44 @@ pub struct TabItem<'a> {
     pub id: &'a str,
     pub label: &'a str,
     pub active: bool,
+    pub word: Option<(std::borrow::Cow<'static, str>, Tone)>,
+    pub bar: Option<(Option<u8>, Tone)>,
+}
+
+pub fn tone(tone: Tone, t: &Theme) -> Color {
+    let c = t.cosmic();
+    match tone {
+        Tone::Warning => c.warning_color().into(),
+        Tone::Danger => c.destructive_color().into(),
+        Tone::Accent => c.accent_color().into(),
+        Tone::Muted => Color { a: 0.6, ..Color::from(c.on_bg_color()) },
+    }
+}
+
+/// 2 px bottom progress bar (reserves 2 px when absent so tab height stays fixed).
+fn progress<'a>(bar: Option<(Option<u8>, Tone)>) -> Element<'a, Message> {
+    let piece = |width, alpha: Option<f32>| {
+        widget::container(widget::space::horizontal()).width(width).height(2).class(theme::Container::custom(move |t: &Theme| {
+            let color = match alpha {
+                Some(a) => Color { a, ..bar.map_or(Color::TRANSPARENT, |(_, k)| tone(k, t)) },
+                None => Color { a: 0.08, ..Color::from(t.cosmic().on_bg_color()) },
+            };
+            widget::container::Style {
+                background: Some(Background::Color(color)),
+                border: Border { radius: 1.0.into(), ..Default::default() },
+                ..Default::default()
+            }
+        }))
+    };
+    match bar {
+        None => widget::space::vertical().height(2).into(),
+        Some((None, _)) => piece(Length::Fill, Some(0.35)).into(),
+        Some((Some(n), _)) if n >= 100 => piece(Length::Fill, Some(1.0)).into(),
+        Some((Some(n), _)) => {
+            let done = u16::from(n.max(2));
+            widget::row![piece(Length::FillPortion(done), Some(1.0)), piece(Length::FillPortion(100 - done), None)].into()
+        }
+    }
 }
 
 /// The tab strip, as in Rex: one tray across the title bar, the open tab a raised pill, the others
@@ -302,7 +341,7 @@ pub fn tabs<'a>(tabs: Vec<TabItem<'a>>, hovered: Option<&str>, new_tab: Option<M
         } else {
             widget::space::horizontal().into()
         };
-        let face = widget::row::with_capacity(3)
+        let face = widget::row::with_capacity(4)
             .spacing(8)
             .align_y(Alignment::Center)
             .push(tab_icon(tab.active))
@@ -311,10 +350,13 @@ pub fn tabs<'a>(tabs: Vec<TabItem<'a>>, hovered: Option<&str>, new_tab: Option<M
                     .width(Length::Fill)
                     .align_y(cosmic::iced::alignment::Vertical::Center),
             )
+            .push_maybe(tab.word.clone().map(|(word, k)| {
+                widget::text::caption(word).class(theme::Text::Color(tone(k, &theme::active())))
+            }))
             .push(widget::container(close).center_x(Length::Fixed(20.0)));
-        let button = widget::button::custom(face)
-            .padding([5, 4, 5, 6])
-            .width(Length::Fixed(180.0))
+        let button = widget::button::custom(widget::column![face, progress(tab.bar)].spacing(0))
+            .padding([5, 4, 3, 6])
+            .width(Length::Fixed(if tab.word.is_some() { 250.0 } else { 180.0 }))
             .class(tab_class(tab.active))
             .on_press(Message::Tab(tab.id.to_owned()));
         let items = menu::items(

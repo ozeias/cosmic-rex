@@ -150,7 +150,7 @@ impl Demo {
 
 /// Invented boxes, sessions and agents.
 pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
-    use crate::{Agent, AgentState as S, BoxConfig, Session, Snapshot, Tab, WaitingFor};
+    use crate::{Agent, AgentState as S, BoxConfig, Progress, Session, Snapshot, Tab, TabActivity, WaitingFor};
     let config = |n: u8, label: &str, monogram: &str| BoxConfig {
         id: format!("box-{n}"),
         label: label.into(),
@@ -180,6 +180,18 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
         live: true,
     };
     let tab = |id: &str| Tab { id: id.into(), label: id.into() };
+    let activity = |window: &str, state, progress| TabActivity {
+        session: "api-refactor".into(),
+        window: window.into(),
+        tab: window.into(),
+        session_label: "api-refactor".into(),
+        state,
+        waiting_for: (state == S::Blocked).then_some(WaitingFor::Permission),
+        message: None,
+        program: None,
+        live: false,
+        progress,
+    };
     let studio = Snapshot {
         connected: true,
         sessions: vec![
@@ -194,6 +206,11 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
         agents: vec![
             agent("api-refactor", "tests", S::Blocked, Some(WaitingFor::Permission), "claude-code", "Run cargo test --workspace?"),
             agent("billing-migration", "run", S::Working, None, "codex", "Updating the invoice schema"),
+        ],
+        activity: vec![
+            activity("tests", S::Blocked, None),
+            activity("server", S::Working, Some(Progress::Working(Some(35)))),
+            activity("shell", S::Idle, Some(Progress::Paused(Some(60)))),
         ],
         ..Default::default()
     };

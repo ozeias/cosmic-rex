@@ -31,7 +31,8 @@ pub use setup::{
 };
 pub use tailnet::{TailnetMachine, tailnet};
 pub use model::{
-    Agent, AgentState, Compatibility, PaneLink, PaneView, ServerView, Session, Size, Snapshot, Tab, WaitingFor, plain,
+    Agent, AgentState, Compatibility, PaneLink, PaneView, Progress, ServerView, Session, Size, Snapshot, Tab,
+    TabActivity, WaitingFor, plain,
 };
 
 /// Call once before anything else.

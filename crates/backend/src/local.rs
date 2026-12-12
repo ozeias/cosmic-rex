@@ -399,6 +399,8 @@ impl Local {
                 })
                 .collect(),
             agents: Vec::new(),
+            activity: Vec::new(),
+            activity_epoch: 0,
             server: None,
         }
     }

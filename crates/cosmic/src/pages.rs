@@ -1,6 +1,7 @@
 //! Settings pages and inbox rendered in the right-hand context drawer.
 use crate::{
     Message,
+    activity::Settings,
     contrast::Contrast,
     grid,
     ui::{self, Toolbar, ViewCommand},
@@ -16,6 +17,7 @@ use rex_backend::{BoxConfig, Compatibility, Snapshot};
 pub enum Page {
     #[default]
     Inbox,
+    Notifications,
     Server,
     Hosts,
     Interface,
@@ -24,11 +26,13 @@ pub enum Page {
 }
 
 impl Page {
-    pub const SETTINGS: [Self; 5] = [Self::Server, Self::Hosts, Self::Interface, Self::Terminal, Self::Shortcuts];
+    pub const SETTINGS: [Self; 6] =
+        [Self::Notifications, Self::Server, Self::Interface, Self::Terminal, Self::Hosts, Self::Shortcuts];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::Inbox => "Inbox",
+            Self::Notifications => "Notifications",
             Self::Server => "Server",
             Self::Hosts => "Remote Hosts",
             Self::Interface => "Interface",
@@ -40,6 +44,7 @@ impl Page {
     pub fn menu_label(self) -> &'static str {
         match self {
             Self::Inbox => "Inbox…",
+            Self::Notifications => "Notifications…",
             Self::Server => "Server…",
             Self::Hosts => "Remote Hosts…",
             Self::Interface => "Interface…",
@@ -111,6 +116,44 @@ pub fn interface<'a>(toolbar: Toolbar, vim: bool) -> Element<'a, Message> {
             .toggler(vim, Message::Vim),
     );
     page(vec![toolbar.into(), keyboard.into()])
+}
+
+pub fn notifications(s: Settings, tested: Option<&Result<(), String>>) -> Element<'_, Message> {
+    let set = Message::Notifications;
+    let activity = settings::section()
+        .title("Program activity")
+        .add(
+            settings::item::builder("Show activity in tabs")
+                .description("Tabs say when a program needs you, fails or finishes, and show its progress.")
+                .toggler(s.in_tabs, move |on| set(Settings { in_tabs: on, ..s })),
+        )
+        .add(
+            settings::item::builder("Show Working in tabs")
+                .description("Also says Working while a program works without reporting progress.")
+                .toggler(s.working_in_tabs, move |on| set(Settings { working_in_tabs: on, ..s })),
+        );
+    let test = match tested {
+        None => "Posts one notification now.".to_owned(),
+        Some(Ok(())) => "Sent. If nothing appeared, check COSMIC's notification settings.".to_owned(),
+        Some(Err(why)) => format!("Not sent: {why}."),
+    };
+    let system = settings::section()
+        .title("System notifications")
+        .add(
+            settings::item::builder("Show system notifications")
+                .description("A desktop notification when a program changes state in a tab you can't see. Clicking it opens that tab.")
+                .toggler(s.system, move |on| set(Settings { system: on, ..s })),
+        )
+        .add(settings::item::builder("Working").description("A program starts working.").toggler(s.working, move |on| set(Settings { working: on, ..s })))
+        .add(settings::item::builder("Blocked").description("A program waits on you.").toggler(s.blocked, move |on| set(Settings { blocked: on, ..s })))
+        .add(settings::item::builder("Error").description("A program reports an error.").toggler(s.error, move |on| set(Settings { error: on, ..s })))
+        .add(settings::item::builder("Done").description("A program finishes.").toggler(s.done, move |on| set(Settings { done: on, ..s })))
+        .add(
+            settings::item::builder("Test notification")
+                .description(test)
+                .control(widget::button::standard("Send").on_press(Message::TestNotification)),
+        );
+    page(vec![activity.into(), system.into()])
 }
 
 pub fn hosts(rows: Vec<ui::BoxRow<'_>>) -> Element<'_, Message> {
