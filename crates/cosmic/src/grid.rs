@@ -386,8 +386,8 @@ pub enum Shortcut {
     FontBigger,
     FontSmaller,
     FontReset,
-    /// Open session `n` (1 to 9).
-    Session(u8),
+    /// Go to tab `n` (1 to 9), or open session `n` while the session menu is open.
+    Number(u8),
     NewSession,
     /// Toggle the session menu.
     Sessions,
@@ -500,23 +500,9 @@ impl<'a, M> Grid<'a, M> {
     }
 
     fn chip(&self, pane: &PaneView, rect: Rectangle) -> Option<(Rectangle, String)> {
-        let grid = pane.frame.as_ref().map(|f| format!(" · {}×{}", f.cols(), f.rows())).unwrap_or_default();
-        let (long, short) = match pane.size {
-            Owner::Here => return None,
-            Owner::Elsewhere => ("Sized elsewhere", "Elsewhere"),
-            Owner::Unclaimed => ("Unclaimed", "Unclaimed"),
-        };
+        let grid = pane.frame.as_ref().map(|f| (f.cols(), f.rows()));
         let end = self.header_end(rect) - 22.0;
-        // Shortened rather than dropped: whose size this is must never go unsaid.
-        [
-            format!("{long}{grid} · Fit here"),
-            format!("{long} · Fit here"),
-            format!("{short} · Fit here"),
-            format!("⊡ {short}"),
-            "⊡".to_owned(),
-        ]
-        .into_iter()
-        .find_map(|text| {
+        chip_texts(pane.size, pane.owner.as_deref(), grid).into_iter().find_map(|text| {
             let width = text.chars().count() as f32 * 5.9 + 18.0;
             let fits = width + 100.0 < end - rect.x || text == "⊡";
             fits.then_some((Rectangle { x: end - width, y: rect.y + 7.0, width, height: HEADER - 14.0 }, text))
@@ -1104,6 +1090,24 @@ impl<'a, M: 'a> From<Grid<'a, M>> for cosmic::Element<'a, M> {
     }
 }
 
+/// Candidate labels for a pane's size chip, longest first (empty when sized by this window).
+fn chip_texts(size: Owner, owner: Option<&str>, grid: Option<(u16, u16)>) -> Vec<String> {
+    let (long, short) = match (size, owner) {
+        (Owner::Here, _) => return Vec::new(),
+        (Owner::Elsewhere, Some(name)) => (format!("Sized by {name}"), "Elsewhere"),
+        (Owner::Elsewhere, None) => ("Sized elsewhere".to_owned(), "Elsewhere"),
+        (Owner::Unclaimed, _) => ("Unclaimed".to_owned(), "Unclaimed"),
+    };
+    let grid = grid.map(|(cols, rows)| format!(" · {cols}×{rows}")).unwrap_or_default();
+    vec![
+        format!("{long}{grid} · Fit here"),
+        format!("{long} · Fit here"),
+        format!("{short} · Fit here"),
+        format!("⊡ {short}"),
+        "⊡".to_owned(),
+    ]
+}
+
 /// App shortcuts use Ctrl+Shift so plain Ctrl combinations (like Ctrl+2 and Ctrl+3) pass through to programs.
 pub(crate) fn shortcut(key: &keyboard::key::Physical, m: keyboard::Modifiers) -> Option<Shortcut> {
     use keyboard::key::{Code, Physical};
@@ -1136,15 +1140,15 @@ pub(crate) fn shortcut(key: &keyboard::key::Physical, m: keyboard::Modifiers) ->
         Code::KeyS => Shortcut::Fit,
         Code::KeyN => Shortcut::NewSession,
         Code::KeyK => Shortcut::Sessions,
-        Code::Digit1 => Shortcut::Session(1),
-        Code::Digit2 => Shortcut::Session(2),
-        Code::Digit3 => Shortcut::Session(3),
-        Code::Digit4 => Shortcut::Session(4),
-        Code::Digit5 => Shortcut::Session(5),
-        Code::Digit6 => Shortcut::Session(6),
-        Code::Digit7 => Shortcut::Session(7),
-        Code::Digit8 => Shortcut::Session(8),
-        Code::Digit9 => Shortcut::Session(9),
+        Code::Digit1 => Shortcut::Number(1),
+        Code::Digit2 => Shortcut::Number(2),
+        Code::Digit3 => Shortcut::Number(3),
+        Code::Digit4 => Shortcut::Number(4),
+        Code::Digit5 => Shortcut::Number(5),
+        Code::Digit6 => Shortcut::Number(6),
+        Code::Digit7 => Shortcut::Number(7),
+        Code::Digit8 => Shortcut::Number(8),
+        Code::Digit9 => Shortcut::Number(9),
         _ => return None,
     })
 }
@@ -1183,8 +1187,8 @@ mod tests {
         use keyboard::key::{Code, Physical};
         let (ctrl, shift) = (keyboard::Modifiers::CTRL, keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT);
         let at = |c, m| shortcut(&Physical::Code(c), m);
-        assert_eq!(at(Code::Digit1, shift), Some(Shortcut::Session(1)));
-        assert_eq!(at(Code::Digit9, shift), Some(Shortcut::Session(9)));
+        assert_eq!(at(Code::Digit1, shift), Some(Shortcut::Number(1)));
+        assert_eq!(at(Code::Digit9, shift), Some(Shortcut::Number(9)));
         assert_eq!(at(Code::KeyN, shift), Some(Shortcut::NewSession));
         assert_eq!(at(Code::KeyK, shift), Some(Shortcut::Sessions));
         for code in [Code::Digit1, Code::Digit2, Code::Digit3, Code::Digit9, Code::KeyN, Code::KeyK] {
@@ -1192,6 +1196,17 @@ mod tests {
             assert_eq!(at(code, shift | keyboard::Modifiers::ALT), None);
         }
         assert_eq!(at(Code::Digit0, shift), Some(Shortcut::FontReset), "0 stays the font size");
+    }
+
+    #[test]
+    fn a_pane_sized_elsewhere_names_the_device_until_there_is_no_room() {
+        let named = chip_texts(Owner::Elsewhere, Some("Ozeias’s MacBook Pro"), Some((120, 40)));
+        assert_eq!(named[0], "Sized by Ozeias’s MacBook Pro · 120×40 · Fit here");
+        assert_eq!(named[1], "Sized by Ozeias’s MacBook Pro · Fit here");
+        assert_eq!(named[2..], ["Elsewhere · Fit here", "⊡ Elsewhere", "⊡"]);
+        assert_eq!(chip_texts(Owner::Elsewhere, None, None)[0], "Sized elsewhere · Fit here", "no name yet");
+        assert_eq!(chip_texts(Owner::Unclaimed, Some("ignored"), None)[0], "Unclaimed · Fit here");
+        assert!(chip_texts(Owner::Here, Some("MacBook"), Some((80, 24))).is_empty(), "sized here: no chip");
     }
 
     #[test]

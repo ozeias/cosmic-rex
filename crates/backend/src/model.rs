@@ -109,6 +109,8 @@ pub struct PaneView {
     pub focused: bool,
     pub title: String,
     pub size: Size,
+    /// Display name of the remote client sizing this pane, if known.
+    pub owner: Option<String>,
     pub link: PaneLink,
     pub state: AgentState,
     /// Typed but not yet echoed, to draw from the cursor on. Local echo; may be wrong.
@@ -211,8 +213,9 @@ impl Snapshot {
                     };
                     PaneView {
                         focused: focused == Some(p.block.as_str()),
-                        title: pane_title(m, &p.block),
+                        title: layer_block(window, &p.block).map_or_else(|| UNNAMED.to_owned(), |b| pane_title(m, b)),
                         size: size(m, m.selected.as_deref().unwrap_or_default(), &p.block),
+                        owner: None,
                         state: agents
                             .iter()
                             .find(|a| a.block == p.block)
@@ -249,25 +252,39 @@ fn about(m: &HostModel, session: &str) -> String {
         .iter()
         .find(|w| w.window_id == view.active_window_id)
         .or(view.windows.first());
-    window.and_then(|w| w.focused_block_id.as_deref()).map_or_else(String::new, |b| pane_title(m, b))
+    window.and_then(focused_block).map_or_else(String::new, |b| pane_title(m, b))
 }
 
-fn pane_title(m: &HostModel, block: &str) -> String {
-    let title = m.title(block).or(m.programs.get(block).map(String::as_str));
-    plain(title.unwrap_or(DEFAULT_TAB_LABEL), 60)
+/// Display name for a pane: its terminal title while the server label is still the default
+/// flavor name (such as `shell`), otherwise the server label. Matches rex-rune's `pane_name`.
+fn pane_title(m: &HostModel, block: &rexrs::api::session::LayerBlock) -> String {
+    let label = block.label.as_deref().filter(|l| !l.is_empty());
+    let flavor = block.flavor.as_deref().and_then(|f| f.rsplit('.').next());
+    let default = block.creator_name.as_deref() == Some(TERMINAL) && label.is_none_or(|l| flavor == Some(l));
+    let title = default.then(|| m.title(block.block_id.as_deref()?)).flatten();
+    plain(title.or(label).unwrap_or(UNNAMED), 60)
 }
 
-pub(crate) fn size(m: &HostModel, session: &str, block: &str) -> Size {
-    let owner = m
-        .views
+fn layer_block<'a>(
+    window: Option<&'a rexrs::api::session::Window>,
+    block: &str,
+) -> Option<&'a rexrs::api::session::LayerBlock> {
+    window?.layers.iter().flat_map(|l| &l.blocks).find(|b| b.block_id.as_deref() == Some(block))
+}
+
+pub(crate) fn owner<'a>(m: &'a HostModel, session: &str, block: &str) -> Option<&'a str> {
+    m.views
         .get(session)
         .into_iter()
         .flat_map(|v| &v.windows)
         .flat_map(|w| &w.layers)
         .flat_map(|l| &l.blocks)
         .find(|b| b.block_id.as_deref() == Some(block))
-        .and_then(|b| b.owner.as_deref());
-    match owner {
+        .and_then(|b| b.owner.as_deref())
+}
+
+pub(crate) fn size(m: &HostModel, session: &str, block: &str) -> Size {
+    match owner(m, session, block) {
         None | Some("") => Size::Unclaimed,
         Some(id) if id == m.client_id => Size::Here,
         Some(_) => Size::Elsewhere,
@@ -284,15 +301,29 @@ fn state(s: ProgramState) -> AgentState {
     }
 }
 
+const UNNAMED: &str = "Terminal";
+
+/// Returns true if the tab still has a default label (empty, "Shell", or "Window <last-8-of-id>"),
+/// matching rex-rune's `default_title`.
+fn default_tab_label(w: &rexrs::api::session::Window) -> bool {
+    let label = w.label.as_deref().filter(|l| !l.is_empty());
+    let generated = label.and_then(|l| l.strip_prefix("Window ")).is_some_and(|suffix| {
+        suffix.len() == 8 && w.window_id.as_deref().is_some_and(|id| id.ends_with(suffix))
+    });
+    generated || label.is_none_or(|l| l == DEFAULT_TAB_LABEL)
+}
+
+fn focused_block(w: &rexrs::api::session::Window) -> Option<&rexrs::api::session::LayerBlock> {
+    let mut blocks = w.layers.iter().flat_map(|l| &l.blocks);
+    let focused = w.focused_block_id.as_deref();
+    blocks.clone().find(|b| b.block_id.is_some() && b.block_id.as_deref() == focused).or_else(|| blocks.next())
+}
+
+/// Tab label, falling back to the focused pane's terminal title when the tab is unnamed.
 fn tab_label(m: &HostModel, w: &rexrs::api::session::Window) -> String {
-    let label = w.label.as_deref().unwrap_or_default();
-    let title = w.focused_block_id.as_deref().and_then(|b| m.title(b));
-    let text = if label.is_empty() || label == DEFAULT_TAB_LABEL {
-        title.unwrap_or(DEFAULT_TAB_LABEL)
-    } else {
-        label
-    };
-    plain(text, 40)
+    let label = w.label.as_deref().filter(|l| !l.is_empty());
+    let title = default_tab_label(w).then(|| focused_block(w).and_then(|b| m.title(b.block_id.as_deref()?))).flatten();
+    plain(title.or(label).unwrap_or(UNNAMED), 40)
 }
 
 fn agents(m: &HostModel) -> Vec<Agent> {
@@ -450,6 +481,47 @@ mod tests {
         assert_eq!(s.agents[1].app, "cargo");
         assert_eq!(s.sessions[0].state, AgentState::Blocked);
         assert_eq!(s.sessions[1].state, AgentState::Idle);
+    }
+
+    #[test]
+    fn a_tab_shows_its_panes_title_until_someone_names_it() {
+        let mut m = model();
+        m.titles.insert("block:2".into(), ("TODO list item 1".into(), None));
+        let named = |m: &mut HostModel, id: &str, label: Option<&str>| {
+            let w = &mut m.views.get_mut("session:a").unwrap().windows[0];
+            w.window_id = Some(id.into());
+            w.label = label.map(str::to_owned);
+            Snapshot::new(m).tabs[0].label.clone()
+        };
+        let id = "window:01a25165-5229-7190-8991-4afdc559dae3";
+        assert_eq!(named(&mut m, id, None), "TODO list item 1");
+        assert_eq!(named(&mut m, id, Some("")), "TODO list item 1");
+        assert_eq!(named(&mut m, id, Some("Shell")), "TODO list item 1");
+        assert_eq!(named(&mut m, id, Some("Window c559dae3")), "TODO list item 1", "the server's default");
+        let other = "window:01a265c9-23b6-771b-a051-1a80041ab902";
+        assert_eq!(named(&mut m, other, Some("Window c559dae3")), "Window c559dae3", "named after another window");
+        assert_eq!(named(&mut m, id, Some("Work")), "Work", "a chosen name");
+        m.titles.clear();
+        assert_eq!(named(&mut m, id, Some("Window c559dae3")), "Window c559dae3", "no title: the label");
+        assert_eq!(named(&mut m, id, None), "Terminal");
+    }
+
+    #[test]
+    fn a_pane_shows_its_title_while_its_label_is_its_terminals_own() {
+        let mut m = model();
+        m.titles.insert("block:2".into(), ("htop".into(), None));
+        let titled = |m: &mut HostModel, label: Option<&str>| {
+            let b = &mut m.views.get_mut("session:a").unwrap().windows[0].layers[0].blocks[1];
+            b.label = label.map(str::to_owned);
+            b.flavor = Some("com.superlogical.terminal.shell".into());
+            Snapshot::new(m).panes[1].title.clone()
+        };
+        assert_eq!(titled(&mut m, None), "htop");
+        assert_eq!(titled(&mut m, Some("shell")), "htop");
+        assert_eq!(titled(&mut m, Some("logs")), "logs", "a chosen name");
+        m.titles.clear();
+        assert_eq!(titled(&mut m, Some("shell")), "shell");
+        assert_eq!(titled(&mut m, None), "Terminal");
     }
 
     #[test]

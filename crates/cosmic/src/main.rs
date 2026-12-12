@@ -37,6 +37,7 @@ const CLOSE_WAIT: Duration = Duration::from_secs(5);
 const SETTINGS_VERSION: u64 = 1;
 const CONTRAST_KEY: &str = "minimum_contrast";
 const LAST_SESSION_KEY: &str = "last_session";
+const TOOLBAR_KEY: &str = "toolbar_layout";
 fn switcher_filter() -> widget::Id {
     widget::Id::new("session-filter")
 }
@@ -145,6 +146,8 @@ enum Message {
     CloseSwitcher,
     FocusSwitcher,
     SwitcherFilter(String),
+    /// Move session menu selection (-1 up, 1 down).
+    SwitcherMove(isize),
     SwitcherEnter,
     Pick(switcher::Pick),
     /// App shortcut pressed while no terminal has keyboard focus.
@@ -226,7 +229,7 @@ enum Dialog {
         tailnet: Option<Result<Vec<TailnetMachine>, String>>,
     },
     Remove(BoxConfig),
-    Fit { config: BoxConfig, session: String, block: String },
+    Fit { config: BoxConfig, session: String, block: String, owner: Option<String> },
     Answer(Box<Answer>),
     /// Ends programs, so it asks, and Close stays inert until `armed`.
     CloseTab { config: BoxConfig, session: String, window: String, label: String, number: u64, armed: bool },
@@ -259,6 +262,12 @@ struct Answer {
     reply: String,
     sending: bool,
     outcome: Option<String>,
+}
+
+#[derive(Default)]
+struct Switcher {
+    filter: String,
+    cursor: Option<switcher::Pick>,
 }
 
 struct App {
@@ -297,8 +306,8 @@ struct App {
     closing_panes: Vec<(String, String, Instant)>,
     /// The pane whose right-click menu opened last, on the box on screen.
     menu_pane: Option<String>,
-    /// Filter text while the session menu is open.
-    switcher: Option<String>,
+    switcher: Option<Switcher>,
+    toolbar: ui::Toolbar,
     /// Last active (endpoint, session_id), persisted to cosmic-config.
     last: Option<(String, String)>,
     /// A selection just made, by box, pane and revision: its text goes to the primary
@@ -506,7 +515,8 @@ impl App {
         if let Some((config, now)) = self.here()
             && let Some(session) = now.session.clone()
         {
-            self.dialog = Some(Dialog::Fit { config: config.clone(), session, block });
+            let owner = now.panes.iter().find(|p| p.block == block).and_then(|p| p.owner.clone());
+            self.dialog = Some(Dialog::Fit { config: config.clone(), session, block, owner });
         }
     }
 
@@ -522,9 +532,17 @@ impl App {
                 let pick = self.menu("").new_session();
                 return self.pick(pick);
             }
-            Shortcut::Session(n) => {
+            // Open session n when the switcher is open, otherwise switch to tab n.
+            Shortcut::Number(n) if self.switcher.is_some() => {
                 let pick = switcher::numbered(&self.rows(), n);
                 return self.pick(pick);
+            }
+            Shortcut::Number(n) => {
+                let tab = self.here().and_then(|(_, now)| {
+                    let mut open = now.tabs.iter().filter(|t| !self.closing(&t.id));
+                    open.nth(usize::from(n).checked_sub(1)?).map(|t| t.id.clone())
+                });
+                return tab.map_or_else(Task::none, |window| self.update(Message::Tab(window)));
             }
             Shortcut::Agents => return self.update(Message::ToggleInbox),
             Shortcut::FontBigger => return self.update(Message::View(ui::ViewCommand::Bigger)),
@@ -578,7 +596,7 @@ impl App {
             | Shortcut::FontReset
             | Shortcut::Sessions
             | Shortcut::NewSession
-            | Shortcut::Session(_) => {}
+            | Shortcut::Number(_) => {}
         }
         Task::none()
     }
@@ -603,6 +621,8 @@ impl App {
                 let shown = self.show_box(&id);
                 Task::batch([shown, self.refresh()])
             }
+            switcher::Pick::Show { id } => self.show_box(&id),
+            switcher::Pick::AddHost => self.update(Message::AddBox),
         }
     }
 
@@ -703,6 +723,11 @@ impl Application for App {
             .and_then(|s| cosmic::cosmic_config::ConfigGet::get::<f32>(s, CONTRAST_KEY).ok())
             .map(contrast::Contrast::from_ratio)
             .unwrap_or_default();
+        let toolbar = settings
+            .as_ref()
+            .and_then(|s| cosmic::cosmic_config::ConfigGet::get::<String>(s, TOOLBAR_KEY).ok())
+            .and_then(|key| ui::Toolbar::from_key(&key))
+            .unwrap_or_default();
         let cache = Cache::default();
         cache.set_contrast(contrast.ratio());
         let mut app = Self {
@@ -727,6 +752,7 @@ impl Application for App {
             closing_panes: Vec::new(),
             menu_pane: None,
             switcher: None,
+            toolbar,
             last,
             primary: None,
             copy_problem: None,
@@ -758,11 +784,11 @@ impl Application for App {
     }
 
     fn nav_model(&self) -> Option<&nav_bar::Model> {
-        Some(&self.nav)
+        (self.toolbar == ui::Toolbar::Left).then_some(&self.nav)
     }
 
     fn nav_bar(&self) -> Option<Element<'_, cosmic::Action<Message>>> {
-        if !self.core.nav_bar_active() {
+        if self.toolbar != ui::Toolbar::Left || !self.core.nav_bar_active() {
             return None;
         }
         Some(ui::sidebar(self.rows(), self.current.as_deref()).map(cosmic::Action::App))
@@ -775,19 +801,31 @@ impl Application for App {
             smaller: self.font_size > FONT_MIN,
             reset: self.font_size != self.args.font_size,
             contrast: self.contrast,
+            toolbar: self.toolbar,
         });
         // Render the switcher even when disconnected so the user can switch away.
         let Some(config) = self.current.as_deref().and_then(|id| self.boxes.config(id)) else { return vec![view] };
         let now = self.here().map(|(_, s)| s);
-        let session = now.and_then(|now| now.sessions.iter().find(|s| Some(&s.id) == now.session.as_ref()));
-        let button = ui::switcher_button(config, session.map(|s| s.label.as_str()), self.switcher.is_some());
-        let mut place = widget::popover(button)
-            .position(widget::popover::Position::Bottom)
-            .on_close(Message::CloseSwitcher);
-        if let Some(filter) = &self.switcher {
-            place = place.popup(ui::switcher(self.menu(filter), filter));
+        let mut out = vec![view];
+        // In Left layout the sidebar replaces the button, so Ctrl+Shift+K anchors to a 1px spacer.
+        let button = (self.toolbar == ui::Toolbar::Above).then(|| {
+            let shown = now.and_then(|now| {
+                let index = now.sessions.iter().position(|s| Some(&s.id) == now.session.as_ref())?;
+                Some(ui::Shown { session: &now.sessions[index], index, count: now.sessions.len() })
+            });
+            ui::switcher_button(config, shown, self.switcher.is_some())
+        });
+        if button.is_some() || self.switcher.is_some() {
+            let anchor = button.unwrap_or_else(|| widget::space::horizontal().width(1).into());
+            let mut place =
+                widget::popover(anchor).position(widget::popover::Position::Bottom).on_close(Message::CloseSwitcher);
+            if let Some(open) = &self.switcher {
+                let menu = self.menu(&open.filter);
+                let highlight = menu.highlight(open.cursor.as_ref());
+                place = place.popup(ui::switcher(menu, &open.filter, highlight));
+            }
+            out.extend([widget::space::horizontal().width(8).into(), place.into()]);
         }
-        let mut out = vec![view, widget::space::horizontal().width(8).into(), place.into()];
         // Tabs live in the title bar, as pills, whether or not the sidebar is open.
         if let Some(now) = now.filter(|now| !now.tabs.is_empty()) {
             out.push(widget::space::horizontal().width(12).into());
@@ -968,12 +1006,18 @@ impl Application for App {
                 )
                 .secondary_action(cancel())
                 .into(),
-            Dialog::Fit { config, session, block } => widget::dialog()
+            Dialog::Fit { config, session, block, owner } => widget::dialog()
                 .title("Fit this pane here?")
-                .body(format!(
-                    "It re-wraps for every device viewing this pane on {}, including a Mac or phone.",
-                    config.label
-                ))
+                .body(match owner {
+                    Some(owner) => format!(
+                        "{owner} sizes it now. It re-wraps for every device viewing this pane on {}, including {owner}.",
+                        config.label
+                    ),
+                    None => format!(
+                        "It re-wraps for every device viewing this pane on {}, including a Mac or phone.",
+                        config.label
+                    ),
+                })
                 .primary_action(widget::button::suggested("Fit here").on_press(Message::Fit(
                     config.id.clone(),
                     session.clone(),
@@ -1139,6 +1183,28 @@ impl Application for App {
                 _ => None,
             }
         }));
+        if self.switcher.is_some() {
+            all.push(cosmic::iced::event::listen_with(|event, status, _| {
+                use cosmic::iced::{Event, event::Status, keyboard};
+                use keyboard::{Key, key::Code, key::Named, key::Physical};
+                let Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, .. }) = event else {
+                    return None;
+                };
+                // Support Ctrl+J/Ctrl+K alongside arrow keys.
+                let vim = modifiers.control() && !modifiers.shift() && !modifiers.alt() && !modifiers.logo();
+                match (key, physical_key) {
+                    (Key::Named(Named::ArrowUp), _) => Some(Message::SwitcherMove(-1)),
+                    (Key::Named(Named::ArrowDown), _) => Some(Message::SwitcherMove(1)),
+                    (_, Physical::Code(Code::KeyK)) if vim => Some(Message::SwitcherMove(-1)),
+                    (_, Physical::Code(Code::KeyJ)) if vim => Some(Message::SwitcherMove(1)),
+                    // Reclaim menu shortcuts even when the search input captures Ctrl keys.
+                    (_, physical) if status == Status::Captured => grid::shortcut(&physical, modifiers)
+                        .filter(|s| matches!(s, Shortcut::Number(_) | Shortcut::Sessions | Shortcut::NewSession))
+                        .map(Message::Key),
+                    _ => None,
+                }
+            }));
+        }
         if self.args.stress {
             all.push(cosmic::iced::time::every(Duration::from_millis(16)).map(|_| Message::DemoTick));
         }
@@ -1270,11 +1336,25 @@ impl Application for App {
                     eprintln!("could not save the contrast setting: {error}");
                 }
             }
+            Message::View(ui::ViewCommand::Toolbar(toolbar)) => {
+                self.toolbar = toolbar;
+                self.switcher = None;
+                if toolbar == ui::Toolbar::Left {
+                    self.core.nav_bar_set_toggled(true);
+                }
+                if let Some(settings) = &self.settings
+                    && let Err(error) = cosmic::cosmic_config::ConfigSet::set(settings, TOOLBAR_KEY, toolbar.key())
+                {
+                    eprintln!("could not save the toolbar layout: {error}");
+                }
+            }
             Message::View(command) => {
                 let size = match command {
                     ui::ViewCommand::Bigger => self.font_size + FONT_STEP,
                     ui::ViewCommand::Smaller => self.font_size - FONT_STEP,
-                    ui::ViewCommand::Reset | ui::ViewCommand::Contrast(_) => self.args.font_size,
+                    ui::ViewCommand::Reset | ui::ViewCommand::Contrast(_) | ui::ViewCommand::Toolbar(_) => {
+                        self.args.font_size
+                    }
                 }
                 .clamp(FONT_MIN, FONT_MAX);
                 if size != self.font_size {
@@ -1354,7 +1434,10 @@ impl Application for App {
                     *armed = true;
                 }
             }
-            Message::SessionMenu(id, session) => self.menu_session = Some((id, session)),
+            Message::SessionMenu(id, session) => {
+                self.switcher = None;
+                self.menu_session = Some((id, session));
+            }
             Message::SessionCommand(command) => {
                 let Some((id, session)) = self.menu_session.clone() else { return Task::none() };
                 let (Some(config), Some(now)) = (self.boxes.config(&id), self.snapshot(&id)) else {
@@ -1469,6 +1552,7 @@ impl Application for App {
                 }
             }
             Message::KeySheet(id) => {
+                self.switcher = None;
                 self.dialog = self.boxes.config(&id).cloned().map(|config| Dialog::Key { config, checking: false, check: None, state: None });
                 return Task::perform(rex_backend::key_state(), |state| cosmic::Action::App(Message::KeyStateIs(state)));
             }
@@ -1656,19 +1740,27 @@ impl Application for App {
             Message::ToggleSwitcher => {
                 let shown = self.current.as_deref().and_then(|id| self.boxes.config(id)).is_some();
                 if self.switcher.take().is_none() && self.dialog.is_none() && shown {
-                    self.switcher = Some(String::new());
+                    self.switcher = Some(Switcher::default());
                     return widget::text_input::focus(switcher_filter());
                 }
             }
             Message::CloseSwitcher => self.switcher = None,
             Message::FocusSwitcher => return widget::text_input::focus(switcher_filter()),
             Message::SwitcherFilter(text) => {
-                if let Some(filter) = &mut self.switcher {
-                    *filter = text;
+                if let Some(open) = &mut self.switcher {
+                    *open = Switcher { filter: text, cursor: None };
+                }
+            }
+            Message::SwitcherMove(step) => {
+                let Some(open) = &self.switcher else { return Task::none() };
+                let cursor = self.menu(&open.filter).moved(open.cursor.as_ref(), step);
+                if let Some(open) = &mut self.switcher {
+                    open.cursor = cursor;
                 }
             }
             Message::SwitcherEnter => {
-                let pick = self.switcher.as_deref().and_then(|f| self.menu(f).enter());
+                let open = self.switcher.as_ref();
+                let pick = open.and_then(|open| self.menu(&open.filter).highlight(open.cursor.as_ref()));
                 return self.pick(pick);
             }
             Message::Pick(pick) => return self.pick(Some(pick)),
@@ -1676,6 +1768,7 @@ impl Application for App {
             Message::Key(shortcut) if self.dialog.is_none() => return self.shortcut(shortcut),
             Message::Key(_) => {}
             Message::EditBox(id) => {
+                self.switcher = None;
                 self.dialog = self.boxes.config(&id).map(|c| Dialog::Add {
                     label: c.label.clone(),
                     address: c.endpoint.clone(),

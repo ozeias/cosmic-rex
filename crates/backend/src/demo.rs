@@ -125,6 +125,7 @@ impl Demo {
                 focused: i == 0,
                 title: s.look.title.into(),
                 size: s.look.size,
+                owner: (s.look.size == Size::Elsewhere).then(|| "MacBook Pro".to_owned()),
                 link: s.look.link,
                 guess: String::new(),
                 zoomed: false,

@@ -387,6 +387,7 @@ impl Local {
                         focused: w.focused == block,
                         title: st.title(&block),
                         size: Size::Here,
+                        owner: None,
                         link: if frame.is_some() { PaneLink::Live } else { PaneLink::Loading },
                         state: AgentState::Idle,
                         guess: String::new(),

@@ -6,10 +6,10 @@ An unofficial [Rex](https://www.superlogical.com/rex) client for the COSMIC desk
 
 ## What it does
 
-- **Boxes and sessions.** The sidebar lists each box (a Rex server) and its sessions, with what each is doing, how long it has waited and how far it has got. Boxes can be renamed or readdressed; sessions have a menu (open, rename, move, close) and can be dragged into order.
-- **Session menu.** Click the session name in the title bar (or press Ctrl+Shift+K) to see sessions across all machines in one list. Type to filter, then press Enter to open the first match or create a new session with that name. Each machine has a "+" button to start a new session, and the app reopens your last session on launch.
-- **Tabs and splits.** Tabs sit in the title bar and have their own menu for renaming and closing. Each pane has buttons to split right or down, zoom and close, and a right-click menu with copy, paste, select all and clear. Closing asks first.
-- **Sizes are shared fairly.** A pane sized by another device says so ("Elsewhere · Fit here"); typing never takes its size, and fitting it here is one click.
+- **Toolbar layout.** Switch between **Above** (default, everything in the title bar) and **Left** (adds a sidebar listing boxes, sessions, status, drag-to-reorder, and a session menu) in View → Toolbar layout. Saved between runs.
+- **Session menu.** Click the session name in the title bar (or press Ctrl+Shift+K) to see sessions across all machines in one list. Type to filter, move the highlight with arrow keys or Ctrl+J / Ctrl+K, and press Enter to open it or create a new session. Each machine's heading shows its connection status with buttons for new session, SSH key, and edit, and clicking the name opens its page. Right-click the title-bar session name to rename, move, or close it. The app reopens your last session on launch.
+- **Tabs and splits.** Tabs sit in the title bar and have their own menu for renaming and closing. A tab nobody named shows the title of its pane's program, as in Rex. Each pane has buttons to split right or down, zoom and close, and a right-click menu with copy, paste, select all and clear. Closing asks first.
+- **Sizes are shared fairly.** A pane sized by another device names it ("Sized by MacBook Pro · Fit here"). Typing never takes its size, and fitting it here is one click.
 - **Select and copy** on this client's own copy of the screen, so nothing reaches the program. Programs that ask for the mouse get it unless Shift is held.
 - **One inbox for agents.** Questions, approvals, errors and finished runs from every box, grouped by what they need, with the count in the title bar.
 
@@ -22,7 +22,7 @@ An unofficial [Rex](https://www.superlogical.com/rex) client for the COSMIC desk
 - **This Computer comes first.** Your local Rex server is always listed first so the app opens straight to its sessions. If it isn't running, the app starts it with `rex server start` (or tells you if Rex isn't installed). It can be renamed but not removed. Add other machines with **Add Remote Host…**.
 - **Your tailnet's machines** are listed when adding a box, from the local `tailscale` command. Choosing one fills in `ssh://name.tailnet.ts.net`: plain SSH with your own keys over the tailnet, never `tailscale ssh`. A machine running Tailscale SSH is marked, since it answers port 22 there instead of sshd.
 - **SSH keys** for any `ssh://` box (the key button beside it): make a key, install it with `ssh-copy-id`, check that it logs in with passwords refused, and then turn off password login on that machine. Anything that asks for a passphrase, a password or sudo runs in a terminal in this app, so the app never sees it. Turning passwords off writes `/etc/ssh/sshd_config.d/00-cosmic-rex-keys-only.conf`, which sshd checks before reloading. It is only offered after the key check passes.
-- **Setup when a box won't connect.** The sidebar says why ("! key", "! host key", "! no Rex server"), and the box's page offers the fix: the SSH key sheet, comparing and trusting a host key, starting Rex once where it is installed, or `rex server install` in a terminal here. None of these run unless chosen; a changed host key is never accepted from here. A refused login stops retrying, so the box isn't hit with failed logins (and fail2ban doesn't ban you), until you try again.
+- **Setup when a box won't connect.** The session menu (and the sidebar) says why ("! key", "! host key", "! no Rex server"), and the box's page offers the fix: the SSH key sheet, comparing and trusting a host key, starting Rex once where it is installed, or `rex server install` in a terminal here. None of these run unless chosen. A changed host key is never accepted from here. A refused login stops retrying, so the box isn't hit with failed logins (and fail2ban doesn't ban you), until you try again.
 - **Passphrase keys:** the key sheet notices a key the SSH agent doesn't hold, which connections can't use, and offers `ssh-add` in a terminal.
 - **Local echo** draws typing before the server confirms it, underlined until it does.
 - **Minimum contrast,** as in Ghostty: View → Minimum contrast moves text that is too close to its background toward black or white until it reaches 3:1, 4.5:1 or 7:1, keeping its hue. It is saved between runs.
@@ -40,7 +40,8 @@ An unofficial [Rex](https://www.superlogical.com/rex) client for the COSMIC desk
 | Ctrl+Shift+S | Fit a pane sized elsewhere to this window |
 | Ctrl+Shift+A | Open or close the inbox |
 | Ctrl+Shift+K | Open or close the session menu |
-| Ctrl+Shift+1…9 | Open sessions 1 to 9 from the session menu |
+| Ctrl+Shift+1…9 | Go to tab 1 to 9 (or session 1 to 9 when the session menu is open) |
+| ↑ / ↓, Ctrl+J / Ctrl+K | Move selection in the session menu (Enter opens it) |
 | Ctrl+Shift+N | New session on the active machine |
 | Ctrl+= / Ctrl+- / Ctrl+0 | Font bigger / smaller / default (also in the View menu) |
 

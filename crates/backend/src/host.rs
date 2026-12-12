@@ -1,5 +1,5 @@
 //! One box: a connected Rex server, or shells on this computer.
-use crate::{PaneLink, Size, Snapshot, input::Input, model::size, predict::Predictor};
+use crate::{PaneLink, Size, Snapshot, input::Input, model::size, plain, predict::Predictor};
 use rex_rune::{
     connection::{
         Command, Connection, DEFAULT_TAB_LABEL, HostCommand, HostConnection, HumanClose, OwnMode,
@@ -18,6 +18,42 @@ use std::{
 /// Further down than any scrollback, so the view returns to the live screen.
 const TO_BOTTOM: isize = 1 << 30;
 const SESSION_LABEL_MAX: usize = 64;
+/// Minimum interval between `client.list` lookups for unnamed pane owners.
+const OWNERS_EVERY: Duration = Duration::from_secs(15);
+
+/// Cached client display names from `client.list`, keyed by client ID.
+struct Owners {
+    known: Mutex<Known>,
+    named: (flume::Sender<()>, flume::Receiver<()>),
+}
+
+struct Known {
+    names: HashMap<String, String>,
+    asked: Option<Instant>,
+}
+
+impl Owners {
+    fn new(names: HashMap<String, String>) -> Self {
+        Self { known: Mutex::new(Known { names, asked: None }), named: flume::bounded(1) }
+    }
+}
+
+/// Extract sanitized display names (device label, or "name on platform") keyed by client ID.
+fn client_names(list: &Value) -> Vec<(String, String)> {
+    let clients = list["clients"].as_array().into_iter().flatten();
+    clients
+        .filter_map(|c| {
+            let info = &c["info"];
+            let label = info["label"].as_str().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned);
+            let program = || {
+                let name = info["name"].as_str()?;
+                Some(info["platform"].as_str().map_or_else(|| name.to_owned(), |p| format!("{name} on {p}")))
+            };
+            let name = plain(&label.or_else(program)?, 32);
+            Some((c["client_id"].as_str()?.to_owned(), name)).filter(|(_, n)| !n.is_empty())
+        })
+        .collect()
+}
 
 /// A coalescing "something changed" signal, and an identity that changes when it is replaced.
 #[derive(Clone)]
@@ -307,6 +343,7 @@ struct Remote {
     predictors: Mutex<HashMap<String, Predictor>>,
     /// Each pane's last selection step and its revision, so a release or clear can follow it.
     selections: Mutex<HashMap<String, (u64, Option<selection::Input>)>>,
+    owners: Arc<Owners>,
 }
 
 fn next_serial() -> u64 {
@@ -329,6 +366,7 @@ impl Remote {
             asked: Mutex::default(),
             predictors: Mutex::default(),
             selections: Mutex::default(),
+            owners: Arc::new(Owners::new(HashMap::new())),
         }
     }
 
@@ -346,6 +384,11 @@ impl Remote {
             live.bells.clear();
             live.clipboard = None;
             let mut snapshot = Snapshot::new(&live);
+            // Temporarily store raw client IDs until name_owners resolves them to display names.
+            let session = live.selected.as_deref().unwrap_or_default();
+            for pane in snapshot.panes.iter_mut().filter(|p| p.size == Size::Elsewhere) {
+                pane.owner = crate::model::owner(&live, session, &pane.block).map(str::to_owned);
+            }
             if !live.connected {
                 snapshot.problem = live
                     .ssh_problem
@@ -381,6 +424,7 @@ impl Remote {
             }
         }
         drop(predictors);
+        self.name_owners(&mut snapshot);
         if snapshot.connected && snapshot.notice.is_none() {
             snapshot.notice = self.input.take_notice();
         }
@@ -388,9 +432,35 @@ impl Remote {
         snapshot
     }
 
+    /// Resolve owner client IDs to cached device names, refreshing via `client.list` at most every [`OWNERS_EVERY`].
+    fn name_owners(&self, snapshot: &mut Snapshot) {
+        let mut known = self.owners.known.lock().expect("owners");
+        let mut unknown = false;
+        for pane in &mut snapshot.panes {
+            let Some(id) = pane.owner.take() else { continue };
+            pane.owner = known.names.get(&id).cloned();
+            unknown |= pane.owner.is_none();
+        }
+        if !unknown || known.asked.is_some_and(|at| at.elapsed() < OWNERS_EVERY) || !self.input.state.live() {
+            return;
+        }
+        known.asked = Some(Instant::now());
+        let (sender, owners) = (self.input.sender(), self.owners.clone());
+        let ask = move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread().build() else { return };
+            if let Ok(list) = runtime.block_on(sender.call("client.list", json!({}))) {
+                let names = client_names(&list);
+                owners.known.lock().expect("owners").names.extend(names);
+                let _ = owners.named.0.try_send(());
+            }
+        };
+        let _ = std::thread::Builder::new().name("rex-owners".into()).spawn(ask);
+    }
+
     pub fn wakes(&self) -> Vec<Wake> {
         let mut all = vec![Wake { id: format!("{}:host", self.serial), signal: self.core.wake.clone() }];
         all.push(Wake { id: format!("{}:input", self.serial), signal: self.input.wake.clone() });
+        all.push(Wake { id: format!("{}:owners", self.serial), signal: self.owners.named.1.clone() });
         all.extend(self.terminals.lock().expect("terminals").iter().map(|(block, c)| Wake {
             id: format!("{}:{block}:{:p}", self.serial, Arc::as_ptr(&c.model)),
             signal: c.wake.clone(),
@@ -768,6 +838,8 @@ mod tests {
             asked: Mutex::default(),
             predictors: Mutex::default(),
             selections: Mutex::default(),
+            // Pre-populate so unrelated tests don't trigger client.list requests.
+            owners: Arc::new(Owners::new(HashMap::from([("client:mac".to_owned(), "MacBook".to_owned())]))),
         };
         host.snapshot();
         (host, sent, typed)
@@ -805,6 +877,30 @@ mod tests {
         assert_eq!(methods.len(), 104);
         assert!(methods[..100].iter().all(|m| *m == "client.key"));
         assert!(methods[100..].iter().all(|m| *m == "block.event"));
+    }
+
+    #[test]
+    fn another_devices_size_is_named_once_the_box_lists_its_client() {
+        let (host, _sent, mut typed) = intercepted(Some("client:phone"), true);
+        assert_eq!(host.snapshot().panes[0].owner, None, "no name yet");
+        let asked = typed.blocking_recv().expect("a request for names");
+        assert_eq!((asked.method, &asked.payload), ("client.list", &json!({})));
+        let list = json!({"clients": [
+            {"client_id": "client:phone", "info": {"label": " Ozeias\u{2019}s iPhone\u{202e} ", "platform": "ios"}},
+            {"client_id": "client:cli", "info": {"name": "rex", "platform": "linux"}},
+            {"client_id": "client:quiet"},
+        ]});
+        asked.reply.expect("waits for the answer").send(Ok(list)).unwrap();
+        let named = host.wakes().into_iter().find(|w| w.id.ends_with(":owners")).unwrap();
+        named.signal.recv_timeout(Duration::from_secs(5)).expect("the names arrive");
+        let s = host.snapshot();
+        let shown = (s.panes[0].size, s.panes[0].owner.as_deref());
+        assert_eq!(shown, (Size::Elsewhere, Some("Ozeias\u{2019}s iPhone")), "trimmed, bidi control dropped");
+        assert!(typed.try_recv().is_err(), "known now, so not asked again");
+        let cli = json!({"clients": [{"client_id": "client:cli", "info": {"name": "rex", "platform": "linux"}}]});
+        assert_eq!(client_names(&cli), [("client:cli".to_owned(), "rex on linux".to_owned())]);
+        let (host, _sent, _typed) = intercepted(Some("client:me"), true);
+        assert_eq!(host.snapshot().panes[0].owner, None, "sized here: no owner to name");
     }
 
     #[test]

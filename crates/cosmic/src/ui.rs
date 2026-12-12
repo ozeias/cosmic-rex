@@ -5,7 +5,7 @@ use cosmic::{
     iced::{Alignment, Background, Border, Color, Length},
     theme, widget,
 };
-use rex_backend::{Agent, AgentState, BoxConfig, Snapshot, TailnetMachine, WaitingFor};
+use rex_backend::{Agent, AgentState, BoxConfig, Session, Snapshot, TailnetMachine, WaitingFor};
 
 /// Box identity only, never status. Dark enough for white text, far apart in hue and lightness.
 const TINTS: [Color; rex_backend::TINTS as usize] = [
@@ -151,81 +151,104 @@ pub fn place<'a>(session: Option<&'a str>, host: &'a str) -> Element<'a, Message
     lines.push(one_line(faint(host))).into()
 }
 
-pub fn switcher_button<'a>(config: &'a BoxConfig, session: Option<&'a str>, open: bool) -> Element<'a, Message> {
+/// Active session metadata for the title-bar button and its right-click menu.
+pub struct Shown<'a> {
+    pub session: &'a Session,
+    pub index: usize,
+    pub count: usize,
+}
+
+pub fn switcher_button<'a>(config: &'a BoxConfig, shown: Option<Shown<'a>>, open: bool) -> Element<'a, Message> {
     let chevron = widget::icon::from_name(if open { "pan-up-symbolic" } else { "pan-down-symbolic" }).size(16);
     let face = widget::row::with_capacity(3)
         .spacing(6)
         .align_y(Alignment::Center)
         .push(monogram(config))
-        .push(place(session, &config.label))
+        .push(place(shown.as_ref().map(|s| s.session.label.as_str()), &config.label))
         .push(chevron);
-    widget::button::custom(face.padding([2, 6])).class(row_class(open)).on_press(Message::ToggleSwitcher).into()
+    let button = widget::button::custom(face.padding([2, 6])).class(row_class(open)).on_press(Message::ToggleSwitcher);
+    let Some(shown) = shown else { return button.into() };
+    widget::context_menu(button, Some(session_menu(shown.index, shown.count, false)))
+        .on_open(Message::SessionMenu(config.id.clone(), shown.session.id.clone()))
+        .on_surface_action(Message::Surface)
+        .into()
 }
 
-pub fn switcher<'a>(menu: crate::switcher::Menu<'a>, filter: &'a str) -> Element<'a, Message> {
+pub fn switcher<'a>(
+    menu: crate::switcher::Menu<'a>,
+    filter: &'a str,
+    highlight: Option<crate::switcher::Pick>,
+) -> Element<'a, Message> {
     use crate::switcher::Pick;
-    let target = menu.target().map(|(id, session)| (id.to_owned(), session.to_owned()));
+    let lit = |pick: &Pick| highlight.as_ref() == Some(pick);
+    let small = |icon: &'static str, tip: String, on: Message| {
+        widget::button::icon(widget::icon::from_name(icon).symbolic(true)).extra_small().tooltip(tip).on_press(on)
+    };
     let (here, create) = (menu.here, menu.create.clone());
     let mut list = widget::column::with_capacity(menu.groups.len() * 6 + 4).spacing(2);
     for group in menu.groups {
         let config = group.config;
-        let mut head = widget::row::with_capacity(3)
+        let name = widget::row::with_capacity(3)
             .spacing(8)
             .align_y(Alignment::Center)
-            .push(one_line(widget::text::heading(config.label.as_str())).width(Length::Fill));
-        if group.online {
-            let new = widget::button::icon(widget::icon::from_name("list-add-symbolic").symbolic(true))
-                .extra_small()
-                .tooltip(format!("New session on {}", config.label))
-                .on_press(Message::Pick(Pick::Create { id: config.id.clone(), label: None }));
-            head = head.push(new);
-        } else {
-            head = head.push(muted("Not connected"));
-        }
-        list = list.push(widget::container(head).padding([6, 8, 2, 8]));
+            .push(monogram(config))
+            .push(one_line(widget::text::heading(config.label.as_str())).width(Length::Fill))
+            .push_maybe(group.badge.map(muted));
+        let show = widget::button::custom(name.padding([2, 4]))
+            .width(Length::Fill)
+            .class(row_class(false))
+            .on_press(Message::Pick(Pick::Show { id: config.id.clone() }));
+        let new = group.online.then(|| {
+            let on = Message::Pick(Pick::Create { id: config.id.clone(), label: None });
+            small("list-add-symbolic", format!("New session on {}", config.label), on)
+        });
+        let key = config.is_ssh().then(|| small("dialog-password-symbolic", "SSH key".into(), Message::KeySheet(config.id.clone())));
+        let edit = small("edit-symbolic", "Edit name or address".into(), Message::EditBox(config.id.clone()));
+        let head = widget::row::with_capacity(4)
+            .spacing(2)
+            .align_y(Alignment::Center)
+            .push(show)
+            .push_maybe(new)
+            .push_maybe(key)
+            .push(edit);
+        list = list.push(widget::container(head).padding([6, 4, 2, 4]));
         if group.online && group.sessions.is_empty() {
             list = list.push(widget::container(muted("No sessions")).padding([2, 8, 4, 32]));
         }
         for entry in group.sessions {
             let session = entry.session;
-            let picked = target.as_ref().is_some_and(|(id, s)| *id == config.id && *s == session.id);
+            let pick = Pick::Open { id: config.id.clone(), session: session.id.clone() };
             let line = widget::row::with_capacity(3)
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .push(widget::text::body(if entry.current { "✓" } else { "" }).width(Length::Fixed(16.0)))
                 .push(one_line(widget::text::body(session.label.as_str())).width(Length::Fill))
                 .push_maybe(entry.number.map(|n| faint(format!("Ctrl+Shift+{n}"))));
-            let open = group
-                .online
-                .then(|| Message::Pick(Pick::Open { id: config.id.clone(), session: session.id.clone() }));
-            list = list.push(
-                widget::button::custom(line.padding([4, 8]))
-                    .width(Length::Fill)
-                    .class(row_class(picked))
-                    .on_press_maybe(open),
-            );
+            let class = row_class(group.online && lit(&pick));
+            let open = group.online.then(|| Message::Pick(pick));
+            list = list.push(widget::button::custom(line.padding([4, 8])).width(Length::Fill).class(class).on_press_maybe(open));
         }
     }
     list = list.push(widget::container(widget::divider::horizontal::default()).padding([6, 0]));
-    let action = |icon: &'static str, words: String, keys: Option<&'static str>, picked: bool, on: Message| {
+    let action = |icon: &'static str, words: String, keys: Option<&'static str>, pick: Pick| {
         let line = widget::row::with_capacity(3)
             .spacing(8)
             .align_y(Alignment::Center)
             .push(widget::icon::from_name(icon).size(16))
             .push(one_line(widget::text::body(words)).width(Length::Fill))
             .push_maybe(keys.map(faint));
-        widget::button::custom(line.padding([4, 8])).width(Length::Fill).class(row_class(picked)).on_press(on)
+        let class = row_class(lit(&pick));
+        widget::button::custom(line.padding([4, 8])).width(Length::Fill).class(class).on_press(Message::Pick(pick))
     };
     if let (Some(here), Some(name)) = (here, create) {
         let words = format!("Create \u{201c}{name}\u{201d} on {}", here.label);
-        let on = Message::Pick(Pick::Create { id: here.id.clone(), label: Some(name) });
-        list = list.push(action("list-add-symbolic", words, None, target.is_none(), on));
+        list = list.push(action("list-add-symbolic", words, None, Pick::Create { id: here.id.clone(), label: Some(name) }));
     }
     if let Some(here) = here {
-        let on = Message::Pick(Pick::Create { id: here.id.clone(), label: None });
-        list = list.push(action("tab-new-symbolic", "New Session".into(), Some("Ctrl+Shift+N"), false, on));
+        let pick = Pick::Create { id: here.id.clone(), label: None };
+        list = list.push(action("tab-new-symbolic", "New Session".into(), Some("Ctrl+Shift+N"), pick));
     }
-    list = list.push(action("network-server-symbolic", "Add Remote Host…".into(), None, false, Message::AddBox));
+    list = list.push(action("network-server-symbolic", "Add Remote Host…".into(), None, Pick::AddHost));
     let filter = widget::search_input("Filter or create…", filter)
         .id(crate::switcher_filter())
         .on_input(Message::SwitcherFilter)
@@ -442,23 +465,25 @@ impl widget::menu::Action for SessionCommand {
     }
 }
 
-/// The menu for the session at `index` of `count`: it can't move past either end.
-fn session_menu(index: usize, count: usize) -> Vec<widget::menu::Tree<Message>> {
+/// Context menu for a session at `index` of `count`. Pass `open = false` for the active session.
+fn session_menu(index: usize, count: usize, open: bool) -> Vec<widget::menu::Tree<Message>> {
     use widget::menu::Item;
     let step = |can: bool, label, command| {
         if can { Item::Button(label, None, command) } else { Item::ButtonDisabled(label, None, command) }
     };
     widget::menu::items(
         &std::collections::HashMap::new(),
-        vec![
-            Item::Button("Open", None, SessionCommand::Open),
-            Item::Button("Rename…", None, SessionCommand::Rename),
-            Item::Divider,
-            step(index > 0, "Move up", SessionCommand::MoveUp),
-            step(index + 1 < count, "Move down", SessionCommand::MoveDown),
-            Item::Divider,
-            Item::Button("Close session…", None, SessionCommand::Close),
-        ],
+        open.then_some(Item::Button("Open", None, SessionCommand::Open))
+            .into_iter()
+            .chain([
+                Item::Button("Rename…", None, SessionCommand::Rename),
+                Item::Divider,
+                step(index > 0, "Move up", SessionCommand::MoveUp),
+                step(index + 1 < count, "Move down", SessionCommand::MoveDown),
+                Item::Divider,
+                Item::Button("Close session…", None, SessionCommand::Close),
+            ])
+            .collect(),
     )
 }
 
@@ -466,6 +491,16 @@ pub struct BoxRow<'a> {
     pub config: &'a BoxConfig,
     /// None while this box is disconnected by choice.
     pub now: Option<&'a Snapshot>,
+}
+
+impl<'a> BoxRow<'a> {
+    pub fn badge(&self) -> Option<&'a str> {
+        match self.now {
+            None => Some("⦸ Disconnected"),
+            Some(s) if !s.connected => Some(s.problem.as_ref().map_or("◌ Not connected", |p| p.badge())),
+            Some(_) => None,
+        }
+    }
 }
 
 pub fn sidebar<'a>(rows: Vec<BoxRow<'a>>, current: Option<&str>) -> Element<'a, Message> {
@@ -478,14 +513,8 @@ pub fn sidebar<'a>(rows: Vec<BoxRow<'a>>, current: Option<&str>) -> Element<'a, 
             .align_y(Alignment::Center)
             .push(monogram(row.config))
             .push(widget::text::heading(row.config.label.as_str()).width(Length::Fill));
-        // Quiet when all is well; words when not.
-        let link = match row.now {
-            None => Some("⦸ Disconnected"),
-            Some(s) if !s.connected => Some(s.problem.as_ref().map_or("◌ Not connected", |p| p.badge())),
-            Some(_) => None,
-        };
-        if let Some(link) = link {
-            head = head.push(muted(link));
+        if let Some(badge) = row.badge() {
+            head = head.push(muted(badge));
         }
         let edit = widget::button::icon(widget::icon::from_name("edit-symbolic").symbolic(true))
             .extra_small()
@@ -555,7 +584,7 @@ pub fn sidebar<'a>(rows: Vec<BoxRow<'a>>, current: Option<&str>) -> Element<'a, 
                 .class(row_class(selected))
                 .on_press_maybe(online.then(|| Message::OpenSession(id.clone(), s.id.clone())));
             sessions.push(if online {
-                widget::context_menu(button, Some(session_menu(i, count)))
+                widget::context_menu(button, Some(session_menu(i, count, true)))
                     .on_open(Message::SessionMenu(id.clone(), s.id.clone()))
                     .on_surface_action(Message::Surface)
                     .into()
@@ -855,6 +884,37 @@ pub(crate) enum ViewCommand {
     Smaller,
     Reset,
     Contrast(crate::contrast::Contrast),
+    Toolbar(Toolbar),
+}
+
+/// Where boxes and sessions appear: title-bar menu (Above) or left sidebar (Left).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Toolbar {
+    #[default]
+    Above,
+    Left,
+}
+
+impl Toolbar {
+    pub const ALL: [Self; 2] = [Self::Above, Self::Left];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Above => "Above",
+            Self::Left => "Left (sidebar)",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Above => "above",
+            Self::Left => "left",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.key() == key)
+    }
 }
 
 impl widget::menu::Action for ViewCommand {
@@ -871,6 +931,7 @@ pub struct ViewMenu {
     /// The size is not the one the app started with.
     pub reset: bool,
     pub contrast: crate::contrast::Contrast,
+    pub toolbar: Toolbar,
 }
 
 pub fn view_menu<'a>(v: ViewMenu) -> Element<'a, Message> {
@@ -899,6 +960,13 @@ pub fn view_menu<'a>(v: ViewMenu) -> Element<'a, Message> {
                 crate::contrast::Contrast::ALL
                     .into_iter()
                     .map(|c| Item::CheckBox(c.label(), None, c == v.contrast, ViewCommand::Contrast(c)))
+                    .collect(),
+            ),
+            Item::Folder(
+                "Toolbar layout",
+                Toolbar::ALL
+                    .into_iter()
+                    .map(|t| Item::CheckBox(t.label(), None, t == v.toolbar, ViewCommand::Toolbar(t)))
                     .collect(),
             ),
         ],

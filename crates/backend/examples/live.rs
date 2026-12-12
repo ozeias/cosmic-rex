@@ -191,6 +191,26 @@ fn titled(host: &Host, block: &str) -> Check {
     ensure(agent.message.as_deref() == Some("Building docs"), "a status with only a title shows the title")
 }
 
+/// Verify that an unnamed tab and its pane display the program's terminal title.
+fn tab_titled(host: &Host, block: &str) -> Check {
+    // Sleep so the shell prompt doesn't immediately overwrite the title.
+    run(host, block, r"printf '\033]2;cosmic-tab-title\007'; sleep 3");
+    let seen = || {
+        let s = host.snapshot();
+        let tab = s.tabs.iter().find(|t| Some(&t.id) == s.tab.as_ref());
+        let pane = s.panes.iter().find(|p| p.block == block);
+        (tab.map(|t| t.label.clone()), pane.map(|p| p.title.clone()))
+    };
+    let wanted = (Some("cosmic-tab-title".to_owned()), Some("cosmic-tab-title".to_owned()));
+    let found = until("the title on the tab and pane", 15, || (seen() == wanted).then_some(()));
+    if found.is_err() {
+        println!("      tab and pane show: {:?}", seen());
+    }
+    found?;
+    pass("an unnamed tab and its pane show the program's title");
+    Ok(())
+}
+
 fn pass(what: &str) {
     println!("PASS  {what}");
 }
@@ -210,6 +230,9 @@ fn checks(mac: &HostConnection, host: &Host, block: &str, session: &str) -> Chec
     })?;
     pass("connected, snapshot decoded, pane live");
     ensure(first.panes[0].size == Size::Elsewhere, "the other client owns the pane's size")?;
+    let sized_by = until("the other device's name", 20, || host.snapshot().panes.first().and_then(|p| p.owner.clone()))?;
+    println!("      sized by: {sized_by:?}");
+    pass("the device that sizes the pane is named");
     let size = grid(&first);
     let owner = || {
         let m = mac.model.lock().unwrap();
@@ -304,6 +327,7 @@ fn checks(mac: &HostConnection, host: &Host, block: &str, session: &str) -> Chec
     selecting(host, block)?;
     answers(host, block, session)?;
     titled(host, block)?;
+    tab_titled(host, block)?;
     rechecked(host, block)?;
 
     // "Run the live test?" as a blocked permission request, from a process of its own.
