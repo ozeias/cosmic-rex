@@ -1,6 +1,6 @@
 pkgname=cosmic-rex-git
 _appid=io.github.ShaneBreazeale.cosmic_rex
-pkgver=0.1.0.r23.g7ecfc92.dev
+pkgver=0.1.0.r24.gf5bdcbc.dev
 pkgrel=1
 pkgdesc='Unofficial Rex client for COSMIC: terminals and an inbox for agents on your Rex servers'
 arch=(x86_64 aarch64)
@@ -44,6 +44,8 @@ pkgver() {
 _working_tree() {
   local repo="$startdir/../.."
   git -C cosmic-rex checkout -q --detach "$(git -C "$repo" rev-parse HEAD)"
+  # Remove untracked files left by earlier dev builds so git apply won't fail (keeps ignored target/).
+  git -C cosmic-rex clean -fdq
   git -C "$repo" diff --binary HEAD | git -C cosmic-rex apply --allow-empty
   git -C "$repo" ls-files -z --others --exclude-standard \
     | tar -C "$repo" --null --files-from=- -cf - \

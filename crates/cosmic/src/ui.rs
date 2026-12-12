@@ -262,6 +262,99 @@ pub fn switcher<'a>(
     .into()
 }
 
+pub struct PaletteView<'a> {
+    pub filter: &'a str,
+    pub placeholder: &'a str,
+    pub heading: Option<(&'a str, Option<&'a str>)>,
+    /// Rejection message from the last answer.
+    pub problem: Option<&'a str>,
+    pub rows: Vec<PaletteRow>,
+    pub empty: &'static str,
+}
+
+pub struct PaletteRow {
+    pub label: String,
+    pub below: Option<String>,
+    pub hint: Option<String>,
+    pub icon: Option<&'static str>,
+    pub ticked: Option<bool>,
+    pub lit: bool,
+    pub on: Message,
+}
+
+fn item_icon(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "document" => "text-x-generic-symbolic",
+        "folder" => "folder-symbolic",
+        "terminal" => "utilities-terminal-symbolic",
+        "code" => "application-x-executable-symbolic",
+        "server" => "network-server-symbolic",
+        "database" => "drive-harddisk-symbolic",
+        "package" => "package-x-generic-symbolic",
+        "globe" => "web-browser-symbolic",
+        "link" => "insert-link-symbolic",
+        "person" => "avatar-default-symbolic",
+        "tag" => "bookmark-new-symbolic",
+        "clock" => "preferences-system-time-symbolic",
+        "star" => "starred-symbolic",
+        "gear" => "emblem-system-symbolic",
+        "plus" => "list-add-symbolic",
+        _ => return None,
+    })
+}
+
+pub fn palette(view: PaletteView<'_>) -> Element<'_, Message> {
+    let mut list = widget::column::with_capacity(view.rows.len().max(1)).spacing(2);
+    if view.rows.is_empty() {
+        list = list.push(widget::container(muted(view.empty)).padding([4, 8]));
+    }
+    let icons = view.rows.iter().any(|r| r.icon.and_then(item_icon).is_some());
+    for row in view.rows {
+        let mut words = widget::column::with_capacity(2).push(one_line(widget::text::body(row.label)));
+        if let Some(below) = row.below {
+            words = words.push(one_line(faint(below)));
+        }
+        let mut line = widget::row::with_capacity(4).spacing(8).align_y(Alignment::Center);
+        if let Some(ticked) = row.ticked {
+            line = line.push(widget::text::body(if ticked { "☑" } else { "☐" }).width(Length::Fixed(16.0)));
+        }
+        if icons {
+            let icon: Element<'_, Message> = match row.icon.and_then(item_icon) {
+                Some(name) => widget::icon::from_name(name).size(16).into(),
+                None => widget::space::horizontal().width(16).into(),
+            };
+            line = line.push(icon);
+        }
+        let line = line.push(words.width(Length::Fill)).push_maybe(row.hint.map(faint));
+        let button = widget::button::custom(line.padding([4, 8])).width(Length::Fill).class(row_class(row.lit));
+        list = list.push(button.on_press(row.on));
+    }
+    let filter = widget::search_input(view.placeholder, view.filter)
+        .id(crate::palette_filter())
+        .on_input(Message::PaletteFilter)
+        .on_submit(|_| Message::PaletteEnter);
+    let mut body = widget::column::with_capacity(4).spacing(8);
+    if let Some((title, action)) = view.heading {
+        let asked = action.map(|a| faint(format!("Asked by {a}")));
+        let heading = widget::column::with_capacity(2).push(widget::text::heading(title)).push_maybe(asked);
+        body = body.push(widget::container(heading).padding([4, 4, 0, 4]));
+    }
+    let body = body
+        .push(filter)
+        .push_maybe(view.problem.map(widget::text::caption))
+        .push(widget::scrollable(list).id(crate::palette_list()).height(Length::Shrink));
+    // Capture clicks on empty space inside the dropdown so the popover stays open.
+    widget::mouse_area(
+        widget::container(body)
+            .padding(8)
+            .width(Length::Fixed(460.0))
+            .max_height(480.0)
+            .class(theme::Container::Dropdown),
+    )
+    .on_press(Message::FocusPalette)
+    .into()
+}
+
 /// What a tab's right-click menu can do. The tab it acts on is the one whose menu opened last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TabCommand {

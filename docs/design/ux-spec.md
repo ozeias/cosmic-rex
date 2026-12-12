@@ -262,6 +262,10 @@ A pane has one size, the owner's. The size chip in every pane header states it:
 
 Built: the title-bar session menu. Clicking the session button (or pressing Ctrl+Shift+K) opens a non-modal `popover` (`Position::Bottom`, 380 px wide) containing a `search_input` ("Filter or create…"), each box in sidebar order with a "+" button (or "Not connected"), its sessions (✓ on the active one, Ctrl+Shift+1…9 on the first nine), a "Create \"name\" on box" action when the typed name is unused, "New Session" (Ctrl+Shift+N), and "Add Remote Host…". Filtering matches session or box names while preserving slot numbers. Enter opens the first online match or creates a session with the typed name on the active box. Escape or clicking outside closes the menu, and no keystrokes reach a terminal while it is open. Selection starts on the first match or Create row while filtering (otherwise the active session), and ↑/↓ or Ctrl+J/Ctrl+K step through openable sessions and action rows, clamping at the ends. Each box heading shows its monogram and link badge, opens the box's page on click, and has a new session button (SSH keys and editing live on the Remote Hosts page). The last active box and session are persisted in cosmic-config and reopened on launch (`--session` takes precedence).
 
+Built: the command palette (Ctrl+Shift+P), a separate non-modal `popover` centered under the title bar (460 px wide). It lists currently applicable commands with their shortcuts from the Keyboard shortcuts table: sessions (new, change, rename, close), tabs and panes (new tab, rename, close, split, zoom, fit, give size back, copy, paste, select all, clear), text size, inbox, settings pages, the alternate toolbar layout, Add Remote Host…, and test notification. Every typed word must match the label, ranked by prefix match then word-prefix match. ↑/↓ or Ctrl+J/Ctrl+K move the selection (scrolling to keep it visible), Enter runs it, and Escape or clicking outside closes it. Opening it closes the session menu, and Ctrl+Shift+K switches back. No keystrokes reach a terminal while it is open.
+
+Built: server actions from the box's Rex config and block kinds follow the built-in commands, showing their category as the hint and matching on keywords too. Actions with required arguments, pane actions without a focused pane, and actions colliding with a built-in title are omitted. Running one sends it with origin `palette` and the focused session and pane. When an action opens a prompt (`rex.ui.pick` or `rex.ui.input`), the palette switches to it with the title and "Asked by {action}" above the input field. Pick lists show items with optional icon, subtitle, and detail filtered by typed words, a "Use “text”" row when custom input is allowed, and a Done row with the selected count for multi-select. Input prompts show a single submit row. Escape or clicking outside cancels the prompt, and prompts answered elsewhere or past their deadline close automatically. After an action, `session.select` opens that session, `pane.zoom` zooms the pane, and `client.palette.toggle` toggles the palette, while other queued requests are ignored.
+
 Planned (item 5): the rest of the quick switcher below.
 
 One overlay, Ctrl+Shift+K (also the breadcrumb, and Ctrl+Shift+P opening it in command mode). `popover` with `modal(true)`, `Position::Center` [V], 560 wide, containing `search_input` [V] and a result column.
@@ -330,7 +334,7 @@ Principles: a focused terminal receives every key except chords with **Ctrl+Shif
 | --- | --- | --- |
 | Ctrl+Shift+K | Session menu (the quick switcher grows from it) | Plain Ctrl+K is readline kill-line and nano cut, so the native Cmd+K maps to the shifted form |
 | Ctrl+Shift+N | New session on the box on screen | The official client's Cmd+N |
-| Ctrl+Shift+P | Switcher in command mode | |
+| Ctrl+Shift+P | Command palette (built as its own list, not a switcher mode) | VS Code's and many terminals' palette chord |
 | Ctrl+Shift+A | Inbox | Existing binding in `grid.rs` [V] |
 | Ctrl+Shift+G | Go to the agent that has waited longest | |
 | Ctrl+Alt+1…9 | Box n, last focused pane there | COSMIC defaults bind no Ctrl+Alt chord [V local defaults file]; VT switching uses Ctrl+Alt+F-keys, not digits |
@@ -384,14 +388,16 @@ Built as the official client does it: the rules are the core's own (rex-rune `sr
 | Error | Tab word "Error" | Tab word, desktop notification (critical urgency) |
 | Done, or a working program's report going away | Nothing | Tab word "Done" until the tab is seen, desktop notification |
 | Working | Bottom progress bar ("Working" label only if enabled) | Same, plus notification only if enabled (off by default) |
-| Box needs you (host key, sign-in) | Banner | Banner (no notification yet) |
+| Program's own notification (OSC 9 / 777) | Nothing | Desktop notification with its title (or the tab name) and body, plus "session · box" |
+| Bell | Nothing | Tab word "Bell" until the tab is seen, no notification |
+| Box needs you (sign-in, host key, no server), after it connected earlier in this run | Banner | Banner, desktop notification (critical urgency) that opens the box |
 
-- Tab word order matches the core: trouble, then a paused or failed progress report, then Done until seen, then opt-in Working. A tab's state is folded from all its panes: Blocked, Error, Working, Done, Idle.
+- Tab word order matches the core: trouble, then Bell until seen, then a paused or failed progress report, then Done until seen, then opt-in Working. A tab's state is folded from all its panes: Blocked, Error, Working, Done, Idle.
 - Text matches the official client: "program · word" (or tab name if unknown) as summary, with the program message and "session · box" as body. Program text uses the backend's plain text (control and bidi characters stripped, max 200 chars), NUL-stripped and markup-escaped when supported.
-- One notification per tab, replaced as its state changes and closed once the tab is seen (up to 64 tracked).
+- One notification per tab, replaced as its state changes and closed once the tab is seen (up to 64 tracked). Program notifications are never replaced, close when their tab is seen, and are rate-limited to five per 30 s (the spec recommends rate-limiting and the core does not enforce it). A box notification closes once its problem clears or the box is viewed with the window focused.
 - The only action is the default one: open that tab and raise the window with the desktop's activation token. COSMIC's service (cosmic-notifications 1.12) advertises actions and body markup [V `GetCapabilities`]. No approve, deny or close.
 - A test button on the page posts one notification without a target.
-- No sounds. Not built yet: notifications for a box that needs you, programs' own notifications (OSC 9 / 777), bells, and the Dock-style count.
+- No sounds. Not built yet: the Dock-style count, and Tailscale's own notifications.
 
 **Panel applet** (separate small binary, `cosmic::applet::run`, feature `applet` [V]): the diamond with the count, or a quiet outline when nothing waits; paused boxes add the dashed ring. Popup (`popup_container` [V]): the top of the inbox, each row with monogram and waited time; pressing a row raises the main window on that row; footer "Open cosmic-rex". It reads state from the running app over the session bus and opens no connection of its own, so it adds no client to any box. App not running: "Not running · Open".
 

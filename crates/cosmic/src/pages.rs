@@ -149,6 +149,16 @@ pub fn notifications(s: Settings, tested: Option<&Result<(), String>>) -> Elemen
         .add(settings::item::builder("Error").description("A program reports an error.").toggler(s.error, move |on| set(Settings { error: on, ..s })))
         .add(settings::item::builder("Done").description("A program finishes.").toggler(s.done, move |on| set(Settings { done: on, ..s })))
         .add(
+            settings::item::builder("Terminal notifications")
+                .description("Allow OSC 9 and OSC 777 notifications from programs (up to five per 30 s).")
+                .toggler(s.program_messages, move |on| set(Settings { program_messages: on, ..s })),
+        )
+        .add(
+            settings::item::builder("A machine needs you")
+                .description("Notify when a previously connected machine needs sign-in, host-key approval, or Rex started.")
+                .toggler(s.machines, move |on| set(Settings { machines: on, ..s })),
+        )
+        .add(
             settings::item::builder("Test notification")
                 .description(test)
                 .control(widget::button::standard("Send").on_press(Message::TestNotification)),

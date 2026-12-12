@@ -432,6 +432,8 @@ pub enum Shortcut {
     NewSession,
     /// Toggle the session menu.
     Sessions,
+    /// Toggle the command palette.
+    Palette,
 }
 
 /// What holds for the tab on screen as a whole.
@@ -1181,6 +1183,7 @@ pub(crate) fn shortcut(key: &keyboard::key::Physical, m: keyboard::Modifiers) ->
         Code::KeyS => Shortcut::Fit,
         Code::KeyN => Shortcut::NewSession,
         Code::KeyK => Shortcut::Sessions,
+        Code::KeyP => Shortcut::Palette,
         Code::Digit1 => Shortcut::Number(1),
         Code::Digit2 => Shortcut::Number(2),
         Code::Digit3 => Shortcut::Number(3),
@@ -1225,6 +1228,10 @@ impl KeyRow {
     }
 }
 
+pub(crate) fn keys_for(s: Shortcut) -> Option<String> {
+    KEY_ROWS.iter().find(|r| matches!(r.keys, Keys::Press(p, ..) if p == s)).map(KeyRow::keys)
+}
+
 /// Shortcut list for the Keyboard shortcuts page (tested against [`shortcut`]).
 pub(crate) const KEY_ROWS: &[KeyRow] = {
     use keyboard::key::Code;
@@ -1250,6 +1257,7 @@ pub(crate) const KEY_ROWS: &[KeyRow] = {
         row("Sessions", "Session menu", Shortcut::Sessions, Code::KeyK, true),
         row("Sessions", "New session", Shortcut::NewSession, Code::KeyN, true),
         row("Sessions", "Inbox", Shortcut::Agents, Code::KeyA, true),
+        row("Sessions", "Command palette", Shortcut::Palette, Code::KeyP, true),
         menu("Open session 1 to 9", "Ctrl+Shift+1…9"),
         menu("Move the highlight", "↑ ↓"),
         menu("Move the highlight (Vim motions)", "Ctrl+K Ctrl+J"),
@@ -1281,10 +1289,12 @@ mod tests {
         assert_eq!(named("Go to tab 1 to 9"), "Ctrl+Shift+1…9");
         assert_eq!(named("Zoom or restore pane"), "Ctrl+Shift+Enter");
         assert_eq!(named("Move the highlight"), "↑ ↓");
+        assert_eq!(keys_for(Shortcut::Palette).as_deref(), Some("Ctrl+Shift+P"));
+        assert_eq!(keys_for(Shortcut::Number(1)).as_deref(), Some("Ctrl+Shift+1…9"));
         let every = [
             Shortcut::Copy, Shortcut::Paste, Shortcut::NewTab, Shortcut::SplitRight, Shortcut::SplitDown, Shortcut::Zoom,
             Shortcut::ClosePane, Shortcut::Agents, Shortcut::Fit, Shortcut::FontBigger, Shortcut::FontSmaller,
-            Shortcut::FontReset, Shortcut::Number(1), Shortcut::NewSession, Shortcut::Sessions,
+            Shortcut::FontReset, Shortcut::Number(1), Shortcut::NewSession, Shortcut::Sessions, Shortcut::Palette,
         ];
         for s in every {
             // Exhaustive match ensures every Shortcut variant is checked here.
@@ -1292,7 +1302,7 @@ mod tests {
                 Shortcut::Copy | Shortcut::Paste | Shortcut::NewTab | Shortcut::SplitRight | Shortcut::SplitDown
                 | Shortcut::Zoom | Shortcut::ClosePane | Shortcut::Agents | Shortcut::Fit | Shortcut::FontBigger
                 | Shortcut::FontSmaller | Shortcut::FontReset | Shortcut::Number(_) | Shortcut::NewSession
-                | Shortcut::Sessions => {}
+                | Shortcut::Sessions | Shortcut::Palette => {}
             }
             assert!(KEY_ROWS.iter().any(|r| pressed(r) == Some(s)), "{s:?} is not on the page");
         }

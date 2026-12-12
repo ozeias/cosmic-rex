@@ -4,7 +4,7 @@ use std::time::Instant;
 use rex_rune::{
     connection::{
         DEFAULT_TAB_LABEL, HostModel,
-        activity::{BlockedKind, ProgramState, StatusRecord, TERMINAL, TerminalProgress},
+        activity::{BlockedKind, DesktopNotice, ProgramState, StatusRecord, TERMINAL, TerminalProgress},
     },
     layout,
 };
@@ -73,6 +73,17 @@ pub struct Session {
 pub struct Tab {
     pub id: String,
     pub label: String,
+}
+
+/// Sanitized program notification (OSC 9 or 777) resolved to its tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgramNotice {
+    pub session: String,
+    pub window: Option<String>,
+    pub tab: Option<String>,
+    pub session_label: String,
+    pub title: String,
+    pub body: String,
 }
 
 /// Terminal progress state from OSC 9/4 or a working program's reported percentage.
@@ -177,6 +188,16 @@ pub struct Snapshot {
     pub activity: Vec<TabActivity>,
     /// Incremented when the core clears activity on reconnect so diffing resets.
     pub activity_epoch: u64,
+    /// Bells rung since the last snapshot as (session, window), drained once.
+    pub bells: Vec<(String, String)>,
+    /// Program notifications since the last snapshot, drained once.
+    pub notices: Vec<ProgramNotice>,
+    /// Actions offered by the server's Rex config and block kinds.
+    pub actions: std::sync::Arc<Vec<crate::ServerAction>>,
+    /// Active prompt requested by a server action.
+    pub prompt: Option<crate::Asked>,
+    /// Client actions queued since the last snapshot, drained once.
+    pub queued: Vec<crate::Queued>,
     /// Server metadata from `server.version` and `server.status` (None for local shells and demo).
     pub server: Option<ServerView>,
 }
@@ -358,9 +379,50 @@ impl Snapshot {
             agents,
             activity: activity(m),
             activity_epoch: m.activity_epoch,
+            bells: Vec::new(),
+            notices: Vec::new(),
+            actions: Default::default(),
+            prompt: None,
+            queued: Vec::new(),
             server: ServerView::new(m),
         }
     }
+}
+
+fn window_of<'a>(m: &'a HostModel, session: &str, block: &str) -> Option<&'a rexrs::api::session::Window> {
+    m.views.get(session)?.windows.iter().find(|w| w.layers.iter().flat_map(|l| &l.blocks).any(|b| b.block_id.as_deref() == Some(block)))
+}
+
+fn session_label(m: &HostModel, session: &str) -> String {
+    let label = m.sessions.iter().find(|s| s.session_id == session).map(|s| s.label.as_str());
+    plain(label.or_else(|| m.views.get(session)?.label.as_deref()).unwrap_or_default(), 40)
+}
+
+/// Map rung bells to (session, window), dropping panes without a known tab.
+pub(crate) fn bells(m: &HostModel, rung: Vec<(String, String)>) -> Vec<(String, String)> {
+    rung.into_iter()
+        .filter_map(|(session, block)| {
+            let window = window_of(m, &session, &block)?.window_id.clone()?;
+            Some((session, window))
+        })
+        .collect()
+}
+
+pub(crate) fn notices(m: &HostModel, asked: Vec<DesktopNotice>) -> Vec<ProgramNotice> {
+    asked
+        .into_iter()
+        .map(|n| {
+            let window = window_of(m, &n.session, &n.block);
+            ProgramNotice {
+                window: window.and_then(|w| w.window_id.clone()),
+                tab: window.map(|w| tab_label(m, w)),
+                session_label: session_label(m, &n.session),
+                title: plain(&n.title, 80).trim().to_owned(),
+                body: plain(&n.body, 300).trim().to_owned(),
+                session: n.session,
+            }
+        })
+        .collect()
 }
 
 /// Pick the highest-priority status record (state, then presence of progress, then latest start).
@@ -752,6 +814,34 @@ mod tests {
         m.activity.entry("block:1".into()).or_default().insert(String::new(), watched);
         let t = tab(&m);
         assert_eq!((t.state, t.waiting_for, t.live), (AgentState::Blocked, None, true), "reported while connected");
+    }
+
+    #[test]
+    fn bells_and_program_notifications_land_on_their_tabs_as_plain_text() {
+        let m = model();
+        let rung = bells(&m, vec![("session:a".into(), "block:2".into()), ("session:a".into(), "block:9".into())]);
+        assert_eq!(rung, [("session:a".to_owned(), "window:1".to_owned())], "a pane in no known tab is dropped");
+        let notice = |session: &str, block: &str, title: &str, body: String| DesktopNotice {
+            session: session.into(),
+            block: block.into(),
+            title: title.into(),
+            body,
+        };
+        let asked = notices(&m, vec![
+            notice("session:a", "block:1", " Build\u{202e} done ", "all\ngreen".into()),
+            notice("session:b", "block:7", "", "x".repeat(400)),
+        ]);
+        let first = ProgramNotice {
+            session: "session:a".into(),
+            window: Some("window:1".into()),
+            tab: Some("Shell".into()),
+            session_label: "work".into(),
+            title: "Build done".into(),
+            body: "allgreen".into(),
+        };
+        assert_eq!(asked[0], first, "control and direction characters are dropped");
+        assert_eq!((asked[1].window.as_deref(), asked[1].tab.as_deref(), asked[1].session_label.as_str()), (None, None, "quiet"));
+        assert!(asked[1].body.chars().count() == 301 && asked[1].body.ends_with('…'), "300 characters and an ellipsis");
     }
 
     #[test]

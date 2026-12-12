@@ -21,11 +21,22 @@ const REMEMBERED: usize = 64;
 /// Max length accepted for a Wayland activation token.
 const TOKEN_MAX: usize = 512;
 
+/// Notification target: a tab, a session (when tab is unknown), or a box.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Target {
     pub id: String,
-    pub session: String,
-    pub window: String,
+    pub session: Option<String>,
+    pub window: Option<String>,
+}
+
+impl Target {
+    pub fn tab(id: &str, session: &str, window: &str) -> Self {
+        Self { id: id.to_owned(), session: Some(session.to_owned()), window: Some(window.to_owned()) }
+    }
+
+    pub fn machine(id: &str) -> Self {
+        Self { id: id.to_owned(), session: None, window: None }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -33,8 +44,10 @@ pub struct Note {
     pub summary: String,
     pub body: String,
     pub target: Option<Target>,
-    /// Maps to critical freedesktop urgency (Blocked/Error).
+    /// Maps to critical freedesktop urgency (Blocked, Error, or machine problem).
     pub urgent: bool,
+    /// Replace any prior replaceable notification for the same target (false for standalone program notices).
+    pub replace: bool,
 }
 
 pub enum Command {
@@ -53,35 +66,39 @@ pub enum Event {
 
 #[derive(Default)]
 struct Ledger {
-    /// Active notifications, oldest first.
-    live: Vec<(u32, Target)>,
+    /// Active notifications as (id, target, replaceable), oldest first.
+    live: Vec<(u32, Target, bool)>,
     clicked: Vec<u32>,
 }
 
 impl Ledger {
     fn target(&self, id: u32) -> Option<&Target> {
-        self.live.iter().find(|(live, _)| *live == id).map(|(_, t)| t)
+        self.live.iter().find(|(live, ..)| *live == id).map(|(_, t, _)| t)
+    }
+
+    fn knows(&self, target: &Target) -> bool {
+        self.live.iter().any(|(_, t, _)| t == target)
     }
 
     fn replaces(&self, target: &Target) -> u32 {
-        self.live.iter().find(|(_, t)| t == target).map_or(0, |(id, _)| *id)
+        self.live.iter().find(|(_, t, replace)| *replace && t == target).map_or(0, |(id, ..)| *id)
     }
 
-    fn sent(&mut self, id: u32, replaced: u32, target: Target) {
-        self.live.retain(|(live, _)| *live != replaced && *live != id);
+    fn sent(&mut self, id: u32, replaced: u32, target: Target, replace: bool) {
+        self.live.retain(|(live, ..)| *live != replaced && *live != id);
         // A replacement can reuse a previously clicked ID and must be clickable again.
         self.clicked.retain(|c| *c != replaced && *c != id);
-        self.live.push((id, target));
+        self.live.push((id, target, replace));
         if self.live.len() > REMEMBERED {
-            let (forgotten, _) = self.live.remove(0);
+            let (forgotten, ..) = self.live.remove(0);
             self.clicked.retain(|c| *c != forgotten);
         }
     }
 
     /// Remove and return notification IDs for `target` so failed closes are not retried.
     fn seen(&mut self, target: &Target) -> Vec<u32> {
-        let ids: Vec<u32> = self.live.iter().filter(|(_, t)| t == target).map(|(id, _)| *id).collect();
-        self.live.retain(|(id, _)| !ids.contains(id));
+        let ids: Vec<u32> = self.live.iter().filter(|(_, t, _)| t == target).map(|(id, ..)| *id).collect();
+        self.live.retain(|(id, ..)| !ids.contains(id));
         self.clicked.retain(|id| !ids.contains(id));
         ids
     }
@@ -97,7 +114,7 @@ impl Ledger {
     }
 
     fn closed(&mut self, id: u32) {
-        self.live.retain(|(live, _)| *live != id);
+        self.live.retain(|(live, ..)| *live != id);
         self.clicked.retain(|c| *c != id);
     }
 }
@@ -244,7 +261,7 @@ impl Desk {
 
     async fn execute(&mut self, command: Command) -> Option<Event> {
         if let Command::Seen(target) = &command
-            && self.ledger.replaces(target) == 0
+            && !self.ledger.knows(target)
         {
             return None;
         }
@@ -269,10 +286,10 @@ impl Desk {
         let Some(bus) = &self.bus else { return Ok(()) };
         match command {
             Command::Send(note) => {
-                let replaces = note.target.as_ref().map_or(0, |t| self.ledger.replaces(t));
+                let replaces = note.target.as_ref().filter(|_| note.replace).map_or(0, |t| self.ledger.replaces(t));
                 let id = bus.send(&note, replaces).await?;
                 if let Some(target) = note.target {
-                    self.ledger.sent(id, replaces, target);
+                    self.ledger.sent(id, replaces, target, note.replace);
                 }
             }
             Command::Test => {
@@ -281,6 +298,7 @@ impl Desk {
                     body: "Desktop notifications reach this desktop.".into(),
                     target: None,
                     urgent: false,
+                    replace: false,
                 };
                 bus.send(&note, 0).await?;
             }
@@ -328,17 +346,17 @@ mod tests {
     use super::*;
 
     fn target(window: &str) -> Target {
-        Target { id: "box".into(), session: "s".into(), window: window.into() }
+        Target::tab("box", "s", window)
     }
 
     #[test]
     fn one_notification_per_tab_replaced_closed_when_seen_and_clicked_once() {
         let mut l = Ledger::default();
         assert_eq!(l.replaces(&target("1")), 0, "nothing to replace yet");
-        l.sent(7, 0, target("1"));
-        l.sent(8, 0, target("2"));
+        l.sent(7, 0, target("1"), true);
+        l.sent(8, 0, target("2"), true);
         assert_eq!(l.replaces(&target("1")), 7);
-        l.sent(7, 7, target("1"));
+        l.sent(7, 7, target("1"), true);
         assert_eq!(l.live.len(), 2, "replaced, not added");
         assert_eq!(l.click(7), Some(target("1")));
         assert_eq!(l.click(7), None, "a click is followed once");
@@ -347,17 +365,31 @@ mod tests {
         assert_eq!(l.seen(&target("1")), Vec::<u32>::new(), "a close is never tried twice");
         l.closed(8);
         assert_eq!(l.target(8), None, "dismissed on the desktop");
-        l.sent(9, 0, target("3"));
+        l.sent(9, 0, target("3"), true);
         l.click(9);
-        l.sent(9, 9, target("3"));
+        l.sent(9, 9, target("3"), true);
         assert_eq!(l.click(9), Some(target("3")), "a replacement is a new notification");
+    }
+
+    #[test]
+    fn a_programs_own_notification_is_never_replaced_but_closes_with_its_tab() {
+        let mut l = Ledger::default();
+        l.sent(1, 0, target("1"), false);
+        assert_eq!(l.replaces(&target("1")), 0, "a program's message stays");
+        assert!(l.knows(&target("1")));
+        l.sent(2, 0, target("1"), true);
+        assert_eq!(l.replaces(&target("1")), 2, "only the state update is replaced");
+        assert_eq!(l.seen(&target("1")), [1, 2], "seeing the tab closes both");
+        l.sent(3, 0, Target::machine("box"), true);
+        assert_eq!(l.replaces(&Target::machine("box")), 3);
+        assert_eq!(l.replaces(&target("1")), 0, "a box's note is not its tab's");
     }
 
     #[test]
     fn the_oldest_is_forgotten_past_the_limit() {
         let mut l = Ledger::default();
         for id in 1..=u32::try_from(REMEMBERED).unwrap() + 1 {
-            l.sent(id, 0, target(&id.to_string()));
+            l.sent(id, 0, target(&id.to_string()), true);
         }
         assert_eq!(l.live.len(), REMEMBERED);
         assert_eq!(l.target(1), None);
@@ -390,7 +422,7 @@ mod tests {
     #[ignore = "posts a notification on this desktop"]
     fn desktop_round_trip() {
         let (tx, rx) = flume::unbounded();
-        let note = Note { summary: "Cosmic Rex check".into(), body: "Closes by itself.".into(), target: Some(target("t")), urgent: false };
+        let note = Note { summary: "Cosmic Rex check".into(), body: "Closes by itself.".into(), target: Some(target("t")), urgent: false, replace: true };
         tx.send(Command::Send(note)).unwrap();
         tx.send(Command::Seen(target("t"))).unwrap();
         drop(tx);

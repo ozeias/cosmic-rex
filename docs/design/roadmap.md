@@ -71,6 +71,8 @@ Accept when: any session on any connected box is reachable in at most four keyst
 
 Usability check: ten scripted jumps among three boxes; count wrong-target arrivals. Target zero, with no look at the sidebar.
 
+Built so far: the session menu (Ctrl+Shift+K) and, as its own list, the command palette (Ctrl+Shift+P) with every action and its keys, the box's Rex actions, and their prompts. Needs-you rows and recent panes are still to come.
+
 ## Slice 5. Answer in place
 
 Backend: G5. Depends on slices 2 and 3.
@@ -111,7 +113,7 @@ Accept when: one transition gives one notification; ten agents blocking within 5
 
 Usability check: a working day with it on. Tally notifications that were useful, redundant or missed. Change defaults if redundant exceeds useful. Also try the default action on COSMIC and record whether clicks arrive ([U] today).
 
-Built to match the official client instead of the draft above (see `ux-spec.md` 18): program text is included, each tab replaces a single notification instead of summarizing storms, and Done is enabled by default. COSMIC's daemon advertises actions, so clicks should arrive (still needs on-screen verification). Box-needs-you notifications are not built yet.
+Built to match the official client instead of the draft above (see `ux-spec.md` 18): program text is included, each tab replaces a single notification instead of summarizing storms, and Done is enabled by default. COSMIC's daemon advertises actions, so clicks should arrive (still needs on-screen verification). Since then: a box that connected earlier in this run and then needs you is notified once, programs' own notifications (OSC 9 / 777) arrive rate-limited to five per 30 s, and bells mark their tab.
 
 ## Slice 8. Narrow and tiled
 

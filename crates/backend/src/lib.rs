@@ -4,6 +4,7 @@
 //! new core revision changes something, the fix belongs here and frontends don't notice.
 #![forbid(unsafe_code)]
 
+mod actions;
 mod answer;
 mod boxes;
 pub mod demo;
@@ -17,6 +18,7 @@ mod predict;
 mod setup;
 mod tailnet;
 
+pub use actions::{Answer, Asked, Prompt, PromptItem, PromptKind, Queued, ServerAction};
 pub use answer::{AnswerKey, Asker, Outcome, Question, Reply, Ticket, pause};
 pub use boxes::{BoxConfig, Boxes, LOCAL, TINTS};
 pub use frame::{CellRef, CursorShape, Frame, Underline};
@@ -31,8 +33,8 @@ pub use setup::{
 };
 pub use tailnet::{TailnetMachine, tailnet};
 pub use model::{
-    Agent, AgentState, Compatibility, PaneLink, PaneView, Progress, ServerView, Session, Size, Snapshot, Tab,
-    TabActivity, WaitingFor, plain,
+    Agent, AgentState, Compatibility, PaneLink, PaneView, ProgramNotice, Progress, ServerView, Session, Size, Snapshot,
+    Tab, TabActivity, WaitingFor, plain,
 };
 
 /// Call once before anything else.

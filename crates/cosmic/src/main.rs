@@ -7,6 +7,7 @@ mod grid;
 mod keys;
 mod notify;
 mod pages;
+mod palette;
 mod reorder;
 mod sleep;
 mod switcher;
@@ -16,12 +17,13 @@ use cosmic::cosmic_config::{ConfigGet as _, ConfigSet as _};
 use cosmic::{
     Application, ApplicationExt as _, Core, Element,
     app::{Settings, Task, context_drawer},
-    iced::{Alignment, Length, Size, Subscription, clipboard},
+    iced::{Alignment, Length, Size, Subscription, clipboard, widget::scrollable},
     widget::{self, nav_bar},
 };
 use futures_util::StreamExt as _;
 use grid::{Action, Cache, Grid, Identity, Metrics, Shortcut, Tab};
 use rex_backend::{
+    Answer as PromptAnswer, PromptKind, Queued,
     Agent, AgentState, AnswerKey, BoxConfig, Boxes, Host, Outcome, PaneView, Question, Reply, Snapshot, Split, KeyCheck, KeyState, Problem, HostKey, Started, TailnetMachine, Wake,
     demo::Demo,
 };
@@ -37,6 +39,8 @@ const FONT_MIN: f32 = 6.0;
 const FONT_MAX: f32 = 72.0;
 const FONT_STEP: f32 = 1.0;
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
+/// Delay before Enter submits a newly opened prompt so a stray Enter doesn't accidentally answer it.
+const ENTER_GUARD: Duration = Duration::from_millis(300);
 const FONT_DEFAULT: f32 = 14.0;
 /// cosmic-config schema version and keys for persisted settings.
 const SETTINGS_VERSION: u64 = 1;
@@ -52,6 +56,12 @@ const VIM_KEY: &str = "vim_motions";
 const FAMILY_MAX: usize = 200;
 fn switcher_filter() -> widget::Id {
     widget::Id::new("session-filter")
+}
+fn palette_filter() -> widget::Id {
+    widget::Id::new("palette-filter")
+}
+fn palette_list() -> widget::Id {
+    widget::Id::new("palette-list")
 }
 
 #[derive(clap::Parser, Clone)]
@@ -85,6 +95,12 @@ struct Args {
     /// With --demo: open an answer sheet
     #[arg(long, requires = "demo")]
     ask: bool,
+    /// With --demo: open the command palette
+    #[arg(long, requires = "demo")]
+    palette: bool,
+    /// With --demo: open the palette on a sample action prompt
+    #[arg(long, requires = "demo")]
+    question: bool,
     /// Start with the inbox open
     #[arg(long)]
     inbox: bool,
@@ -171,15 +187,21 @@ enum Message {
     LocalServer(Result<bool, String>),
     NewSession(String),
     ToggleSwitcher,
-    CloseSwitcher,
+    CloseMenu,
     FocusSwitcher,
     SwitcherFilter(String),
-    /// Move session menu selection (-1 up, 1 down).
-    SwitcherMove(isize),
-    /// Move session menu selection via Ctrl+K (-1) or Ctrl+J (1) when Vim motions are enabled.
-    SwitcherVim(isize),
+    /// Move menu selection (-1 up, 1 down).
+    MenuMove(isize),
+    /// Move menu selection via Ctrl+K (-1) or Ctrl+J (1) when Vim motions are enabled.
+    MenuVim(isize),
     SwitcherEnter,
     Pick(switcher::Pick),
+    TogglePalette,
+    FocusPalette,
+    PaletteFilter(String),
+    PaletteEnter,
+    Run(palette::Command),
+    PickRow(palette::Pick),
     /// App shortcut pressed while no terminal has keyboard focus.
     Key(Shortcut),
     Draft(Field, String),
@@ -300,6 +322,21 @@ struct Switcher {
     cursor: Option<switcher::Pick>,
 }
 
+#[derive(Default)]
+struct Palette {
+    filter: String,
+    cursor: Option<palette::Command>,
+    ask: Option<Ask>,
+}
+
+struct Ask {
+    id: String,
+    call_id: String,
+    cursor: Option<palette::Pick>,
+    ticked: Vec<String>,
+    opened: Instant,
+}
+
 struct App {
     core: Core,
     args: Args,
@@ -353,6 +390,9 @@ struct App {
     /// The pane whose right-click menu opened last, on the box on screen.
     menu_pane: Option<String>,
     switcher: Option<Switcher>,
+    palette: Option<Palette>,
+    /// Last prompt call_id opened per box so each prompt opens once.
+    prompted: std::collections::HashMap<String, String>,
     toolbar: ui::Toolbar,
     /// Last active (endpoint, session_id), persisted to cosmic-config.
     last: Option<(String, String)>,
@@ -439,6 +479,8 @@ impl App {
         self.boxes.pause_stuck();
         self.now = self.boxes.snapshots();
         self.track_all();
+        let ids: Vec<String> = self.now.iter().map(|(id, _)| id.clone()).collect();
+        let requests: Vec<Task<Message>> = ids.iter().map(|id| self.requests(id)).collect();
         let keep: Vec<String> =
             self.here().map_or_else(Vec::new, |(_, s)| s.panes.iter().map(|p| p.block.clone()).collect());
         self.cache.retain(|block| keep.iter().any(|b| b == block));
@@ -452,7 +494,7 @@ impl App {
             sent.elapsed() < CLOSE_WAIT
                 && now.iter().any(|(b, s)| b == id && s.panes.iter().any(|p| &p.block == block))
         });
-        self.retitle()
+        Task::batch(requests.into_iter().chain([self.retitle()]))
     }
 
     /// Session, then box: what Alt-Tab and the workspace overview show.
@@ -552,20 +594,40 @@ impl App {
         if self.demo.is_some() {
             return;
         }
-        let Some((_, now)) = self.now.iter().find(|(b, _)| b == id) else { return };
+        let Some(at) = self.now.iter().position(|(b, _)| b == id) else { return };
+        // Drain one-shot bells and program notices so snapshots don't replay them.
+        let bells = std::mem::take(&mut self.now[at].1.bells);
+        let notices = std::mem::take(&mut self.now[at].1.notices);
+        let now = &self.now[at].1;
         let in_front = !self.focus.is_empty() && self.current.as_deref() == Some(id);
-        let (news, seen) = self.tracker.track(id, now, |t| {
-            in_front && now.session.as_ref() == Some(&t.session) && now.tab.as_ref() == Some(&t.window)
-        });
+        let seen = |session: &str, window: &str| {
+            in_front && now.session.as_deref() == Some(session) && now.tab.as_deref() == Some(window)
+        };
+        let (news, in_sight) = self.tracker.track(id, now, &bells, |t| seen(&t.session, &t.window));
+        let machine = self.tracker.machine(id, now.connected, now.problem.as_ref(), in_front);
         let session = now.session.clone().unwrap_or_default();
-        for window in seen {
-            let target = notify::Target { id: id.to_owned(), session: session.clone(), window };
+        let label = self.boxes.config(id).map_or("", |c| c.label.as_str());
+        let mut notes: Vec<_> = news.iter().filter_map(|n| activity::note(n, id, label, self.notifications)).collect();
+        for notice in notices.iter().filter(|n| !n.window.as_deref().is_some_and(|w| seen(&n.session, w))) {
+            if let Some(note) = activity::program_note(notice, id, label, self.notifications)
+                && self.tracker.allow_program(Instant::now())
+            {
+                notes.push(note);
+            }
+        }
+        let mut closed: Vec<_> = in_sight.into_iter().map(|window| notify::Target::tab(id, &session, &window)).collect();
+        match machine {
+            activity::Machine::NeedsYou(problem) => notes.extend(activity::machine_note(&problem, id, label, self.notifications)),
+            activity::Machine::Fixed => closed.push(notify::Target::machine(id)),
+            activity::Machine::Same if in_front => closed.push(notify::Target::machine(id)),
+            activity::Machine::Same => {}
+        }
+        for target in closed {
             if self.notified.remove(&target) {
                 let _ = self.notifier.0.send(notify::Command::Seen(target));
             }
         }
-        let label = self.boxes.config(id).map_or("", |c| c.label.as_str());
-        for note in news.iter().filter_map(|n| activity::note(n, id, label, self.notifications)) {
+        for note in notes {
             self.notified.extend(note.target.clone());
             let _ = self.notifier.0.send(notify::Command::Send(note));
         }
@@ -609,6 +671,7 @@ impl App {
     fn shortcut_on(&mut self, shortcut: Shortcut, pane: Option<&str>) -> Task<Message> {
         match shortcut {
             Shortcut::Sessions => return self.update(Message::ToggleSwitcher),
+            Shortcut::Palette => return self.update(Message::TogglePalette),
             Shortcut::NewSession => {
                 let pick = self.menu("").new_session();
                 return self.pick(pick);
@@ -676,6 +739,7 @@ impl App {
             | Shortcut::FontSmaller
             | Shortcut::FontReset
             | Shortcut::Sessions
+            | Shortcut::Palette
             | Shortcut::NewSession
             | Shortcut::Number(_) => {}
         }
@@ -688,6 +752,176 @@ impl App {
 
     fn menu(&self, filter: &str) -> switcher::Menu<'_> {
         switcher::Menu::new(&self.rows(), self.current.as_deref(), filter)
+    }
+
+    fn commands(&self, filter: &str) -> Vec<palette::Entry> {
+        let now = self.here().map(|(_, now)| now);
+        let cx = palette::Context {
+            shown: now.is_some(),
+            session: now.is_some_and(|now| now.connected && now.session.is_some()),
+            pane: self.can_open_tab(),
+            toolbar: self.toolbar,
+        };
+        let actions = now.map(|now| now.actions.as_slice()).unwrap_or_default();
+        palette::matching(palette::entries(cx, actions), filter)
+    }
+
+    /// True when the palette is visible (a stale prompt renders nothing and must not capture keys).
+    fn palette_shown(&self) -> bool {
+        self.palette.as_ref().is_some_and(|open| open.ask.is_none() || self.asked().is_some())
+    }
+
+    fn asked(&self) -> Option<(&Ask, &rex_backend::Asked)> {
+        let ask = self.palette.as_ref()?.ask.as_ref()?;
+        let asked = self.snapshot(&ask.id)?.prompt.as_ref().filter(|a| a.prompt.call_id == ask.call_id)?;
+        Some((ask, asked))
+    }
+
+    fn pick_rows(&self) -> Vec<palette::Pick> {
+        let (Some(open), Some((_, asked))) = (self.palette.as_ref(), self.asked()) else { return Vec::new() };
+        match &asked.prompt.kind {
+            PromptKind::Input => vec![palette::Pick::Typed],
+            PromptKind::Pick { multiple, allow_other, items } => {
+                palette::pick_rows(items, &open.filter, *multiple, *allow_other)
+            }
+        }
+    }
+
+    fn answer(&mut self, answer: PromptAnswer) {
+        let Some(ask) = self.palette.take().and_then(|open| open.ask) else { return };
+        if let Some(host) = self.boxes.host(&ask.id) {
+            host.answer(&ask.call_id, answer);
+        }
+    }
+
+    fn close_palette(&mut self) {
+        self.answer(PromptAnswer::Cancelled);
+        self.palette = None;
+    }
+
+    fn choose(&mut self, pick: palette::Pick) {
+        let Some((_, asked)) = self.asked() else { return };
+        let several = matches!(asked.prompt.kind, PromptKind::Pick { multiple: true, .. });
+        let Some(open) = self.palette.as_mut() else { return };
+        let Some(ask) = open.ask.as_mut() else { return };
+        let answer = match pick {
+            palette::Pick::Typed => PromptAnswer::Text(open.filter.clone()),
+            palette::Pick::Done => PromptAnswer::Ids(ask.ticked.clone()),
+            palette::Pick::Item(id) if several => {
+                if let Some(at) = ask.ticked.iter().position(|t| *t == id) {
+                    ask.ticked.remove(at);
+                } else {
+                    ask.ticked.push(id);
+                }
+                return;
+            }
+            palette::Pick::Item(id) => PromptAnswer::Ids(vec![id]),
+        };
+        self.answer(answer);
+    }
+
+    /// Process queued client actions for the active box and open any new prompt in the palette.
+    fn requests(&mut self, id: &str) -> Task<Message> {
+        let Some(at) = self.now.iter().position(|(b, _)| b == id) else { return Task::none() };
+        let queued = std::mem::take(&mut self.now[at].1.queued);
+        let prompt = self.now[at].1.prompt.as_ref().map(|a| a.prompt.clone());
+        let mut tasks = Vec::new();
+        // Ignore queued client actions from background boxes.
+        if self.current.as_deref() == Some(id) {
+            for request in queued {
+                match request {
+                    Queued::Select(session) => tasks.push(self.update(Message::OpenSession(id.to_owned(), session))),
+                    Queued::Zoom { session, block } => {
+                        if let (Some(host), Some((_, now))) = (self.host(), self.here())
+                            && let (Some(session), Some(block)) =
+                                (session.or_else(|| now.session.clone()), block.or_else(|| now.focused().map(str::to_owned)))
+                        {
+                            host.zoom(&session, &block);
+                        }
+                    }
+                    Queued::Palette => tasks.push(self.update(Message::TogglePalette)),
+                }
+            }
+        }
+        let showing = self.palette.as_ref().and_then(|open| open.ask.as_ref()).map(|ask| (ask.id.clone(), ask.call_id.clone()));
+        // Close the prompt if it was answered elsewhere, cancelled, or expired.
+        if let Some((from, call_id)) = &showing
+            && from == id
+            && prompt.as_ref().is_none_or(|p| p.call_id != *call_id)
+        {
+            self.palette = None;
+        }
+        let asking = self.palette.as_ref().is_some_and(|open| open.ask.is_some());
+        if let Some(prompt) = prompt
+            && self.dialog.is_none()
+            && !asking
+            && self.prompted.get(id) != Some(&prompt.call_id)
+        {
+            self.prompted.insert(id.to_owned(), prompt.call_id.clone());
+            let ticked = match &prompt.kind {
+                PromptKind::Pick { items, .. } => items.iter().filter(|i| i.selected).map(|i| i.id.clone()).collect(),
+                PromptKind::Input => Vec::new(),
+            };
+            let ask = Ask { id: id.to_owned(), call_id: prompt.call_id.clone(), cursor: None, ticked, opened: Instant::now() };
+            self.switcher = None;
+            self.palette = Some(Palette { filter: prompt.value.clone().unwrap_or_default(), cursor: None, ask: Some(ask) });
+            tasks.push(widget::text_input::focus(palette_filter()));
+        }
+        Task::batch(tasks)
+    }
+
+    fn run(&mut self, command: palette::Command) -> Task<Message> {
+        use palette::Command as C;
+        self.palette = None;
+        let here = self.here().map(|(config, now)| {
+            (config.id.clone(), now.session.clone(), now.tab.clone(), now.focused().map(str::to_owned))
+        });
+        let (id, session, tab, focused) = here.unwrap_or_default();
+        // Target the keyboard-focused pane rather than the last right-clicked one.
+        let pane = |app: &mut Self, command| {
+            app.menu_pane = None;
+            app.update(Message::PaneCommand(command))
+        };
+        match command {
+            C::NewSession => self.shortcut(Shortcut::NewSession),
+            C::ChangeSession => self.update(Message::ToggleSwitcher),
+            C::RenameSession | C::CloseSession => {
+                let Some(session) = session else { return Task::none() };
+                self.menu_session = Some((id, session));
+                let command = if command == C::RenameSession { ui::SessionCommand::Rename } else { ui::SessionCommand::Close };
+                self.update(Message::SessionCommand(command))
+            }
+            C::NewTab => self.shortcut(Shortcut::NewTab),
+            C::RenameTab => {
+                self.menu_tab = tab;
+                self.update(Message::TabCommand(ui::TabCommand::Rename))
+            }
+            C::CloseTab => tab.map_or_else(Task::none, |window| self.update(Message::AskCloseTab(window))),
+            C::SplitRight => pane(self, ui::PaneCommand::SplitRight),
+            C::SplitDown => pane(self, ui::PaneCommand::SplitDown),
+            C::Zoom => pane(self, ui::PaneCommand::Zoom),
+            C::ClosePane => pane(self, ui::PaneCommand::ClosePane),
+            C::Fit => self.shortcut(Shortcut::Fit),
+            C::GiveSizeBack => pane(self, ui::PaneCommand::GiveSizeBack),
+            C::Copy => pane(self, ui::PaneCommand::Copy),
+            C::Paste => pane(self, ui::PaneCommand::Paste),
+            C::SelectAll => pane(self, ui::PaneCommand::SelectAll),
+            C::Clear => pane(self, ui::PaneCommand::Clear),
+            C::Bigger => self.update(Message::View(ui::ViewCommand::Bigger)),
+            C::Smaller => self.update(Message::View(ui::ViewCommand::Smaller)),
+            C::ResetSize => self.update(Message::View(ui::ViewCommand::Reset)),
+            C::Inbox => self.update(Message::ToggleInbox),
+            C::Toolbar(toolbar) => self.update(Message::View(ui::ViewCommand::Toolbar(toolbar))),
+            C::Page(page) => self.update(Message::View(ui::ViewCommand::Page(page))),
+            C::AddHost => self.update(Message::AddBox),
+            C::TestNotification => self.update(Message::TestNotification),
+            C::Server(name) => {
+                if let Some(host) = self.host() {
+                    host.run_action(&name, session.as_deref(), focused.as_deref());
+                }
+                Task::none()
+            }
+        }
     }
 
     fn pick(&mut self, pick: Option<switcher::Pick>) -> Task<Message> {
@@ -887,6 +1121,8 @@ impl Application for App {
             closing_panes: Vec::new(),
             menu_pane: None,
             switcher: None,
+            palette: None,
+            prompted: std::collections::HashMap::new(),
             toolbar,
             last,
             primary: None,
@@ -909,6 +1145,17 @@ impl Application for App {
             && let Some((id, agent)) = app.inbox().first().map(|(c, _, a)| (c.id.clone(), (*a).clone()))
         {
             task = app.update(Message::Ask(id, Box::new(agent)));
+        }
+        if app.args.palette {
+            task = Task::batch([task, app.update(Message::TogglePalette)]);
+        }
+        if app.args.question
+            && let Some(id) = app.current.clone()
+        {
+            if let Some((_, now)) = app.now.iter_mut().find(|(b, _)| *b == id) {
+                now.prompt = Some(rex_backend::demo::asked());
+            }
+            task = Task::batch([task, app.requests(&id)]);
         }
         if !app.args.demo && app.args.endpoint.is_none() {
             let started = Task::perform(rex_backend::start_local_server(), |r| {
@@ -952,7 +1199,7 @@ impl Application for App {
         if button.is_some() || self.switcher.is_some() {
             let anchor = button.unwrap_or_else(|| widget::space::horizontal().width(1).into());
             let mut place =
-                widget::popover(anchor).position(widget::popover::Position::Bottom).on_close(Message::CloseSwitcher);
+                widget::popover(anchor).position(widget::popover::Position::Bottom).on_close(Message::CloseMenu);
             if let Some(open) = &self.switcher {
                 let menu = self.menu(&open.filter);
                 let highlight = menu.highlight(open.cursor.as_ref());
@@ -971,11 +1218,12 @@ impl Application for App {
                             .then(|| now.activity.iter().find(|a| now.session.as_ref() == Some(&a.session) && a.window == t.id))
                             .flatten();
                         let unseen = self.current.as_deref().is_some_and(|id| self.tracker.unseen(id, &t.id));
+                        let bell = self.current.as_deref().is_some_and(|id| self.tracker.bell(id, &t.id));
                         ui::TabItem {
                             id: &t.id,
                             label: &t.label,
                             active: now.tab.as_ref() == Some(&t.id),
-                            word: a.and_then(|a| activity::word(a, unseen, self.notifications.working_in_tabs)),
+                            word: a.and_then(|a| activity::word(a, unseen, bell, self.notifications.working_in_tabs)),
                             bar: a.and_then(activity::bar),
                         }
                     })
@@ -1309,6 +1557,7 @@ impl Application for App {
     fn on_escape(&mut self) -> Task<Message> {
         self.dialog = None;
         self.switcher = None;
+        self.close_palette();
         Task::none()
     }
 
@@ -1342,7 +1591,7 @@ impl Application for App {
                 Event::Window(cosmic::iced::window::Event::Focused) => Some(Message::WindowFocus(window, true)),
                 Event::Window(cosmic::iced::window::Event::Unfocused) => Some(Message::WindowFocus(window, false)),
                 Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) => {
-                    Some(Message::CloseSwitcher)
+                    Some(Message::CloseMenu)
                 }
                 // Handle app shortcuts when no terminal consumed the key.
                 Event::Keyboard(keyboard::Event::KeyPressed { physical_key, modifiers, repeat: false, .. })
@@ -1355,23 +1604,14 @@ impl Application for App {
         }));
         if self.switcher.is_some() {
             all.push(cosmic::iced::event::listen_with(|event, status, _| {
-                use cosmic::iced::{Event, event::Status, keyboard};
-                use keyboard::{Key, key::Code, key::Named, key::Physical};
-                let Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, .. }) = event else {
-                    return None;
-                };
-                let ctrl = modifiers.control() && !modifiers.shift() && !modifiers.alt() && !modifiers.logo();
-                match (key, physical_key) {
-                    (Key::Named(Named::ArrowUp), _) => Some(Message::SwitcherMove(-1)),
-                    (Key::Named(Named::ArrowDown), _) => Some(Message::SwitcherMove(1)),
-                    (_, Physical::Code(Code::KeyK)) if ctrl => Some(Message::SwitcherVim(-1)),
-                    (_, Physical::Code(Code::KeyJ)) if ctrl => Some(Message::SwitcherVim(1)),
-                    // Reclaim menu shortcuts even when the search input captures Ctrl keys.
-                    (_, physical) if status == Status::Captured => grid::shortcut(&physical, modifiers)
-                        .filter(|s| matches!(s, Shortcut::Number(_) | Shortcut::Sessions | Shortcut::NewSession))
-                        .map(Message::Key),
-                    _ => None,
-                }
+                menu_key(event, status, |s| {
+                    matches!(s, Shortcut::Number(_) | Shortcut::Sessions | Shortcut::NewSession | Shortcut::Palette)
+                })
+            }));
+        }
+        if self.palette_shown() {
+            all.push(cosmic::iced::event::listen_with(|event, status, _| {
+                menu_key(event, status, |s| matches!(s, Shortcut::Sessions | Shortcut::Palette))
             }));
         }
         if self.args.stress {
@@ -1395,14 +1635,18 @@ impl Application for App {
                 };
                 self.now[at].1 = new;
                 self.track(&id);
+                let requests = self.requests(&id);
                 // Only the box on screen has a title and a glyph cache to keep in step.
-                if self.current.as_ref() == Some(&id) {
+                if self.current.as_ref() == Some(&id)
+                    && let Some(at) = self.now.iter().position(|(b, _)| *b == id)
+                {
                     let panes = &self.now[at].1.panes;
                     self.cache.retain(|block| panes.iter().any(|p| p.block == block));
                     self.remember();
                     let primary = self.offer_primary();
-                    return Task::batch([self.retitle(), primary]);
+                    return Task::batch([self.retitle(), primary, requests]);
                 }
+                return requests;
             }
             Message::Grid(Action::Shortcut(s)) => return self.shortcut(s),
             Message::Grid(Action::Fit(block)) => self.ask_fit(block),
@@ -1736,7 +1980,11 @@ impl Application for App {
                 let _ = self.notifier.0.send(notify::Command::Seen(target.clone()));
                 // Pass Wayland activation token so the compositor raises the window.
                 let raise = token.map_or_else(Task::none, |t| Task::done(cosmic::Action::Cosmic(cosmic::app::Action::Activate(t))));
-                let open = self.update(Message::OpenAgent(target.id, target.session, target.window));
+                let open = match (target.session, target.window) {
+                    (Some(session), Some(window)) => self.update(Message::OpenAgent(target.id, session, window)),
+                    (Some(session), None) => self.update(Message::OpenSession(target.id, session)),
+                    (None, _) => self.show_box(&target.id),
+                };
                 return Task::batch([raise, open]);
             }
             Message::WindowFocus(window, on) => {
@@ -1962,27 +2210,56 @@ impl Application for App {
             Message::ToggleSwitcher => {
                 let shown = self.current.as_deref().and_then(|id| self.boxes.config(id)).is_some();
                 if self.switcher.take().is_none() && self.dialog.is_none() && shown {
+                    self.close_palette();
                     self.switcher = Some(Switcher::default());
                     return widget::text_input::focus(switcher_filter());
                 }
             }
-            Message::CloseSwitcher => self.switcher = None,
+            Message::CloseMenu => {
+                self.switcher = None;
+                self.close_palette();
+            }
             Message::FocusSwitcher => return widget::text_input::focus(switcher_filter()),
             Message::SwitcherFilter(text) => {
                 if let Some(open) = &mut self.switcher {
                     *open = Switcher { filter: text, cursor: None };
                 }
             }
-            Message::SwitcherMove(step) => {
+            Message::MenuMove(step) => {
+                if let Some(open) = &self.palette {
+                    let (at, last) = if let Some(ask) = &open.ask {
+                        let rows = self.pick_rows();
+                        let from = palette::pick_highlight(&rows, ask.cursor.as_ref());
+                        let cursor = palette::moved(&rows, from.as_ref(), step);
+                        let at = cursor.as_ref().and_then(|c| rows.iter().position(|r| r == c));
+                        if let Some(ask) = self.palette.as_mut().and_then(|open| open.ask.as_mut()) {
+                            ask.cursor = cursor;
+                        }
+                        (at, rows.len())
+                    } else {
+                        let rows: Vec<palette::Command> =
+                            self.commands(&open.filter).into_iter().map(|r| r.command).collect();
+                        let cursor = palette::moved(&rows, open.cursor.as_ref(), step);
+                        let at = cursor.as_ref().and_then(|c| rows.iter().position(|r| r == c));
+                        if let Some(open) = &mut self.palette {
+                            open.cursor = cursor;
+                        }
+                        (at, rows.len())
+                    };
+                    let (at, last) = (at.unwrap_or(0), last.saturating_sub(1).max(1));
+                    // Scroll proportionally so the highlighted palette row stays in view.
+                    let y = at as f32 / last as f32;
+                    return scrollable::snap_to(palette_list(), scrollable::RelativeOffset { x: None, y: Some(y) });
+                }
                 let Some(open) = &self.switcher else { return Task::none() };
                 let cursor = self.menu(&open.filter).moved(open.cursor.as_ref(), step);
                 if let Some(open) = &mut self.switcher {
                     open.cursor = cursor;
                 }
             }
-            Message::SwitcherVim(step) => {
+            Message::MenuVim(step) => {
                 if self.vim {
-                    return self.update(Message::SwitcherMove(step));
+                    return self.update(Message::MenuMove(step));
                 }
             }
             Message::SwitcherEnter => {
@@ -1991,6 +2268,42 @@ impl Application for App {
                 return self.pick(pick);
             }
             Message::Pick(pick) => return self.pick(Some(pick)),
+            Message::TogglePalette => {
+                if self.palette_shown() {
+                    self.close_palette();
+                } else if self.dialog.is_none() {
+                    self.switcher = None;
+                    self.palette = Some(Palette::default());
+                    return widget::text_input::focus(palette_filter());
+                }
+            }
+            Message::FocusPalette => return widget::text_input::focus(palette_filter()),
+            Message::PaletteFilter(text) => {
+                if let Some(open) = &mut self.palette {
+                    open.filter = text;
+                    open.cursor = None;
+                    if let Some(ask) = &mut open.ask {
+                        ask.cursor = None;
+                    }
+                    return scrollable::snap_to(palette_list(), scrollable::RelativeOffset { x: None, y: Some(0.0) });
+                }
+            }
+            Message::PaletteEnter => {
+                if let Some(ask) = self.palette.as_ref().and_then(|open| open.ask.as_ref()) {
+                    if ask.opened.elapsed() >= ENTER_GUARD
+                        && let Some(pick) = palette::pick_highlight(&self.pick_rows(), ask.cursor.as_ref())
+                    {
+                        self.choose(pick);
+                    }
+                    return Task::none();
+                }
+                let open = self.palette.as_ref();
+                let rows = open.map(|open| self.commands(&open.filter).into_iter().map(|r| r.command).collect::<Vec<_>>());
+                let command = open.zip(rows).and_then(|(open, rows)| palette::highlight(&rows, open.cursor.as_ref()));
+                return command.map_or_else(Task::none, |command| self.run(command));
+            }
+            Message::Run(command) => return self.run(command),
+            Message::PickRow(pick) => self.choose(pick),
             // Let active dialogs handle their own keyboard input.
             Message::Key(shortcut) if self.dialog.is_none() => return self.shortcut(shortcut),
             Message::Key(_) => {}
@@ -2194,6 +2507,95 @@ impl Application for App {
     }
 
     fn view(&self) -> Element<'_, Message> {
+        // Permanent anchor keeps the screen tree stable when toggling the palette. It must be at
+        // least 1 px tall: a popover on a zero-height anchor never draws its popup.
+        let mut strip = widget::popover(widget::space::horizontal().width(Length::Fill).height(Length::Fixed(1.0)))
+            .position(widget::popover::Position::Bottom)
+            .on_close(Message::CloseMenu);
+        if let Some(view) = self.palette_view() {
+            strip = strip.popup(ui::palette(view));
+        }
+        widget::column::with_capacity(2).push(strip).push(self.screen()).into()
+    }
+}
+
+impl App {
+    fn palette_view(&self) -> Option<ui::PaletteView<'_>> {
+        let open = self.palette.as_ref()?;
+        let Some(ask) = &open.ask else {
+            let rows = self.commands(&open.filter);
+            let keys: Vec<palette::Command> = rows.iter().map(|r| r.command.clone()).collect();
+            let lit = palette::highlight(&keys, open.cursor.as_ref());
+            let rows = (rows.into_iter())
+                .map(|r| ui::PaletteRow {
+                    lit: lit.as_ref() == Some(&r.command),
+                    label: r.label,
+                    below: None,
+                    hint: r.hint,
+                    icon: None,
+                    ticked: None,
+                    on: Message::Run(r.command),
+                })
+                .collect();
+            let view = ui::PaletteView { filter: &open.filter, placeholder: "Type a command…", heading: None, problem: None, rows, empty: "No matching commands" };
+            return Some(view);
+        };
+        let (_, asked) = self.asked()?;
+        let prompt = &asked.prompt;
+        let rows = self.pick_rows();
+        let lit = palette::pick_highlight(&rows, ask.cursor.as_ref());
+        let typed = open.filter.as_str();
+        let (items, several, placeholder) = match &prompt.kind {
+            PromptKind::Input => (&[][..], false, "Type your answer…"),
+            PromptKind::Pick { items, multiple, .. } => (items.as_slice(), *multiple, "Filter…"),
+        };
+        let rows = (rows.into_iter())
+            .filter_map(|pick| {
+                let mut row = ui::PaletteRow {
+                    lit: lit.as_ref() == Some(&pick),
+                    label: String::new(),
+                    below: None,
+                    hint: None,
+                    icon: None,
+                    ticked: None,
+                    on: Message::PickRow(pick.clone()),
+                };
+                match &pick {
+                    // Default submit label for input prompts shows the typed text, matching Rex.
+                    palette::Pick::Typed if matches!(prompt.kind, PromptKind::Input) => {
+                        row.label = (prompt.confirm.clone())
+                            .unwrap_or_else(|| if typed.is_empty() { "Submit".to_owned() } else { typed.to_owned() });
+                    }
+                    palette::Pick::Typed => row.label = format!("Use \u{201c}{typed}\u{201d}"),
+                    palette::Pick::Done => {
+                        row.label = prompt.confirm.clone().unwrap_or_else(|| "Done".to_owned());
+                        row.hint = Some(format!("{} chosen", ask.ticked.len()));
+                    }
+                    palette::Pick::Item(id) => {
+                        let item = items.iter().find(|i| i.id == *id)?;
+                        row.label = item.title.clone();
+                        row.below = item.subtitle.clone();
+                        row.hint = item.detail.clone();
+                        row.icon = item.icon;
+                        row.ticked = several.then(|| ask.ticked.contains(id));
+                    }
+                }
+                Some(row)
+            })
+            .collect();
+        Some(ui::PaletteView {
+            filter: typed,
+            placeholder: prompt.placeholder.as_deref().unwrap_or(placeholder),
+            heading: Some((prompt.title.as_str(), prompt.action.as_deref())),
+            problem: asked.rejected.as_deref(),
+            rows,
+            empty: "Nothing matches",
+        })
+    }
+}
+
+impl App {
+    fn screen(&self) -> Element<'_, Message> {
         let mut page = widget::column::with_capacity(4).spacing(8);
         if let Some(problem) = &self.problem {
             page = page.push(widget::text::body(problem.as_str()).width(Length::Fill));
@@ -2280,7 +2682,7 @@ impl Application for App {
             .map(|(_, block, _)| block.clone())
             .collect();
         let tab = Tab {
-            keyboard: self.dialog.is_none() && self.switcher.is_none() && !closing,
+            keyboard: self.dialog.is_none() && self.switcher.is_none() && !self.palette_shown() && !closing,
             closing,
             closing_panes,
             panes: now.tab_panes,
@@ -2326,6 +2728,26 @@ fn cosmic_monospace() -> Option<String> {
     let config = cosmic::cosmic_config::Config::new("com.system76.CosmicTk", 1).ok()?;
     let font = config.get::<cosmic::cosmic_theme::FontConfig>("monospace_font").ok()?;
     Some(font.family).filter(|f| !f.trim().is_empty() && f.len() <= FAMILY_MAX)
+}
+
+/// Handle navigation and reclaimed shortcuts while the session menu or palette is open.
+fn menu_key(event: cosmic::iced::Event, status: cosmic::iced::event::Status, reclaim: fn(Shortcut) -> bool) -> Option<Message> {
+    use cosmic::iced::{Event, event::Status, keyboard};
+    use keyboard::{Key, key::Code, key::Named, key::Physical};
+    let Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, .. }) = event else {
+        return None;
+    };
+    let ctrl = modifiers.control() && !modifiers.shift() && !modifiers.alt() && !modifiers.logo();
+    match (key, physical_key) {
+        (Key::Named(Named::ArrowUp), _) => Some(Message::MenuMove(-1)),
+        (Key::Named(Named::ArrowDown), _) => Some(Message::MenuMove(1)),
+        (_, Physical::Code(Code::KeyK)) if ctrl => Some(Message::MenuVim(-1)),
+        (_, Physical::Code(Code::KeyJ)) if ctrl => Some(Message::MenuVim(1)),
+        (_, physical) if status == Status::Captured => {
+            grid::shortcut(&physical, modifiers).filter(|s| reclaim(*s)).map(Message::Key)
+        }
+        _ => None,
+    }
 }
 
 fn unix_now() -> u64 {

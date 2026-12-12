@@ -212,6 +212,13 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
             activity("server", S::Working, Some(Progress::Working(Some(35)))),
             activity("shell", S::Idle, Some(Progress::Paused(Some(60)))),
         ],
+        actions: std::sync::Arc::new(vec![crate::ServerAction {
+            name: "open_project".into(),
+            title: "Open Project…".into(),
+            category: "Projects".into(),
+            keywords: String::new(),
+            pane: false,
+        }]),
         ..Default::default()
     };
     let forge = Snapshot {
@@ -241,6 +248,37 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
         vec![config(1, "studio", "ST"), config(2, "forge", "FG"), config(3, "attic", "AT"), here],
         vec![("box-1".into(), studio), ("box-2".into(), forge), ("box-3".into(), attic), ("box-4".into(), local)],
     )
+}
+
+/// Sample prompt for the demo "Open Project…" action.
+pub fn asked() -> crate::Asked {
+    use crate::{Prompt, PromptItem, PromptKind};
+    let item = |id: &str, title: &str, at: &str, icon, detail: Option<&str>| PromptItem {
+        id: id.into(),
+        title: title.into(),
+        subtitle: Some(at.into()),
+        icon: Some(icon),
+        detail: detail.map(Into::into),
+        selected: false,
+    };
+    let items = vec![
+        item("api", "api-refactor", "studio: ~/src/api", "folder", Some("main")),
+        item("billing", "billing-migration", "studio: ~/src/billing", "folder", None),
+        item("docs", "docs-site", "studio: ~/src/docs", "document", None),
+        item("infra", "infra", "forge: ~/infra", "server", Some("plan")),
+    ];
+    let prompt = Prompt {
+        call_id: "demo".into(),
+        action: Some("open_project".into()),
+        title: "Open Project".into(),
+        placeholder: None,
+        value: None,
+        confirm: None,
+        kind: PromptKind::Pick { multiple: false, allow_other: false, items },
+        deadline: std::time::Instant::now() + Duration::from_secs(3600),
+        epoch: 0,
+    };
+    crate::Asked { prompt: std::sync::Arc::new(prompt), rejected: None }
 }
 
 /// An invented question to look at.

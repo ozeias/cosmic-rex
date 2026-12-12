@@ -7,15 +7,16 @@ An unofficial [Rex](https://www.superlogical.com/rex) client for the COSMIC desk
 ## What it does
 
 - **Settings pages.** Open any settings page from the View menu in the right-hand drawer. Changes apply immediately and are saved between runs.
-  - **Notifications…** configures tab activity labels and which state changes send desktop notifications (Blocked, Error, and Done by default, plus optional Working), with a test button.
+  - **Notifications…** configures tab activity labels and which events send desktop notifications (Blocked, Error, Done, terminal notifications, and machines needing attention by default, plus optional Working), with a test button.
   - **Server…** shows the local Rex server's uptime, session count, version, API revision, listener address (with a copy button), and Tailscale status.
   - **Interface…** switches between **Above** (default, everything in the title bar) and **Left** (adds a sidebar) toolbar layouts, and toggles Ctrl+J / Ctrl+K navigation in the session menu.
   - **Terminal…** sets the terminal font, font size, and minimum contrast. Defaults to COSMIC's system monospace font, with a toggle to show non-monospace fonts. Larger and Smaller text zoom for the current run only, and Default text size resets to the saved size.
   - **Remote Hosts…** lists every machine and its status, with controls to edit, set up SSH keys, connect or disconnect, reorder, remove, or add a host.
   - **Keyboard shortcuts…** lists every shortcut.
 - **Session menu.** Click the session name in the title bar (or press Ctrl+Shift+K) to see sessions across all machines in one list. Type to filter, move the highlight with arrow keys or Ctrl+J / Ctrl+K, and press Enter to open it or create a new session. Each machine's heading shows its connection status and a new session button, and clicking the name opens its page. Right-click the title-bar session name to rename, move, or close it. The app reopens your last session on launch.
+- **Command palette.** Press Ctrl+Shift+P to search and run any available action (sessions, tabs, panes, text size, inbox, settings pages, toolbar layout, and adding a host) along with its shortcut. Filter by matching all typed words, navigate with arrow keys or Ctrl+J / Ctrl+K, and press Enter to run. It also lists server actions from the box's Rex config (such as `~/.config/rex/` actions like "Open Project…") and displays any pick list or text prompt they ask inline. Remote actions that ask this computer to run a local command are not supported yet.
 - **Tabs and splits.** Tabs sit in the title bar and have their own menu for renaming and closing. A tab nobody named shows the title of its pane's program, as in Rex. Tabs also display status labels when a program needs input, fails, pauses, or finishes (keeping "Done" until viewed) along with a bottom progress bar. Each pane has buttons to split right or down, zoom and close, and a right-click menu with copy, paste, select all and clear. Closing asks first.
-- **Desktop notifications.** When a program in a background or unfocused tab waits for input, fails, or finishes, a notification shows the program, its message, and its session and machine. Each tab keeps at most one notification, updated in place and cleared when you view the tab. Clicking it focuses that tab. Pre-existing states on connect never trigger notifications.
+- **Desktop notifications.** When a program in a background or unfocused tab waits for input, fails, or finishes, a notification shows the program, its message, and its session and machine. Each tab keeps at most one notification, updated in place and cleared when you view the tab. Clicking it focuses that tab. Pre-existing states on connect never trigger notifications. Programs can also send OSC 9 or OSC 777 notifications (rate-limited to five per 30 s). These are never replaced and clear when you view their tab. A bell in an unseen tab marks it "Bell" without posting a notification. A machine that connected earlier in the session and then needs attention (sign-in, host key, or no Rex server) sends one notification that opens its page.
 - **Sizes are shared fairly.** A pane sized by another device names it ("Sized by MacBook Pro · Fit here"). Typing never takes its size, and fitting it here is one click.
 - **Select and copy** on this client's own copy of the screen, so nothing reaches the program. Programs that ask for the mouse get it unless Shift is held.
 - **One inbox for agents.** Questions, approvals, errors and finished runs from every box, grouped by what they need, with the count in the title bar.
@@ -47,8 +48,9 @@ An unofficial [Rex](https://www.superlogical.com/rex) client for the COSMIC desk
 | Ctrl+Shift+S | Fit a pane sized elsewhere to this window |
 | Ctrl+Shift+A | Open or close the inbox |
 | Ctrl+Shift+K | Open or close the session menu |
+| Ctrl+Shift+P | Open or close the command palette |
 | Ctrl+Shift+1…9 | Go to tab 1 to 9 (or session 1 to 9 when the session menu is open) |
-| ↑ / ↓, Ctrl+J / Ctrl+K | Move selection in the session menu (Enter opens it) |
+| ↑ / ↓, Ctrl+J / Ctrl+K | Move selection in the session menu or palette (Enter opens or runs it) |
 | Ctrl+Shift+N | New session on the active machine |
 | Ctrl+= / Ctrl+- / Ctrl+0 | Larger / smaller / default text size (also in the View menu) |
 
@@ -91,6 +93,6 @@ Requires Rust 1.99+, Zig 0.17.1 on `PATH`, and `libxkbcommon-dev` on Pop!_OS/Ubu
     cargo run --release -- --demo      # no server needed (--stress times drawing)
     cargo run --release -- --endpoint local   # this computer's shells, for this run only
 
-The screenshots come from the demo: `cargo run --release -- --demo [--inbox | --ask] --bench 4 --screenshot shot.ppm`.
+The screenshots come from the demo: `cargo run --release -- --demo [--inbox | --ask | --palette | --question] --bench 4 --screenshot shot.ppm`.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/design](docs/design).

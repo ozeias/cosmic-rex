@@ -1,9 +1,18 @@
 //! One box: a connected Rex server, or shells on this computer.
-use crate::{PaneLink, Size, Snapshot, input::Input, model::size, plain, predict::Predictor};
+use crate::{
+    PaneLink, Size, Snapshot,
+    actions::{Answer, Prompts, ServerAction},
+    input::Input,
+    model::size,
+    plain,
+    predict::Predictor,
+};
 use rex_rune::{
     connection::{
-        Command, Connection, DEFAULT_TAB_LABEL, HostCommand, HostConnection, HumanClose, OwnMode,
+        ActionWindow, Command, Connection, DEFAULT_TAB_LABEL, HostCommand, HostConnection, HumanClose, OwnMode,
+        keymap,
         perform::Outcome,
+        prompt::PromptAnswer,
     },
     layout,
     terminal::selection,
@@ -162,7 +171,7 @@ pub enum Mouse {
 pub struct Host(Kind);
 
 enum Kind {
-    Rex(Remote),
+    Rex(Box<Remote>),
     Local(crate::local::Local),
 }
 
@@ -187,7 +196,7 @@ impl Host {
         if endpoint == crate::boxes::LOCAL {
             return Self(Kind::Local(crate::local::Local::start(next_serial())));
         }
-        Self(Kind::Rex(Remote::connect(endpoint, session)))
+        Self(Kind::Rex(Box::new(Remote::connect(endpoint, session))))
     }
     /// Its shells run in this app and end with it; there is no server.
     pub fn is_local(&self) -> bool {
@@ -275,6 +284,10 @@ impl Host {
         /// Moves a session to `slot` in the box's list: 0 is the top, the list's length the end.
         fn move_session(&self, session: &str, slot: usize);
         fn split(&self, session: &str, block: &str, split: Split);
+        /// Run a listed server action (Rex servers only).
+        fn run_action(&self, name: &str, session: Option<&str>, block: Option<&str>);
+        /// Answer an open action prompt (see [`Snapshot::prompt`]).
+        fn answer(&self, call_id: &str, answer: Answer);
     }
 }
 
@@ -344,6 +357,15 @@ struct Remote {
     /// Each pane's last selection step and its revision, so a release or clear can follow it.
     selections: Mutex<HashMap<String, (u64, Option<selection::Input>)>>,
     owners: Arc<Owners>,
+    prompts: Mutex<Prompts>,
+    actions: Mutex<Listed>,
+}
+
+/// Cached server actions parsed once per keymap reply.
+#[derive(Default)]
+struct Listed {
+    keymap: Option<Arc<keymap::Snapshot>>,
+    actions: Arc<Vec<ServerAction>>,
 }
 
 fn next_serial() -> u64 {
@@ -353,9 +375,15 @@ fn next_serial() -> u64 {
 
 impl Remote {
     fn connect(endpoint: String, session: Option<String>) -> Self {
-        let core = HostConnection::spawn(endpoint.clone(), session, None, None, true, None);
+        let label = rex_rune::settings::hostname();
+        let core = HostConnection::spawn_with_prompts(endpoint.clone(), session, None, None, true, None, label, None, true);
         // Fetch server version and status on connect for the Server page.
         let _ = core.commands.send(HostCommand::Identify);
+        // Request server actions for the palette without declaring client actions so the server
+        // still queues config actions for other clients and we ignore unsupported ones.
+        let request = rexrs::api::client::Keymap::new().server_actions("all");
+        let declaration = keymap::Declaration { generation: 0, request, overrides: Default::default() };
+        let _ = core.commands.send(HostCommand::Keymap(Box::new(declaration)));
         let target = rex_rune::ssh::Target::parse(&endpoint).ok().flatten().map(Box::new);
         let input = Input::spawn(endpoint, core.model.clone());
         Self {
@@ -369,6 +397,8 @@ impl Remote {
             predictors: Mutex::default(),
             selections: Mutex::default(),
             owners: Arc::new(Owners::new(HashMap::new())),
+            prompts: Mutex::default(),
+            actions: Mutex::default(),
         }
     }
 
@@ -377,15 +407,27 @@ impl Remote {
         // update, and a model holds every session, layout and status on the box.
         let (mut snapshot, terminals, performs) = {
             let mut live = self.core.model.lock().expect("host model");
-            // Queues the core hands over once. Requests from other clients are refused below;
-            // the rest has no consumer yet.
+            // Queues the core hands over once. Requests from other clients are refused below.
             let performs = std::mem::take(&mut live.performs);
-            live.client_actions.clear();
-            live.prompt_events.clear();
-            live.notices.clear();
-            live.bells.clear();
+            let queued = std::mem::take(&mut live.client_actions);
+            let mut prompts = self.prompts.lock().expect("prompts");
+            prompts.apply(live.prompt_events.drain(..));
+            let (notices, bells) = (std::mem::take(&mut live.notices), std::mem::take(&mut live.bells));
             live.clipboard = None;
             let mut snapshot = Snapshot::new(&live);
+            snapshot.bells = crate::model::bells(&live, bells);
+            snapshot.notices = crate::model::notices(&live, notices);
+            snapshot.queued = crate::actions::queued(queued);
+            snapshot.prompt = prompts.asked(live.connection_epoch, Instant::now());
+            drop(prompts);
+            let mut actions = self.actions.lock().expect("actions");
+            let keymap = live.keymap.as_ref().filter(|_| live.connected);
+            if actions.keymap.as_ref().map(Arc::as_ptr) != keymap.map(Arc::as_ptr) {
+                let listed = keymap.map_or_else(Vec::new, |k| crate::actions::server_actions(&k.reply.actions));
+                *actions = Listed { keymap: keymap.cloned(), actions: Arc::new(listed) };
+            }
+            snapshot.actions = actions.actions.clone();
+            drop(actions);
             // Temporarily store raw client IDs until name_owners resolves them to display names.
             let session = live.selected.as_deref().unwrap_or_default();
             for pane in snapshot.panes.iter_mut().filter(|p| p.size == Size::Elsewhere) {
@@ -641,6 +683,31 @@ impl Remote {
             let _ = c.commands.focus();
         }
     }
+    pub fn run_action(&self, name: &str, session: Option<&str>, block: Option<&str>) {
+        if !self.actions.lock().expect("actions").actions.iter().any(|a| a.name == name) {
+            return;
+        }
+        let mut request = rexrs::api::client::Action::new(name).origin("palette");
+        if let Some(session) = session {
+            request = request.session_id(session);
+            if let Some(block) = block {
+                request = request.block_id(block);
+            }
+        }
+        self.send(HostCommand::Action { generation: 0, request: Box::new(request), window: ActionWindow::Session });
+    }
+
+    /// Answer the active prompt once, dropping replies for closed prompts.
+    pub fn answer(&self, call_id: &str, answer: Answer) {
+        let Some((epoch, answer)) = self.prompts.lock().expect("prompts").reply(call_id, answer) else { return };
+        let answer = match answer {
+            Answer::Text(text) => PromptAnswer::Text(text),
+            Answer::Ids(ids) => PromptAnswer::Ids(ids),
+            Answer::Cancelled => PromptAnswer::Cancelled,
+        };
+        self.send(HostCommand::PromptReply { epoch, call_id: call_id.to_owned(), answer });
+    }
+
     pub fn select(&self, session: String) {
         self.send(HostCommand::Select(session));
     }
@@ -842,6 +909,8 @@ mod tests {
             selections: Mutex::default(),
             // Pre-populate so unrelated tests don't trigger client.list requests.
             owners: Arc::new(Owners::new(HashMap::from([("client:mac".to_owned(), "MacBook".to_owned())]))),
+            prompts: Mutex::default(),
+            actions: Mutex::default(),
         };
         host.snapshot();
         (host, sent, typed)
@@ -938,7 +1007,7 @@ mod tests {
     #[test]
     fn a_new_session_is_asked_for_once_with_a_clean_name_or_none() {
         let (remote, sent, _typed) = intercepted(None, true);
-        let host = Host(Kind::Rex(remote));
+        let host = Host(Kind::Rex(Box::new(remote)));
         host.new_session(Some("  deploy\u{7}\u{202e} "));
         host.new_session(Some(" \t "));
         host.new_session(None);

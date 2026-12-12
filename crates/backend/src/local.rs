@@ -401,6 +401,11 @@ impl Local {
             agents: Vec::new(),
             activity: Vec::new(),
             activity_epoch: 0,
+            bells: Vec::new(),
+            notices: Vec::new(),
+            actions: Default::default(),
+            prompt: None,
+            queued: Vec::new(),
             server: None,
         }
     }
@@ -598,6 +603,9 @@ impl Local {
         drop(st);
         self.changed();
     }
+    pub(crate) fn run_action(&self, _name: &str, _session: Option<&str>, _block: Option<&str>) {}
+    pub(crate) fn answer(&self, _call_id: &str, _answer: crate::Answer) {}
+
     /// An empty name keeps the old one.
     pub(crate) fn rename_session(&self, session: &str, label: &str) {
         let label = plain(label.trim(), 60);

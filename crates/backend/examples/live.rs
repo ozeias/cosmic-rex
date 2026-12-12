@@ -1,13 +1,18 @@
 //! Live check against a real server: `cargo run --example live -- ENDPOINT`.
 //!
 //! Creates one throwaway session, uses only that, and destroys it at the end whatever happens.
-//! A second client stands in for the Mac app. Prints nothing about any other session.
+//! A second client stands in for the Mac app. Prints nothing about any other session. Action
+//! prompts run against an isolated temporary server (see `Private`).
 use rex_backend::{
-    AgentState, AnswerKey, Host, Key, KeyAction, Outcome, Pointer, Progress, Reply, Select, Size, Snapshot, WaitingFor,
+    AgentState, Answer, AnswerKey, Host, Key, KeyAction, Outcome, Pointer, Progress, PromptKind, Queued, Reply, Select,
+    Size, Snapshot, WaitingFor,
 };
 use rex_rune::connection::{HostCommand, HostConnection, HumanClose, NewSession, OwnMode};
 use std::{
     collections::BTreeSet,
+    os::unix::fs::DirBuilderExt as _,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -219,6 +224,171 @@ fn tab_activity(host: &Host, block: &str) -> Check {
     Ok(())
 }
 
+/// Verify that a program's own notification (OSC 777) and its bell reach the app once, on their tab.
+fn told(host: &Host, block: &str) -> Check {
+    let window = host.snapshot().tab.ok_or("no tab on screen")?;
+    run(host, block, r"printf '\033]777;notify;Live title;Live body\033\\'; printf '\a'");
+    let (mut notice, mut bell) = (None, false);
+    until("the notification and the bell", 15, || {
+        let s = host.snapshot();
+        notice = notice.take().or_else(|| s.notices.into_iter().find(|n| n.title == "Live title"));
+        bell |= s.bells.iter().any(|(_, w)| *w == window);
+        (notice.is_some() && bell).then_some(())
+    })?;
+    let notice = notice.ok_or("no notification")?;
+    println!("      notification: {:?} / {:?} on {:?}", notice.title, notice.body, notice.tab);
+    ensure(
+        notice.body == "Live body" && notice.window.as_deref() == Some(window.as_str()),
+        "a program's own notification and its bell reach the app, on their tab",
+    )?;
+    std::thread::sleep(Duration::from_millis(500));
+    ensure(host.snapshot().notices.is_empty(), "and each comes once")
+}
+
+/// Config for the private test server: prompts for a choice, renames the session, and selects it.
+const ASKING: &str = r#"rex.action({ name = "cosmic_rex_live_pick", title = "Live pick", run = function(ctx)
+  local id, why = rex.ui.pick({ title = "Live pick", items = {
+    { id = "a", title = "Alpha", subtitle = "first", icon = "folder", detail = "one" }, "b" } })
+  rex.call("session.set_label", { session_id = ctx.session_id, label = "picked " .. tostring(id or why) })
+  rex.client.queue("session.select", { session_id = ctx.session_id })
+end })"#;
+
+/// Temporary directory removed on drop.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Isolated Rex server loaded with `ASKING` in a scratch directory, stopped on drop.
+/// Prompts broadcast to all clients on a server, so running against the user's server would
+/// show them on other devices too.
+struct Private {
+    server: Child,
+    dir: Scratch,
+}
+
+impl Private {
+    fn start() -> Result<Self, String> {
+        let dir = std::env::temp_dir().join(format!("cosmic-rex-live-{}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| format!("scratch directory: {e}"))?;
+        let dir = Scratch(dir);
+        let mut command = Command::new("rex");
+        command.env_clear().envs(std::env::vars().filter(|(k, _)| k == "PATH" || k == "LANG"));
+        for (key, name) in [
+            ("HOME", "home"),
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_STATE_HOME", "state"),
+            ("XDG_RUNTIME_DIR", "runtime"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("XDG_DATA_HOME", "data"),
+        ] {
+            let path = dir.0.join(name);
+            std::fs::DirBuilder::new().mode(0o700).create(&path).map_err(|e| format!("{name} directory: {e}"))?;
+            command.env(key, path);
+        }
+        let config = dir.0.join("init.lua");
+        std::fs::write(&config, ASKING).map_err(|e| format!("config: {e}"))?;
+        let log = std::fs::File::create(dir.0.join("server.log")).map_err(|e| format!("log: {e}"))?;
+        let err = log.try_clone().map_err(|e| format!("log: {e}"))?;
+        let server = (command.current_dir(&dir.0))
+            .args(["server", "run", "--restore=false", "--listen"])
+            .arg(format!("unix://{}", dir.0.join("rex.sock").display()))
+            .arg("--config")
+            .arg(&config)
+            .arg("--state-dir")
+            .arg(dir.0.join("server"))
+            .stdin(Stdio::null())
+            .stdout(log)
+            .stderr(err)
+            .spawn()
+            .map_err(|e| format!("could not start a private rex server: {e}"))?;
+        let mut private = Private { server, dir };
+        until("the private server's socket", 10, || {
+            let exited = private.server.try_wait().ok().flatten().is_some();
+            (exited || private.dir.0.join("rex.sock").exists()).then_some(exited)
+        })
+        .and_then(|exited| if exited { Err(format!("the private server stopped: {}", private.log())) } else { Ok(()) })?;
+        Ok(private)
+    }
+
+    fn endpoint(&self) -> String {
+        format!("unix://{}", self.dir.0.join("rex.sock").display())
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.0.join("server.log")).unwrap_or_default()
+    }
+}
+
+impl Drop for Private {
+    fn drop(&mut self) {
+        let _ = self.server.kill();
+        let _ = self.server.wait();
+    }
+}
+
+/// Verify that server actions load and a block action runs on the pane.
+fn acted(host: &Host, block: &str) -> Check {
+    let actions = until("the server's actions", 15, || Some(host.snapshot().actions).filter(|a| !a.is_empty()))?;
+    let titles: Vec<&str> = actions.iter().take(4).map(|a| a.title.as_str()).collect();
+    println!("      {} actions, such as {titles:?}", actions.len());
+    let clear = actions.iter().find(|a| a.name == "com.superlogical.terminal.clear");
+    ensure(
+        clear.is_some_and(|a| a.pane) && actions.iter().all(|a| !a.title.is_empty()),
+        "the server's actions are listed with titles, a block's marked as acting on a pane",
+    )?;
+    run(host, block, "echo live-before-clear");
+    until("the echo", 15, || screen(&host.snapshot()).contains("live-before-clear").then_some(()))?;
+    host.run_action("com.superlogical.terminal.clear", host.snapshot().session.as_deref(), Some(block));
+    until("the screen to clear", 15, || (!screen(&host.snapshot()).contains("live-before-clear")).then_some(()))?;
+    pass("a block action run from the palette acts on the pane");
+    Ok(())
+}
+
+/// Verify that a config action's prompt reaches the app, receives the answer, and queues `session.select`.
+fn asked() -> Check {
+    let private = Private::start()?;
+    let host = Host::connect(private.endpoint(), None);
+    let checked = (|| {
+        until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
+        host.new_session(Some("live-ask"));
+        let session = until("its session", 20, || host.snapshot().session)?;
+        let pick = until("the config action", 15, || {
+            host.snapshot().actions.iter().find(|a| a.name == "cosmic_rex_live_pick").cloned()
+        })?;
+        ensure(pick.title == "Live pick" && !pick.pane, "a config action is listed by its title, not as a pane's")?;
+        host.run_action(&pick.name, Some(&session), None);
+        let asked = until("the question", 15, || host.snapshot().prompt)?;
+        let PromptKind::Pick { items, .. } = &asked.prompt.kind else { return Err("not a pick list".into()) };
+        let shown: Vec<(&str, &str, Option<&str>)> = items.iter().map(|i| (i.id.as_str(), i.title.as_str(), i.icon)).collect();
+        println!("      asked {:?} by {:?}: {shown:?}", asked.prompt.title, asked.prompt.action);
+        ensure(
+            shown == [("a", "Alpha", Some("folder")), ("b", "b", None)]
+                && items[0].subtitle.as_deref() == Some("first")
+                && items[0].detail.as_deref() == Some("one"),
+            "an action's question reaches the app with its items",
+        )?;
+        host.answer(&asked.prompt.call_id, Answer::Ids(vec!["b".into()]));
+        let mut opened = false;
+        until("the answer to reach the action", 15, || {
+            let now = host.snapshot();
+            opened |= now.queued.contains(&Queued::Select(session.clone()));
+            let named = now.sessions.iter().any(|s| s.id == session && s.label == "picked b");
+            (opened && named && now.prompt.is_none()).then_some(())
+        })?;
+        pass("the answer reaches the action, the question closes, and the action's session.select arrives");
+        Ok(())
+    })();
+    drop(host);
+    if checked.is_err() {
+        println!("      private server log:\n{}", private.log());
+    }
+    checked
+}
+
 /// Verify that an unnamed tab and its pane display the program's terminal title.
 fn tab_titled(host: &Host, block: &str) -> Check {
     // Sleep so the shell prompt doesn't immediately overwrite the title.
@@ -370,6 +540,8 @@ fn checks(mac: &HostConnection, host: &Host, block: &str, session: &str) -> Chec
     answers(host, block, session)?;
     titled(host, block)?;
     tab_activity(host, block)?;
+    told(host, block)?;
+    acted(host, block)?;
     tab_titled(host, block)?;
     rechecked(host, block)?;
 
@@ -586,7 +758,7 @@ fn main() {
     let cleaned = until("cleanup", 20, || (!ids().contains(&session)).then_some(()))
         .and_then(|()| ensure(others.is_subset(&ids()), "throwaway session removed, every other session still there"));
     if result.is_ok() {
-        result = cleaned;
+        result = cleaned.and_then(|()| asked());
     } else if let Err(e) = cleaned {
         println!("FAIL  {e}");
     }

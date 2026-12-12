@@ -16,6 +16,8 @@ shellcheck scripts/*.sh
 
 `deny.toml` lists each accepted advisory and why. Unmaintained and unsound crates fail anywhere in the dependency graph, so new ones will break the check until fixed or explicitly allowed.
 
+CI runs both tools on every push and pull request in the `deps` job of `.github/workflows/ci.yml` (`cargo-deny` 0.22.3 and `cargo-audit` 0.23.0, matching `mise.toml`). `cargo deny` checks the Linux target graph, while `cargo audit` checks all of `Cargo.lock` for vulnerabilities. Its unmaintained warnings for `zvariant` 5, `zbus_names` 4, and `chrono` refer to unused entries in `Cargo.lock` (`cargo tree --target all -e all -i` finds no path), and `paste` is only compiled on macOS (Metal), which is why `deny.toml` does not list them. Mark the `deps` job as required in branch protection to block merges on failure.
+
 ## Findings
 
 | # | Severity | Finding | Status |
