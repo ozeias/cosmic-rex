@@ -21,6 +21,9 @@ pub enum Command {
     Paste,
     SelectAll,
     Clear,
+    Find,
+    FindNext,
+    FindPrevious,
     Bigger,
     Smaller,
     ResetSize,
@@ -81,6 +84,9 @@ pub fn entries(cx: Context, actions: &[ServerAction]) -> Vec<Entry> {
             entry(C::Paste, "Paste", Some(Shortcut::Paste)),
             entry(C::SelectAll, "Select all", None),
             entry(C::Clear, "Clear screen and scrollback", None),
+            entry(C::Find, "Find…", Some(Shortcut::Find)),
+            entry(C::FindNext, "Find next", None),
+            entry(C::FindPrevious, "Find previous", None),
         ]);
     }
     all.extend([

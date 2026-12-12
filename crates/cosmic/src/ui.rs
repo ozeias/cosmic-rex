@@ -355,6 +355,59 @@ pub fn palette(view: PaletteView<'_>) -> Element<'_, Message> {
     .into()
 }
 
+pub struct FindBar {
+    pub key: (String, String),
+    pub id: widget::Id,
+    pub text: String,
+    pub count: Option<(String, bool)>,
+    pub can_step: bool,
+    pub width: f32,
+}
+
+/// Floating find bar for a pane (captures clicks so they don't reach the terminal).
+pub fn find_bar<'a>(bar: FindBar) -> Element<'a, Message> {
+    let FindBar { key, id, text, count, can_step, width } = bar;
+    let typed = key.clone();
+    let field = widget::text_input("Search terminal", text)
+        .id(id)
+        .leading_icon(widget::icon::from_name("system-search-symbolic").size(14).into())
+        .on_input(move |t| Message::FindText(typed.clone(), t))
+        .on_focus(Message::FindFocus(key.clone(), true))
+        .on_unfocus(Message::FindFocus(key.clone(), false))
+        .width(Length::Fill);
+    let count = count.map(|(words, none)| {
+        let color = if none {
+            Color::from(theme::active().cosmic().destructive_color())
+        } else {
+            Color { a: 0.7, ..Color::from(theme::active().cosmic().on_bg_color()) }
+        };
+        one_line(widget::text::caption(words).class(theme::Text::Color(color)))
+    });
+    let button = |icon: &'static str, tip: &'static str, on: Option<Message>| {
+        widget::button::icon(widget::icon::from_name(icon).symbolic(true)).extra_small().tooltip(tip).on_press_maybe(on)
+    };
+    let line = widget::row::with_capacity(6)
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .push(field)
+        .push_maybe(count)
+        .push(divider())
+        .push(button("go-up-symbolic", "Find next · Enter", can_step.then(|| Message::FindStep(Some(key.clone()), true))))
+        .push(button(
+            "go-down-symbolic",
+            "Find previous · Shift+Enter",
+            can_step.then(|| Message::FindStep(Some(key.clone()), false)),
+        ))
+        .push(button("window-close-symbolic", "Close search · Esc", Some(Message::CloseFind(key.clone()))));
+    let bar = widget::container(line)
+        .padding([0, 4])
+        .width(Length::Fixed(width))
+        .height(Length::Fixed(crate::find::HEIGHT))
+        .align_y(cosmic::iced::alignment::Vertical::Center)
+        .class(theme::Container::Dropdown);
+    widget::mouse_area(bar).on_press(Message::FocusFind(key)).into()
+}
+
 /// What a tab's right-click menu can do. The tab it acts on is the one whose menu opened last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TabCommand {

@@ -89,6 +89,14 @@ impl Frame {
     pub fn selection(&self, y: usize) -> Option<(usize, usize)> {
         self.0.selection_rows.get(y).copied().flatten()
     }
+    /// Search matches on row `y` as `(first_col, last_col, is_selected)`.
+    pub fn search_row(&self, y: usize) -> &[(usize, usize, bool)] {
+        self.0.search.as_ref().map_or(&[], |s| s.on_row(y))
+    }
+    /// Current match index (1-based, newest first) and total matches, or `None` when idle.
+    pub fn search_count(&self) -> Option<(Option<usize>, usize)> {
+        self.0.search.as_ref().map(|s| (s.index.map(|i| i + 1), s.total))
+    }
     pub fn cursor(&self) -> Option<(u16, u16)> {
         self.0.cursor
     }

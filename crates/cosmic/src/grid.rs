@@ -27,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{contrast, keys};
+use crate::{contrast, find, keys};
 
 pub const PAD: f32 = 10.0;
 const HEADER: f32 = 34.0;
@@ -236,21 +236,23 @@ impl Cache {
         buffer
     }
 
-    fn rows(&self, block: &str, frame: &Frame, m: Metrics) -> Vec<Segments> {
+    /// Shape visible rows, overriding text color to `on_accent` over the selected search match.
+    fn rows(&self, block: &str, frame: &Frame, m: Metrics, on_accent: u32) -> Vec<Segments> {
         let mut panes = self.panes.borrow_mut();
         let rows = panes.entry(block.to_owned()).or_default();
         rows.truncate(frame.row_count());
         let mut fonts = None;
         let contrast = self.contrast.get().max(1.0);
         for i in 0..frame.row_count() {
-            let hash = row_hash(frame, i, m, contrast);
+            let ink = frame.search_row(i).iter().find(|piece| piece.2).map(|&(a, b, _)| (a, b, on_accent));
+            let hash = row_hash(frame, i, m, contrast, ink);
             if rows.get(i).is_some_and(|row| row.hash == hash) {
                 continue;
             }
             let fonts = fonts.get_or_insert_with(|| font_system().write().expect("font system"));
             let row = Row {
                 hash,
-                segments: shape(fonts.raw(), frame, i, m, contrast),
+                segments: shape(fonts.raw(), frame, i, m, contrast, ink),
             };
             self.shaped.set(self.shaped.get() + 1);
             match rows.get_mut(i) {
@@ -262,10 +264,14 @@ impl Cache {
     }
 }
 
-fn row_hash(frame: &Frame, y: usize, m: Metrics, contrast: f32) -> u64 {
+/// Column span `a..=b` drawn in a single foreground color for the selected search match.
+type Ink = Option<(usize, usize, u32)>;
+
+fn row_hash(frame: &Frame, y: usize, m: Metrics, contrast: f32, ink: Ink) -> u64 {
     let mut h = DefaultHasher::new();
     m.size.to_bits().hash(&mut h);
     contrast.to_bits().hash(&mut h);
+    ink.hash(&mut h);
     for c in frame.row(y) {
         c.text().hash(&mut h);
         (c.is_spacer(), c.fg(), c.bold(), c.italic(), c.faint()).hash(&mut h);
@@ -288,7 +294,7 @@ fn on_grid(text: &str) -> bool {
     }
 }
 
-fn shape(fonts: &mut ct::FontSystem, frame: &Frame, y: usize, m: Metrics, contrast: f32) -> Segments {
+fn shape(fonts: &mut ct::FontSystem, frame: &Frame, y: usize, m: Metrics, contrast: f32, ink: Ink) -> Segments {
     type Style = (u32, bool, bool, bool, bool);
     let end = frame
         .row(y)
@@ -300,6 +306,7 @@ fn shape(fonts: &mut ct::FontSystem, frame: &Frame, y: usize, m: Metrics, contra
     let mut last: Option<((u32, u32), u32)> = None;
     for (x, c) in frame.row(y).take(end).enumerate().filter(|(_, c)| !c.is_spacer()) {
         let fg = match last {
+            _ if ink.is_some_and(|(a, b, _)| (a..=b).contains(&x)) => ink.map_or(c.fg(), |i| i.2),
             _ if contrast <= 1.0 => c.fg(),
             Some((pair, fg)) if pair == (c.fg(), c.bg()) => fg,
             _ => {
@@ -410,6 +417,8 @@ pub enum Action {
     Menu(String),
     /// A middle click: paste the primary selection here.
     PastePrimary(String),
+    /// Move the pane's find bar to an unobstructed corner.
+    FindCorner(String, find::Corner),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -434,6 +443,8 @@ pub enum Shortcut {
     Sessions,
     /// Toggle the command palette.
     Palette,
+    /// Open or focus the pane find bar.
+    Find,
 }
 
 /// What holds for the tab on screen as a whole.
@@ -464,7 +475,69 @@ pub struct Grid<'a, M> {
     tab: Tab,
     cache: &'a Cache,
     metrics: Metrics,
+    finds: Vec<(String, find::Corner)>,
     on: Box<dyn Fn(Action) -> M + 'a>,
+}
+
+/// Terminal grid bounds (inside header and padding), cell size, and first visible row.
+pub(crate) struct Area {
+    pub rect: Rectangle,
+    pub cell: Size,
+    pub first: usize,
+}
+
+impl Area {
+    pub fn find(&self) -> find::Area {
+        find::Area { size: (self.rect.width, self.rect.height), cell: (self.cell.width, self.cell.height) }
+    }
+
+    /// Visible selected-match spans as `(visible_row, first_col, last_col)`.
+    fn selected_match(&self, frame: &Frame) -> Vec<(usize, usize, usize)> {
+        let shown = (self.rect.height / self.cell.height.max(1.0)).floor().max(1.0) as usize;
+        (self.first..frame.row_count().min(self.first + shown))
+            .flat_map(|y| {
+                (frame.search_row(y).iter())
+                    .filter(|piece| piece.2)
+                    .map(move |&(first, last, _)| (y - self.first, first, last))
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn area(cache: &Cache, metrics: Metrics, pane: &PaneView, bounds: Rectangle) -> Area {
+    let rect = pane_rect(metrics, pane, bounds);
+    let m = pane_metrics(cache, metrics, pane, rect);
+    let origin = Point::new(metrics.snap(rect.x + PAD), metrics.snap(rect.y + HEADER + PAD));
+    let height = (rect.height - HEADER - 2.0 * PAD).max(0.0);
+    let visible = ((height / m.cell.height).floor().max(1.0) as usize).max(1);
+    let first = pane.frame.as_ref().map_or(0, |f| f.first_row(visible));
+    let rect = Rectangle { x: origin.x, y: origin.y, width: (rect.width - 2.0 * PAD).max(0.0), height };
+    Area { rect, cell: m.cell, first }
+}
+
+fn pane_rect(metrics: Metrics, pane: &PaneView, b: Rectangle) -> Rectangle {
+    let [x, y, w, h] = pane.rect.map(|v| v as f32);
+    // Half the gap on inner edges only, so outer edges line up with the rest of the window.
+    let (l, t) = (if x > 0.001 { GAP / 2.0 } else { 0.0 }, if y > 0.001 { GAP / 2.0 } else { 0.0 });
+    let r = if x + w < 0.999 { GAP / 2.0 } else { 0.0 };
+    let bottom = if y + h < 0.999 { GAP / 2.0 } else { 0.0 };
+    // Edges on screen pixels, so hairlines and text are sharp at any scale.
+    let snap = |v: f32| metrics.snap(v);
+    let (left, top) = (snap(b.x + x * b.width + l), snap(b.y + y * b.height + t));
+    Rectangle {
+        x: left,
+        y: top,
+        width: (snap(b.x + (x + w) * b.width - r) - left).max(1.0),
+        height: (snap(b.y + (y + h) * b.height - bottom) - top).max(1.0),
+    }
+}
+
+/// Cell metrics for a pane (scaled down when sized by another device so the full grid fits).
+fn pane_metrics(cache: &Cache, metrics: Metrics, pane: &PaneView, rect: Rectangle) -> Metrics {
+    match (&pane.frame, pane.size) {
+        (Some(f), Owner::Elsewhere | Owner::Unclaimed) => cache.fit(metrics, f.cols(), f.rows(), rect.size()),
+        _ => metrics,
+    }
 }
 
 impl<'a, M> Grid<'a, M> {
@@ -476,33 +549,20 @@ impl<'a, M> Grid<'a, M> {
         metrics: Metrics,
         on: impl Fn(Action) -> M + 'a,
     ) -> Self {
-        Self { panes, identity, tab, cache, metrics, on: Box::new(on) }
+        Self { panes, identity, tab, cache, metrics, finds: Vec::new(), on: Box::new(on) }
+    }
+
+    pub fn finds(mut self, finds: Vec<(String, find::Corner)>) -> Self {
+        self.finds = finds;
+        self
     }
 
     fn rect(&self, pane: &PaneView, b: Rectangle) -> Rectangle {
-        let [x, y, w, h] = pane.rect.map(|v| v as f32);
-        // Half the gap on inner edges only, so outer edges line up with the rest of the window.
-        let (l, t) = (if x > 0.001 { GAP / 2.0 } else { 0.0 }, if y > 0.001 { GAP / 2.0 } else { 0.0 });
-        let r = if x + w < 0.999 { GAP / 2.0 } else { 0.0 };
-        let bottom = if y + h < 0.999 { GAP / 2.0 } else { 0.0 };
-        // Edges on screen pixels, so hairlines and text are sharp at any scale.
-        let snap = |v: f32| self.metrics.snap(v);
-        let (left, top) = (snap(b.x + x * b.width + l), snap(b.y + y * b.height + t));
-        Rectangle {
-            x: left,
-            y: top,
-            width: (snap(b.x + (x + w) * b.width - r) - left).max(1.0),
-            height: (snap(b.y + (y + h) * b.height - bottom) - top).max(1.0),
-        }
+        pane_rect(self.metrics, pane, b)
     }
 
-    /// The cell size this pane is drawn at: ours always fits, as we size it; another device's
-    /// grid is drawn smaller if that is what it takes to show all of it.
     fn pane_metrics(&self, pane: &PaneView, rect: Rectangle) -> Metrics {
-        match (&pane.frame, pane.size) {
-            (Some(f), Owner::Elsewhere | Owner::Unclaimed) => self.cache.fit(self.metrics, f.cols(), f.rows(), rect.size()),
-            _ => self.metrics,
-        }
+        pane_metrics(self.cache, self.metrics, pane, rect)
     }
 
     /// The top-left corner of a pane's character grid, on a screen pixel.
@@ -616,6 +676,8 @@ struct State {
     down_since: HashMap<String, Instant>,
     /// The pane under the pointer and the header button, if any, as last drawn.
     hover: Option<(String, Option<Shortcut>)>,
+    /// Last corner requested per pane's find bar so moves fire once.
+    corners: HashMap<String, find::Corner>,
 }
 
 impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
@@ -656,6 +718,17 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
             sizes.insert(pane.block.clone(), grid);
         }
         state.sizes = sizes;
+        state.corners.retain(|block, _| self.finds.iter().any(|(b, _)| b == block));
+        for (block, corner) in &self.finds {
+            let Some(pane) = self.panes.iter().find(|p| &p.block == block) else { continue };
+            let Some(frame) = &pane.frame else { continue };
+            let at = area(self.cache, self.metrics, pane, bounds);
+            let settled = at.find().settle(*corner, &at.selected_match(frame));
+            if settled != *corner && state.corners.get(block) != Some(&settled) {
+                shell.publish((self.on)(Action::FindCorner(block.clone(), settled)));
+            }
+            state.corners.insert(block.clone(), settled);
+        }
         let now = Instant::now();
         state.down_since.retain(|b, _| self.panes.iter().any(|p| &p.block == b && !p.live()));
         for pane in self.panes.iter().filter(|p| !p.live()) {
@@ -1003,7 +1076,9 @@ impl<M> Grid<'_, M> {
             width: cols as f32 * m.cell.width,
             height: m.cell.height,
         };
-        let rows = self.cache.rows(&pane.block, frame, m);
+        let on_accent = Color::from(c.on_accent_color()).into_rgba8();
+        let on_accent = u32::from_be_bytes([0, on_accent[0], on_accent[1], on_accent[2]]);
+        let rows = self.cache.rows(&pane.block, frame, m, on_accent);
         for y in (first..frame.row_count()).take(visible) {
             let row: Vec<CellRef> = frame.row(y).collect();
             let mut x = 0;
@@ -1019,6 +1094,13 @@ impl<M> Grid<'_, M> {
             }
             if let Some((a, b)) = frame.selection(y) {
                 fill(r, cell(a, y, b.saturating_sub(a) + 1), Color { a: 0.35, ..accent });
+            }
+            // Draw search highlights (tinted outline for all matches, solid accent for selected).
+            for &(a, b, selected) in frame.search_row(y) {
+                let (ground, width) = if selected { (accent, 0.0) } else { (Color { a: 0.18, ..accent }, 1.0) };
+                let border = Border { color: accent, width, radius: 2.5.into() };
+                let bounds = cell(a, y, b.saturating_sub(a) + 1);
+                r.fill_quad(renderer::Quad { bounds, border, ..Default::default() }, Background::Color(ground));
             }
             for (x, buffer) in rows[y].iter() {
                 r.fill_raw(Raw {
@@ -1184,6 +1266,7 @@ pub(crate) fn shortcut(key: &keyboard::key::Physical, m: keyboard::Modifiers) ->
         Code::KeyN => Shortcut::NewSession,
         Code::KeyK => Shortcut::Sessions,
         Code::KeyP => Shortcut::Palette,
+        Code::KeyF => Shortcut::Find,
         Code::Digit1 => Shortcut::Number(1),
         Code::Digit2 => Shortcut::Number(2),
         Code::Digit3 => Shortcut::Number(3),
@@ -1244,6 +1327,7 @@ pub(crate) const KEY_ROWS: &[KeyRow] = {
     &[
         row("Terminal", "Copy", Shortcut::Copy, Code::KeyC, true),
         row("Terminal", "Paste", Shortcut::Paste, Code::KeyV, true),
+        row("Terminal", "Find", Shortcut::Find, Code::KeyF, true),
         row("Terminal", "Larger text", Shortcut::FontBigger, Code::Equal, false),
         row("Terminal", "Smaller text", Shortcut::FontSmaller, Code::Minus, false),
         row("Terminal", "Default text size", Shortcut::FontReset, Code::Digit0, false),
@@ -1295,6 +1379,7 @@ mod tests {
             Shortcut::Copy, Shortcut::Paste, Shortcut::NewTab, Shortcut::SplitRight, Shortcut::SplitDown, Shortcut::Zoom,
             Shortcut::ClosePane, Shortcut::Agents, Shortcut::Fit, Shortcut::FontBigger, Shortcut::FontSmaller,
             Shortcut::FontReset, Shortcut::Number(1), Shortcut::NewSession, Shortcut::Sessions, Shortcut::Palette,
+            Shortcut::Find,
         ];
         for s in every {
             // Exhaustive match ensures every Shortcut variant is checked here.
@@ -1302,7 +1387,7 @@ mod tests {
                 Shortcut::Copy | Shortcut::Paste | Shortcut::NewTab | Shortcut::SplitRight | Shortcut::SplitDown
                 | Shortcut::Zoom | Shortcut::ClosePane | Shortcut::Agents | Shortcut::Fit | Shortcut::FontBigger
                 | Shortcut::FontSmaller | Shortcut::FontReset | Shortcut::Number(_) | Shortcut::NewSession
-                | Shortcut::Sessions | Shortcut::Palette => {}
+                | Shortcut::Sessions | Shortcut::Palette | Shortcut::Find => {}
             }
             assert!(KEY_ROWS.iter().any(|r| pressed(r) == Some(s)), "{s:?} is not on the page");
         }
@@ -1466,11 +1551,12 @@ mod tests {
     }
 
     #[test]
-    fn changing_the_contrast_reshapes_rows() {
+    fn changing_the_contrast_or_the_selected_match_reshapes_rows() {
         let frame = rex_backend::demo::Demo::new().panes()[0].frame.clone().unwrap();
         let m = Metrics { size: 14.0, cell: Size::new(8.0, 18.0), scale: 1.0 };
-        assert_ne!(row_hash(&frame, 0, m, 1.0), row_hash(&frame, 0, m, 7.0));
-        assert_eq!(row_hash(&frame, 0, m, 4.5), row_hash(&frame, 0, m, 4.5));
+        assert_ne!(row_hash(&frame, 0, m, 1.0, None), row_hash(&frame, 0, m, 7.0, None));
+        assert_eq!(row_hash(&frame, 0, m, 4.5, None), row_hash(&frame, 0, m, 4.5, None));
+        assert_ne!(row_hash(&frame, 0, m, 1.0, None), row_hash(&frame, 0, m, 1.0, Some((0, 3, 0xffffff))));
     }
 
     #[test]

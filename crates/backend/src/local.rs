@@ -14,7 +14,7 @@ use ghostty_vt::{
     terminal::{Event, Mode, Options, ScrollViewport},
 };
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use rex_rune::terminal::{RENDER_HOLD_LIMIT, Renderer, graphics, selection};
+use rex_rune::terminal::{RENDER_HOLD_LIMIT, Renderer, graphics, search, selection};
 use std::{
     collections::HashMap,
     io::{Read, Write},
@@ -247,6 +247,8 @@ enum Op {
     Mouse(String, mouse::Action, mouse::Button, (u16, u16), String),
     Wheel(String, (u16, u16), i32),
     Selection(String, selection::Input),
+    Search(String, String),
+    SearchStep(String, bool),
     Scroll(String, isize),
     Clear(String),
     Resize(String, (u16, u16), (u16, u16)),
@@ -458,6 +460,12 @@ impl Local {
     pub(crate) fn scroll(&self, block: &str, lines: isize) {
         self.send(Op::Scroll(block.to_owned(), lines));
     }
+    pub(crate) fn search(&self, block: &str, text: &str) {
+        self.send(Op::Search(block.to_owned(), crate::host::search_text(text)));
+    }
+    pub(crate) fn search_step(&self, block: &str, older: bool) {
+        self.send(Op::SearchStep(block.to_owned(), older));
+    }
     /// Every local pane is sized by this window.
     pub(crate) fn resize(&self, block: &str, cols: u16, rows: u16, cell: (u16, u16)) {
         let mut st = self.lock();
@@ -643,6 +651,7 @@ struct Pane {
     terminal: Terminal,
     renderer: Renderer,
     selection: selection::Controller,
+    search: search::Controller,
     keys: key::Encoder,
     mice: mouse::Encoder,
     master: Box<dyn MasterPty + Send>,
@@ -727,6 +736,7 @@ fn spawn(
         terminal,
         renderer: Renderer::new().map_err(|e| format!("{e:#}"))?,
         selection: selection::Controller::new().map_err(|e| format!("{e:#}"))?,
+        search: search::Controller::default(),
         keys: key::Encoder::new().map_err(ghostty)?,
         mice: mouse::Encoder::new().map_err(ghostty)?,
         master: pair.master,
@@ -876,6 +886,22 @@ fn command(op: Op, panes: &mut HashMap<String, Pane>, state: &Mutex<State>, outp
                 pane.dirty = true;
             }
         }
+        // Reset search on error, matching the core.
+        Op::Search(block, text) => {
+            let Some(pane) = panes.get_mut(&block) else { return false };
+            if pane.search.set_needle(Some(&pane.terminal), text).is_err() {
+                pane.search = search::Controller::default();
+            }
+            pane.dirty = true;
+        }
+        Op::SearchStep(block, older) => {
+            let Some(pane) = panes.get_mut(&block) else { return false };
+            if pane.search.step(&pane.terminal, older).is_err() {
+                pane.search = search::Controller::default();
+            }
+            let _ = pane.selection.after_scroll(&pane.terminal);
+            pane.dirty = true;
+        }
         Op::Scroll(block, lines) => {
             let Some(pane) = panes.get_mut(&block) else { return false };
             pane.terminal.scroll_viewport(ScrollViewport::Delta(lines));
@@ -966,9 +992,16 @@ fn draw(block: &str, pane: &mut Pane, state: &Mutex<State>) -> bool {
     if autoscroll {
         let _ = pane.selection.tick(&mut pane.terminal);
     }
+    // Advance search before rendering since selecting the first match scrolls the viewport.
+    let searching = pane.search.update(&pane.terminal).unwrap_or_else(|_| {
+        pane.search = search::Controller::default();
+        false
+    });
     let Ok(mut frame) = pane.renderer.frame(&pane.terminal) else { return false };
     frame.selection_revision = pane.selection.revision;
-    pane.dirty = false;
+    frame.search = pane.search.results(&pane.terminal).ok().flatten();
+    // Keep redrawing while a long scrollback search is in progress.
+    pane.dirty = searching;
     match state.lock().expect("local state").panes.get_mut(block) {
         Some(info) => {
             info.frame = Some(Frame(Arc::new(frame)));
@@ -1198,6 +1231,26 @@ mod tests {
             s = next(&local);
         }
         assert!(screen(&s).contains("cosmic-42"), "{}", screen(&s));
+
+        // Search runs locally with newest match selected, and empty query clears it.
+        let count = |s: &Snapshot| s.panes[0].frame.as_ref().and_then(|f| f.search_count());
+        local.search(&block, "cosmic-42");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while count(&s) != Some((Some(1), 1)) && Instant::now() < deadline {
+            s = next(&local);
+        }
+        assert_eq!(count(&s), Some((Some(1), 1)), "{}", screen(&s));
+        let frame = s.panes[0].frame.clone().unwrap();
+        let row = (0..usize::from(frame.rows())).find(|y| !frame.search_row(*y).is_empty()).unwrap();
+        let (first, last, selected) = frame.search_row(row)[0];
+        let found: String = frame.row(row).skip(first).take(last + 1 - first).map(|c| c.text()).collect();
+        assert_eq!((found.as_str(), selected), ("cosmic-42", true));
+        local.search(&block, "");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while count(&s).is_some() && Instant::now() < deadline {
+            s = next(&local);
+        }
+        assert_eq!(count(&s), None);
 
         let session = s.session.clone().unwrap();
         local.split(&session, &block, Split::Right);

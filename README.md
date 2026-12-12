@@ -19,6 +19,7 @@ An unofficial [Rex](https://www.superlogical.com/rex) client for the COSMIC desk
 - **Desktop notifications.** When a program in a background or unfocused tab waits for input, fails, or finishes, a notification shows the program, its message, and its session and machine. Each tab keeps at most one notification, updated in place and cleared when you view the tab. Clicking it focuses that tab. Pre-existing states on connect never trigger notifications. Programs can also send OSC 9 or OSC 777 notifications (rate-limited to five per 30 s). These are never replaced and clear when you view their tab. A bell in an unseen tab marks it "Bell" without posting a notification. A machine that connected earlier in the session and then needs attention (sign-in, host key, or no Rex server) sends one notification that opens its page.
 - **Sizes are shared fairly.** A pane sized by another device names it ("Sized by MacBook Pro · Fit here"). Typing never takes its size, and fitting it here is one click.
 - **Select and copy** on this client's own copy of the screen, so nothing reaches the program. Programs that ask for the mouse get it unless Shift is held.
+- **Find in the terminal.** Press Ctrl+Shift+F to search a pane's screen and scrollback using libghostty's search. A corner bar shows the match position ("3/12"), Enter and Shift+Enter step through older and newer matches while scrolling to each one, and Escape closes it. The bar automatically moves to another corner if it would cover the selected match. Find next and Find previous in the command palette reopen the last query for that pane. Search runs locally on this client's screen copy without sending anything to the server.
 - **One inbox for agents.** Questions, approvals, errors and finished runs from every box, grouped by what they need, with the count in the title bar.
 
   ![The inbox beside a terminal: a question, an approval, an error and a finished run](docs/images/inbox.png)
@@ -45,6 +46,7 @@ An unofficial [Rex](https://www.superlogical.com/rex) client for the COSMIC desk
 | Ctrl+Shift+Enter | Zoom or restore the pane |
 | Ctrl+Shift+W | Close the pane |
 | Ctrl+Shift+C / Ctrl+Shift+V | Copy / paste |
+| Ctrl+Shift+F | Find in the pane (Enter / Shift+Enter: older / newer match, Escape closes) |
 | Ctrl+Shift+S | Fit a pane sized elsewhere to this window |
 | Ctrl+Shift+A | Open or close the inbox |
 | Ctrl+Shift+K | Open or close the session menu |
@@ -93,6 +95,6 @@ Requires Rust 1.99+, Zig 0.17.1 on `PATH`, and `libxkbcommon-dev` on Pop!_OS/Ubu
     cargo run --release -- --demo      # no server needed (--stress times drawing)
     cargo run --release -- --endpoint local   # this computer's shells, for this run only
 
-The screenshots come from the demo: `cargo run --release -- --demo [--inbox | --ask | --palette | --question] --bench 4 --screenshot shot.ppm`.
+The screenshots come from the demo: `cargo run --release -- --demo [--inbox | --ask | --palette | --question | --find] --bench 4 --screenshot shot.ppm`.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/design](docs/design).

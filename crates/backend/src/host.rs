@@ -284,11 +284,20 @@ impl Host {
         /// Moves a session to `slot` in the box's list: 0 is the top, the list's length the end.
         fn move_session(&self, session: &str, slot: usize);
         fn split(&self, session: &str, block: &str, split: Split);
+        /// Search a pane's local screen and scrollback for `text` (empty clears search).
+        fn search(&self, block: &str, text: &str);
+        /// Step to the next older (`older = true`) or newer match, scrolling the pane to it.
+        fn search_step(&self, block: &str, older: bool);
         /// Run a listed server action (Rex servers only).
         fn run_action(&self, name: &str, session: Option<&str>, block: Option<&str>);
         /// Answer an open action prompt (see [`Snapshot::prompt`]).
         fn answer(&self, call_id: &str, answer: Answer);
     }
+}
+
+/// Strip control characters and bound a search query to 1000 chars.
+pub(crate) fn search_text(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(1000).collect()
 }
 
 /// One step of a pointer selection as the core's selection controller takes it, numbered after
@@ -658,6 +667,13 @@ impl Remote {
     /// Local viewport lines; negative is up.
     pub fn scroll(&self, block: &str, lines: isize) {
         self.terminal(block, Command::Scroll(lines));
+    }
+    /// Runs locally on the core's terminal copy, so it works on paused screens too.
+    pub fn search(&self, block: &str, text: &str) {
+        self.terminal(block, Command::Search(search_text(text)));
+    }
+    pub fn search_step(&self, block: &str, older: bool) {
+        self.terminal(block, Command::SearchStep(older));
     }
     /// Wheel lines for a program that tracks the mouse; negative is up. One event per line.
     pub fn wheel(&self, block: &str, x: u16, y: u16, lines: i32) {
@@ -1046,6 +1062,28 @@ mod tests {
 
     fn pointer(x: u16, y: u16) -> Pointer {
         Pointer { cell: (x, y), position: (f32::from(x) * 8.0, f32::from(y) * 18.0), cell_width: 8.0, height: 360.0 }
+    }
+
+    #[test]
+    fn searching_stays_on_this_client_with_plain_bounded_text() {
+        let (host, sent, mut typed) = intercepted(Some("client:mac"), true);
+        host.search("block:1", &format!("a\u{1b}b{}", "c".repeat(2000)));
+        host.search_step("block:1", true);
+        host.search("block:1", "");
+        let commands: Vec<Command> = (sent.try_iter())
+            .map(|c| match c {
+                HostCommand::Terminal { block, command, .. } => {
+                    assert_eq!(block, "block:1");
+                    command
+                }
+                _ => panic!("a search asks the server for nothing"),
+            })
+            .collect();
+        let wanted = format!("ab{}", "c".repeat(998));
+        assert!(
+            matches!(&commands[..], [Command::Search(t), Command::SearchStep(true), Command::Search(e)] if *t == wanted && e.is_empty())
+        );
+        assert!(typed.try_recv().is_err());
     }
 
     #[test]

@@ -348,6 +348,41 @@ fn acted(host: &Host, block: &str) -> Check {
     Ok(())
 }
 
+/// Verify local scrollback search counts matches, steps to older/newer matches, and clears when empty.
+fn found(host: &Host, block: &str) -> Check {
+    // Split literal so the command line itself doesn't match.
+    run(host, block, r#"clear; for i in $(seq 1 120); do echo "live-ma""rk $i"; done"#);
+    until("the numbered lines", 15, || screen(&host.snapshot()).contains("live-mark 120").then_some(()))?;
+    let count = || host.snapshot().panes.first()?.frame.as_ref()?.search_count();
+    host.search(block, "live-mark");
+    until("the matches to be counted", 15, || (count() == Some((Some(1), 120))).then_some(()))?;
+    pass("a search counts every match, the scrollback's too, and selects the newest");
+    for _ in 0..100 {
+        host.search_step(block, true);
+    }
+    until("the 101st newest match", 15, || (count() == Some((Some(101), 120))).then_some(()))?;
+    let s = host.snapshot();
+    let frame = s.panes[0].frame.clone().ok_or("no screen")?;
+    let selected: Vec<String> = (0..frame.row_count())
+        .flat_map(|y| frame.search_row(y).iter().filter(|p| p.2).map(move |&(a, b, _)| (y, a, b)).collect::<Vec<_>>())
+        .map(|(y, a, b)| frame.row(y).skip(a).take(b + 1 - a).map(|c| c.text()).collect())
+        .collect();
+    let shown = screen(&s);
+    println!("      selected {selected:?}; line 20 shown {}, line 120 shown {}", shown.contains("live-mark 20\n"), shown.contains("live-mark 120"));
+    ensure(
+        selected == ["live-mark"] && shown.contains("live-mark 20\n") && !shown.contains("live-mark 120"),
+        "Find next steps back through the scrollback and scrolls the pane to the match",
+    )?;
+    host.search_step(block, false);
+    until("Find previous", 15, || (count() == Some((Some(100), 120))).then_some(()))?;
+    host.search(block, "");
+    until("the search to stop", 15, || count().is_none().then_some(()))?;
+    pass("Find previous steps the other way, and an empty search stops");
+    host.scroll(block, 100_000);
+    run(host, block, "clear");
+    Ok(())
+}
+
 /// Verify that a config action's prompt reaches the app, receives the answer, and queues `session.select`.
 fn asked() -> Check {
     let private = Private::start()?;
@@ -542,6 +577,7 @@ fn checks(mac: &HostConnection, host: &Host, block: &str, session: &str) -> Chec
     tab_activity(host, block)?;
     told(host, block)?;
     acted(host, block)?;
+    found(host, block)?;
     tab_titled(host, block)?;
     rechecked(host, block)?;
 

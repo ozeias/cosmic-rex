@@ -1,0 +1,199 @@
+//! Terminal find bar state, match count formatting, and corner placement.
+//!
+//! Starts in the top-right corner and moves to the first unobstructed corner only when it
+//! would cover the selected match, resetting to top-right when closed.
+
+pub const WIDTH: f32 = 320.0;
+pub const HEIGHT: f32 = 36.0;
+pub const INSET: f32 = 6.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Corner {
+    #[default]
+    TopRight,
+    BottomRight,
+    TopLeft,
+    BottomLeft,
+}
+
+impl Corner {
+    /// Preferred corner order (right side first since terminal output starts on the left).
+    const ALL: [Corner; 4] = [Corner::TopRight, Corner::BottomRight, Corner::TopLeft, Corner::BottomLeft];
+
+    fn top(self) -> bool {
+        matches!(self, Corner::TopRight | Corner::TopLeft)
+    }
+
+    fn right(self) -> bool {
+        matches!(self, Corner::TopRight | Corner::BottomRight)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Find {
+    /// Open search query, or `None` when closed.
+    pub bar: Option<String>,
+    pub focused: bool,
+    /// Last non-empty query for Find next after closing.
+    pub last: String,
+    pub corner: Corner,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Act {
+    Focus,
+    /// Search for this text (empty clears search).
+    Search(String),
+    /// Step to the next older match (`true`) or newer match (`false`).
+    Step(bool),
+}
+
+impl Find {
+    pub fn open(&mut self) -> Act {
+        self.bar.get_or_insert_with(String::new);
+        self.focused = true;
+        Act::Focus
+    }
+
+    /// Close the bar, saving the query for Find next and resetting the corner.
+    pub fn close(&mut self) -> Option<Act> {
+        let text = self.bar.take()?;
+        self.focused = false;
+        self.corner = Corner::default();
+        if !text.is_empty() {
+            self.last = text;
+        }
+        Some(Act::Search(String::new()))
+    }
+
+    pub fn typed(&mut self, text: String) -> Option<Act> {
+        let bar = self.bar.as_mut()?;
+        bar.clone_from(&text);
+        Some(Act::Search(text))
+    }
+
+    /// Step matches (`older` = upward). Reopens on the last query without stealing focus if
+    /// closed, or opens empty for typing when nothing has been searched yet.
+    pub fn step(&mut self, older: bool) -> Act {
+        match &self.bar {
+            Some(text) if text.is_empty() => {
+                self.focused = true;
+                Act::Focus
+            }
+            Some(_) => Act::Step(older),
+            None if self.last.is_empty() => self.open(),
+            None => {
+                self.bar = Some(self.last.clone());
+                self.focused = false;
+                Act::Search(self.last.clone())
+            }
+        }
+    }
+}
+
+/// Format the match counter ("3/12" or "No matches"), returning `(label, is_empty)`.
+pub fn count(text: &str, found: Option<(Option<usize>, usize)>) -> Option<(String, bool)> {
+    match found {
+        _ if text.is_empty() => None,
+        Some((_, 0)) => Some(("No matches".to_owned(), true)),
+        Some((place, total)) => Some((format!("{}/{total}", place.unwrap_or(0)), false)),
+        None => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Area {
+    pub size: (f32, f32),
+    pub cell: (f32, f32),
+}
+
+impl Area {
+    fn width(&self) -> f32 {
+        WIDTH.min(self.size.0 - 2.0 * INSET).max(0.0)
+    }
+
+    /// Bar rectangle `[x, y, width, height]` in `corner`.
+    pub fn bar(&self, corner: Corner) -> [f32; 4] {
+        let width = self.width();
+        let x = if corner.right() { self.size.0 - INSET - width } else { INSET };
+        let y = if corner.top() { INSET } else { (self.size.1 - INSET - HEIGHT).max(0.0) };
+        [x.max(0.0), y, width, HEIGHT]
+    }
+
+    /// True if the bar in `corner` overlaps any visible match piece `(row, first_col, last_col)`.
+    fn covers(&self, corner: Corner, pieces: &[(usize, usize, usize)]) -> bool {
+        let [x, y, w, h] = self.bar(corner);
+        let (cw, ch) = (self.cell.0.max(1.0), self.cell.1.max(1.0));
+        pieces.iter().any(|&(row, first, last)| {
+            let (left, right) = (first as f32 * cw, (last + 1) as f32 * cw);
+            let (top, bottom) = (row as f32 * ch, (row + 1) as f32 * ch);
+            left < x + w && right > x && top < y + h && bottom > y
+        })
+    }
+
+    /// Keep `current` unless it covers the selected match, otherwise pick the first clear corner.
+    pub fn settle(&self, current: Corner, pieces: &[(usize, usize, usize)]) -> Corner {
+        if !self.covers(current, pieces) {
+            return current;
+        }
+        Corner::ALL.into_iter().find(|corner| !self.covers(*corner, pieces)).unwrap_or(current)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn area() -> Area {
+        Area { size: (640.0, 480.0), cell: (8.0, 20.0) }
+    }
+
+    #[test]
+    fn the_bar_leaves_a_corner_only_for_the_selected_match_and_then_stays() {
+        let area = area();
+        assert_eq!(area.bar(Corner::TopRight), [314.0, 6.0, 320.0, 36.0]);
+        assert_eq!(area.bar(Corner::BottomLeft), [6.0, 438.0, 320.0, 36.0]);
+        // Row 0 column 70 is under the top-right bar, column 10 is not.
+        assert_eq!(area.settle(Corner::TopRight, &[(0, 10, 15)]), Corner::TopRight);
+        assert_eq!(area.settle(Corner::TopRight, &[(0, 70, 75)]), Corner::BottomRight);
+        assert_eq!(area.settle(Corner::BottomRight, &[(5, 70, 75)]), Corner::BottomRight, "it stays");
+        assert_eq!(area.settle(Corner::BottomRight, &[(23, 70, 75)]), Corner::TopRight);
+        // A match across the whole top and bottom right leaves the left side.
+        assert_eq!(area.settle(Corner::TopRight, &[(0, 50, 79), (23, 50, 79)]), Corner::TopLeft);
+        let everywhere: Vec<_> = (0..24).map(|row| (row, 0, 79)).collect();
+        assert_eq!(area.settle(Corner::BottomLeft, &everywhere), Corner::BottomLeft, "nowhere better");
+        let narrow = Area { size: (200.0, 100.0), cell: (8.0, 20.0) };
+        assert_eq!(narrow.bar(Corner::TopRight), [6.0, 6.0, 188.0, 36.0], "narrower in a narrow pane");
+    }
+
+    #[test]
+    fn find_next_steps_an_open_bar_and_brings_a_closed_one_back_on_its_last_text() {
+        let mut find = Find::default();
+        assert_eq!(find.step(true), Act::Focus, "nothing searched yet: it opens for typing");
+        assert_eq!(find.bar.as_deref(), Some(""));
+        assert_eq!(find.step(false), Act::Focus, "an empty field takes the keyboard");
+        assert_eq!(find.typed("needle".into()), Some(Act::Search("needle".into())));
+        assert_eq!(find.step(true), Act::Step(true));
+        assert_eq!(find.step(false), Act::Step(false));
+        find.corner = Corner::BottomLeft;
+        assert_eq!(find.close(), Some(Act::Search(String::new())));
+        assert_eq!((find.bar.as_deref(), find.focused, find.corner), (None, false, Corner::TopRight), "home");
+        assert_eq!(find.close(), None, "already closed");
+        assert_eq!(find.typed("lost".into()), None, "nothing to type into");
+        assert_eq!(find.step(true), Act::Search("needle".into()), "back on the last text");
+        assert!(!find.focused, "the keyboard stays with the program");
+        assert_eq!(find.open(), Act::Focus);
+        assert_eq!(find.bar.as_deref(), Some("needle"), "Find keeps the open bar's text");
+        assert!(find.typed(String::new()).is_some() && find.close().is_some());
+        assert_eq!(find.last, "needle", "closing an empty bar keeps the last text");
+    }
+
+    #[test]
+    fn the_count_shows_the_place_or_that_there_are_none_once_there_is_text() {
+        assert_eq!(count("", Some((Some(1), 4))), None);
+        assert_eq!(count("x", None), None, "the first pass hasn't started");
+        assert_eq!(count("x", Some((None, 0))), Some(("No matches".into(), true)));
+        assert_eq!(count("x", Some((Some(3), 12))), Some(("3/12".into(), false)));
+        assert_eq!(count("x", Some((None, 12))), Some(("0/12".into(), false)));
+    }
+}

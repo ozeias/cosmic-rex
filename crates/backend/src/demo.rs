@@ -2,7 +2,7 @@
 //! renderer without a server.
 use crate::{AgentState, Frame, PaneLink, PaneView, Size};
 use ghostty_vt::{Terminal, terminal::Options};
-use rex_rune::terminal::Renderer;
+use rex_rune::terminal::{Renderer, search};
 use std::{sync::Arc, time::Duration};
 
 struct Source {
@@ -10,8 +10,17 @@ struct Source {
     rect: [f64; 4],
     terminal: Terminal,
     renderer: Renderer,
+    search: search::Controller,
     frame: Frame,
     look: Look,
+}
+
+impl Source {
+    fn render(&mut self) {
+        let mut frame = self.renderer.frame(&self.terminal).expect("frame");
+        frame.search = self.search.results(&self.terminal).ok().flatten();
+        self.frame = Frame(Arc::new(frame));
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -60,7 +69,7 @@ fn source(block: &'static str, rect: [f64; 4], text: &str, look: Look) -> Source
     terminal.vt_write(text.as_bytes());
     let mut renderer = Renderer::new().expect("renderer");
     let frame = Frame(Arc::new(renderer.frame(&terminal).expect("frame")));
-    Source { block, rect, terminal, renderer, frame, look }
+    Source { block, rect, terminal, renderer, search: search::Controller::default(), frame, look }
 }
 
 impl Demo {
@@ -102,15 +111,35 @@ impl Demo {
         }
         busy.terminal.vt_write(out.as_bytes());
         let start = std::time::Instant::now();
-        busy.frame = Frame(Arc::new(busy.renderer.frame(&busy.terminal).expect("frame")));
+        busy.render();
         self.build += start.elapsed();
     }
 
     pub fn resize(&mut self, block: &str, cols: u16, rows: u16) {
         for s in self.sources.iter_mut().filter(|s| s.block == block) {
             if s.terminal.resize(cols, rows, 8, 18).is_ok() {
-                s.frame = Frame(Arc::new(s.renderer.frame(&s.terminal).expect("frame")));
+                s.render();
             }
+        }
+    }
+
+    pub fn search(&mut self, block: &str, text: &str) {
+        for s in self.sources.iter_mut().filter(|s| s.block == block) {
+            if s.search.set_needle(Some(&s.terminal), crate::host::search_text(text)).is_ok() {
+                for _ in 0..10_000 {
+                    if !s.search.update(&s.terminal).unwrap_or(false) {
+                        break;
+                    }
+                }
+            }
+            s.render();
+        }
+    }
+
+    pub fn search_step(&mut self, block: &str, older: bool) {
+        for s in self.sources.iter_mut().filter(|s| s.block == block) {
+            let _ = s.search.step(&s.terminal, older);
+            s.render();
         }
     }
 

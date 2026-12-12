@@ -3,6 +3,7 @@
 mod activity;
 mod claim;
 mod contrast;
+mod find;
 mod grid;
 mod keys;
 mod notify;
@@ -63,6 +64,12 @@ fn palette_filter() -> widget::Id {
 fn palette_list() -> widget::Id {
     widget::Id::new("palette-list")
 }
+fn find_input(key: &FindKey) -> widget::Id {
+    widget::Id::new(format!("find:{}:{}", key.0, key.1))
+}
+
+/// `(box_id, block_id)` key for per-pane find state.
+type FindKey = (String, String);
 
 #[derive(clap::Parser, Clone)]
 #[command(version, about = "Rex for COSMIC (unofficial)")]
@@ -101,6 +108,9 @@ struct Args {
     /// With --demo: open the palette on a sample action prompt
     #[arg(long, requires = "demo")]
     question: bool,
+    /// With --demo: open a pane with an active search
+    #[arg(long, requires = "demo")]
+    find: bool,
     /// Start with the inbox open
     #[arg(long)]
     inbox: bool,
@@ -202,6 +212,15 @@ enum Message {
     PaletteEnter,
     Run(palette::Command),
     PickRow(palette::Pick),
+    FindText(FindKey, String),
+    FindFocus(FindKey, bool),
+    /// Step search matches (`true` = older, `false` = newer) on this pane or the focused one.
+    FindStep(Option<FindKey>, bool),
+    /// Enter (`false`) or Shift+Enter (`true`) in the focused find input.
+    FindEnter(bool),
+    FindEscape,
+    CloseFind(FindKey),
+    FocusFind(FindKey),
     /// App shortcut pressed while no terminal has keyboard focus.
     Key(Shortcut),
     Draft(Field, String),
@@ -393,6 +412,9 @@ struct App {
     palette: Option<Palette>,
     /// Last prompt call_id opened per box so each prompt opens once.
     prompted: std::collections::HashMap<String, String>,
+    finds: std::collections::HashMap<FindKey, find::Find>,
+    /// Most recently focused find input for Enter and Escape handling.
+    find_last: Option<FindKey>,
     toolbar: ui::Toolbar,
     /// Last active (endpoint, session_id), persisted to cosmic-config.
     last: Option<(String, String)>,
@@ -692,6 +714,15 @@ impl App {
             Shortcut::FontBigger => return self.update(Message::View(ui::ViewCommand::Bigger)),
             Shortcut::FontSmaller => return self.update(Message::View(ui::ViewCommand::Smaller)),
             Shortcut::FontReset => return self.update(Message::View(ui::ViewCommand::Reset)),
+            Shortcut::Find => {
+                let key = match pane {
+                    Some(block) => self.current.clone().map(|id| (id, block.to_owned())),
+                    None => self.focused_pane(),
+                };
+                let Some(key) = key else { return Task::none() };
+                let act = self.finds.entry(key.clone()).or_default().open();
+                return self.find_act(&key, act);
+            }
             _ => {}
         }
         let Some((config, now)) = self.here() else { return Task::none() };
@@ -741,9 +772,46 @@ impl App {
             | Shortcut::Sessions
             | Shortcut::Palette
             | Shortcut::NewSession
+            | Shortcut::Find
             | Shortcut::Number(_) => {}
         }
         Task::none()
+    }
+
+    fn focused_pane(&self) -> Option<FindKey> {
+        let id = self.current.clone()?;
+        let block = self.panes().into_iter().find(|p| p.focused)?.block;
+        Some((id, block))
+    }
+
+    fn find_focused(&self) -> Option<&FindKey> {
+        let id = self.current.as_ref()?;
+        self.finds.iter().find(|((b, _), f)| b == id && f.bar.is_some() && f.focused).map(|(key, _)| key)
+    }
+
+    fn find_act(&mut self, key: &FindKey, act: find::Act) -> Task<Message> {
+        match (act, &mut self.demo) {
+            (find::Act::Focus, _) => return widget::text_input::focus(find_input(key)),
+            (find::Act::Search(text), Some(demo)) => demo.search(&key.1, &text),
+            (find::Act::Step(older), Some(demo)) => demo.search_step(&key.1, older),
+            (find::Act::Search(text), None) => {
+                if let Some(host) = self.boxes.host(&key.0) {
+                    host.search(&key.1, &text);
+                }
+            }
+            (find::Act::Step(older), None) => {
+                if let Some(host) = self.boxes.host(&key.0) {
+                    host.search_step(&key.1, older);
+                }
+            }
+        }
+        Task::none()
+    }
+
+    fn find_step(&mut self, key: Option<FindKey>, older: bool) -> Task<Message> {
+        let Some(key) = key.or_else(|| self.focused_pane()) else { return Task::none() };
+        let act = self.finds.entry(key.clone()).or_default().step(older);
+        self.find_act(&key, act)
     }
 
     fn rows(&self) -> Vec<ui::BoxRow<'_>> {
@@ -907,6 +975,9 @@ impl App {
             C::Paste => pane(self, ui::PaneCommand::Paste),
             C::SelectAll => pane(self, ui::PaneCommand::SelectAll),
             C::Clear => pane(self, ui::PaneCommand::Clear),
+            C::Find => self.shortcut(Shortcut::Find),
+            C::FindNext => self.find_step(None, true),
+            C::FindPrevious => self.find_step(None, false),
             C::Bigger => self.update(Message::View(ui::ViewCommand::Bigger)),
             C::Smaller => self.update(Message::View(ui::ViewCommand::Smaller)),
             C::ResetSize => self.update(Message::View(ui::ViewCommand::Reset)),
@@ -1123,6 +1194,8 @@ impl Application for App {
             switcher: None,
             palette: None,
             prompted: std::collections::HashMap::new(),
+            finds: std::collections::HashMap::new(),
+            find_last: None,
             toolbar,
             last,
             primary: None,
@@ -1156,6 +1229,16 @@ impl Application for App {
                 now.prompt = Some(rex_backend::demo::asked());
             }
             task = Task::batch([task, app.requests(&id)]);
+        }
+        if app.args.find
+            && let Some(id) = app.current.clone()
+        {
+            let key = (id, "demo:busy".to_owned());
+            let find = app.finds.entry(key.clone()).or_default();
+            find.last = "test".to_owned();
+            let act = find.step(true);
+            let _ = app.find_act(&key, act);
+            let _ = app.find_act(&key, find::Act::Step(true));
         }
         if !app.args.demo && app.args.endpoint.is_none() {
             let started = Task::perform(rex_backend::start_local_server(), |r| {
@@ -1614,6 +1697,9 @@ impl Application for App {
                 menu_key(event, status, |s| matches!(s, Shortcut::Sessions | Shortcut::Palette))
             }));
         }
+        if self.find_focused().is_some() {
+            all.push(cosmic::iced::event::listen_with(|event, _, _| find_key(event)));
+        }
         if self.args.stress {
             all.push(cosmic::iced::time::every(Duration::from_millis(16)).map(|_| Message::DemoTick));
         }
@@ -1660,6 +1746,13 @@ impl Application for App {
                     host.resize(&block, cols, rows, (cell.width.round() as u16, cell.height.round() as u16));
                 }
             }
+            Message::Grid(Action::FindCorner(block, corner)) => {
+                if let Some(id) = self.current.clone()
+                    && let Some(find) = self.finds.get_mut(&(id, block))
+                {
+                    find.corner = corner;
+                }
+            }
             Message::Grid(action) => {
                 let (Some(host), Some((_, now))) = (self.host(), self.here()) else {
                     return Task::none();
@@ -1694,7 +1787,7 @@ impl Application for App {
                         return clipboard::read_primary()
                             .map(move |t| cosmic::Action::App(Message::Pasted(id.clone(), block.clone(), t)));
                     }
-                    Action::Resize(..) | Action::Shortcut(_) | Action::Fit(_) | Action::Pane(..) => {}
+                    Action::Resize(..) | Action::Shortcut(_) | Action::Fit(_) | Action::Pane(..) | Action::FindCorner(..) => {}
                 }
             }
             Message::Pasted(id, block, text) => {
@@ -2304,6 +2397,48 @@ impl Application for App {
             }
             Message::Run(command) => return self.run(command),
             Message::PickRow(pick) => self.choose(pick),
+            Message::FindText(key, text) => {
+                let act = self.finds.get_mut(&key).and_then(|f| f.typed(text));
+                if let Some(act) = act {
+                    return self.find_act(&key, act);
+                }
+            }
+            Message::FindFocus(key, focused) => {
+                if let Some(find) = self.finds.get_mut(&key) {
+                    find.focused = focused && find.bar.is_some();
+                    if find.focused {
+                        self.find_last = Some(key);
+                    }
+                }
+            }
+            // Return keyboard focus to the find input after clicking a bar button.
+            Message::FindStep(Some(key), older) => {
+                let step = self.find_step(Some(key.clone()), older);
+                return Task::batch([step, self.update(Message::FocusFind(key))]);
+            }
+            Message::FindStep(None, older) => return self.find_step(None, older),
+            Message::FindEnter(newer) => {
+                if let Some(key) = self.find_last.clone() {
+                    return self.find_step(Some(key), !newer);
+                }
+            }
+            Message::FindEscape => {
+                if let Some(key) = self.find_last.take() {
+                    return self.update(Message::CloseFind(key));
+                }
+            }
+            Message::CloseFind(key) => {
+                let act = self.finds.get_mut(&key).and_then(find::Find::close);
+                if let Some(act) = act {
+                    return self.find_act(&key, act);
+                }
+            }
+            Message::FocusFind(key) => {
+                let Some(find) = self.finds.get_mut(&key).filter(|f| f.bar.is_some()) else { return Task::none() };
+                find.focused = true;
+                self.find_last = Some(key.clone());
+                return widget::text_input::focus(find_input(&key));
+            }
             // Let active dialogs handle their own keyboard input.
             Message::Key(shortcut) if self.dialog.is_none() => return self.shortcut(shortcut),
             Message::Key(_) => {}
@@ -2682,7 +2817,11 @@ impl App {
             .map(|(_, block, _)| block.clone())
             .collect();
         let tab = Tab {
-            keyboard: self.dialog.is_none() && self.switcher.is_none() && !self.palette_shown() && !closing,
+            keyboard: self.dialog.is_none()
+                && self.switcher.is_none()
+                && !self.palette_shown()
+                && self.find_focused().is_none()
+                && !closing,
             closing,
             closing_panes,
             panes: now.tab_panes,
@@ -2696,20 +2835,47 @@ impl App {
             sized_here: !config.is_local() && target.is_some_and(|p| p.size == rex_backend::Size::Here),
             can_close: !tab.last,
         });
-        let grid = Grid::new(
-            panes,
-            identity,
-            tab,
-            &self.cache,
-            self.metrics,
-            Message::Grid,
-        );
+        let id = config.id.clone();
+        let bars: Vec<(rex_backend::PaneView, find::Find)> = (panes.iter())
+            .filter_map(|p| {
+                let find = self.finds.get(&(id.clone(), p.block.clone())).filter(|f| f.bar.is_some())?;
+                Some((p.clone(), find.clone()))
+            })
+            .collect();
+        let corners = bars.iter().map(|(p, f)| (p.block.clone(), f.corner)).collect();
+        let grid = Grid::new(panes, identity, tab, &self.cache, self.metrics, Message::Grid).finds(corners);
+        let grid = widget::context_menu(grid, Some(menu)).on_surface_action(Message::Surface);
         // A margin all round, as in Rex, so no card runs into the window's edge.
-        page.push(
-            widget::container(widget::context_menu(grid, Some(menu)).on_surface_action(Message::Surface))
-                .padding([0, 12, 12, 0]),
-        )
-        .into()
+        if bars.is_empty() {
+            return page.push(widget::container(grid).padding([0, 12, 12, 0])).into();
+        }
+        // Overlay find bars positioned to match each pane's terminal area.
+        let (cache, metrics) = (&self.cache, self.metrics);
+        let overlay = widget::responsive(move |size| {
+            let bounds = cosmic::iced::Rectangle::new(cosmic::iced::Point::ORIGIN, size);
+            let layers: Vec<Element<'_, Message>> = (bars.iter())
+                .map(|(pane, find)| {
+                    let at = grid::area(cache, metrics, pane, bounds);
+                    let [x, y, width, _] = at.find().bar(find.corner);
+                    let key = (id.clone(), pane.block.clone());
+                    let text = find.bar.clone().unwrap_or_default();
+                    let found = pane.frame.as_ref().and_then(|f| f.search_count());
+                    let bar = ui::find_bar(ui::FindBar {
+                        id: find_input(&key),
+                        count: find::count(&text, found),
+                        can_step: found.is_some_and(|(_, total)| total > 0),
+                        text,
+                        width,
+                        key,
+                    });
+                    let at = cosmic::iced::Padding { top: at.rect.y + y, left: at.rect.x + x, right: 0.0, bottom: 0.0 };
+                    widget::container(bar).padding(at).into()
+                })
+                .collect();
+            cosmic::iced::widget::stack(layers).into()
+        });
+        let screen = cosmic::iced::widget::stack([grid.into(), overlay.into()]);
+        page.push(widget::container(screen).padding([0, 12, 12, 0])).into()
     }
 }
 
@@ -2746,6 +2912,21 @@ fn menu_key(event: cosmic::iced::Event, status: cosmic::iced::event::Status, rec
         (_, physical) if status == Status::Captured => {
             grid::shortcut(&physical, modifiers).filter(|s| reclaim(*s)).map(Message::Key)
         }
+        _ => None,
+    }
+}
+
+/// Handle Enter and Escape in a focused find input (leaving Ctrl+Shift+Enter for Zoom).
+fn find_key(event: cosmic::iced::Event) -> Option<Message> {
+    use cosmic::iced::{Event, keyboard};
+    let Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(named), modifiers, .. }) = event else {
+        return None;
+    };
+    match named {
+        keyboard::key::Named::Enter if !modifiers.control() && !modifiers.alt() && !modifiers.logo() => {
+            Some(Message::FindEnter(modifiers.shift()))
+        }
+        keyboard::key::Named::Escape => Some(Message::FindEscape),
         _ => None,
     }
 }
