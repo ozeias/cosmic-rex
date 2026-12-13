@@ -173,6 +173,7 @@ struct State {
     /// The first session has been opened: closing every one later leaves none.
     started: bool,
     next: u64,
+    theme: Option<crate::Colors>,
 }
 
 impl State {
@@ -289,6 +290,7 @@ enum Op {
     Clear(String),
     Resize(String, (u16, u16), (u16, u16)),
     Kill(String),
+    Theme(Option<crate::Colors>),
     /// Shown again: draw what changed meanwhile.
     Render,
     Stop,
@@ -592,6 +594,9 @@ impl Local {
         }
         drop(st);
         self.changed();
+    }
+    pub(crate) fn set_theme(&self, theme: Option<&crate::Colors>) {
+        self.send(Op::Theme(theme.cloned()));
     }
     /// Create a new local shell session in the home directory, using `label` if unused.
     pub(crate) fn new_session(&self, label: Option<&str>) {
@@ -900,10 +905,13 @@ fn command(op: Op, panes: &mut HashMap<String, Pane>, state: &Mutex<State>, outp
                 return false;
             }
             match spawn(&block, cwd, size, program, output) {
-                Ok((pane, pid)) => {
-                    if let Some(info) = state.lock().expect("local state").panes.get_mut(&block) {
+                Ok((mut pane, pid)) => {
+                    let mut st = state.lock().expect("local state");
+                    if let Some(info) = st.panes.get_mut(&block) {
                         info.pid = pid;
                     }
+                    crate::theme::paint(&mut pane.terminal, st.theme.as_ref());
+                    drop(st);
                     panes.insert(block, pane);
                 }
                 Err(error) => {
@@ -920,6 +928,13 @@ fn command(op: Op, panes: &mut HashMap<String, Pane>, state: &Mutex<State>, outp
             }
         }
         Op::Render => panes.values_mut().for_each(|p| p.dirty = true),
+        Op::Theme(theme) => {
+            for pane in panes.values_mut() {
+                crate::theme::paint(&mut pane.terminal, theme.as_ref());
+                pane.dirty = true;
+            }
+            state.lock().expect("local state").theme = theme;
+        }
         Op::Stop => {}
         Op::Key(block, k) => {
             let Some(pane) = panes.get_mut(&block) else { return false };

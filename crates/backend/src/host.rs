@@ -212,10 +212,24 @@ impl Host {
     /// here instead. Never starts or stops a server, and never creates or destroys a session on
     /// one.
     pub fn connect(endpoint: String, session: Option<String>) -> Self {
+        Self::connect_themed(endpoint, session, None)
+    }
+    /// Like [`Host::connect`], declaring initial terminal colors on connect.
+    pub fn connect_themed(endpoint: String, session: Option<String>, theme: Option<&crate::Colors>) -> Self {
         if endpoint == crate::boxes::LOCAL {
-            return Self(Kind::Local(crate::local::Local::start(next_serial())));
+            let local = crate::local::Local::start(next_serial());
+            local.set_theme(theme);
+            return Self(Kind::Local(local));
         }
-        Self(Kind::Rex(Box::new(Remote::connect(endpoint, session))))
+        Self(Kind::Rex(Box::new(Remote::connect(endpoint, session, theme.map(|t| t.core().args())))))
+    }
+    /// Declare terminal colors to a Rex server via `terminal.set_theme` (applied to owned,
+    /// unclaimed, new, and reconnected panes) or set defaults for local shells.
+    pub fn set_theme(&self, theme: Option<&crate::Colors>) {
+        match &self.0 {
+            Kind::Rex(h) => h.send(HostCommand::Theme(theme.map(|t| t.core().args()))),
+            Kind::Local(h) => h.set_theme(theme),
+        }
     }
     /// Its shells run in this app and end with it; there is no server.
     pub fn is_local(&self) -> bool {
@@ -425,9 +439,9 @@ fn next_serial() -> u64 {
 }
 
 impl Remote {
-    fn connect(endpoint: String, session: Option<String>) -> Self {
+    fn connect(endpoint: String, session: Option<String>, theme: Option<rexrs::api::terminal::SetTheme>) -> Self {
         let label = rex_rune::settings::hostname();
-        let core = HostConnection::spawn_with_prompts(endpoint.clone(), session, None, None, true, None, label, None, true);
+        let core = HostConnection::spawn_with_prompts(endpoint.clone(), session, None, None, true, theme, label, None, true);
         // Fetch server version and status on connect for the Server page.
         let _ = core.commands.send(HostCommand::Identify);
         // Request server actions for the palette without declaring client actions so the server

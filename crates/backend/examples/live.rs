@@ -4,7 +4,7 @@
 //! A second client stands in for the Mac app. Prints nothing about any other session. Action
 //! prompts run against an isolated temporary server (see `Private`).
 use rex_backend::{
-    AgentState, Answer, AnswerKey, CopyOp, Host, Key, KeyAction, Outcome, Pointer, Progress, PromptKind, Queued, Reply, Select,
+    AgentState, Answer, AnswerKey, Colors, CopyOp, Host, Key, KeyAction, Outcome, Pointer, Progress, PromptKind, Queued, Reply, Select,
     Size, Snapshot, WaitingFor,
 };
 use rex_rune::connection::{HostCommand, HostConnection, HumanClose, NewSession, OwnMode};
@@ -466,6 +466,51 @@ fn asked() -> Check {
     checked
 }
 
+/// Verify theme declaration, live theme switching, and new-tab inheritance on an isolated server.
+fn themed() -> Check {
+    let private = Private::start()?;
+    let first = Colors { background: Some(0x102030), foreground: Some(0xa0b0c0), palette: vec![(1, 0x123456)], ..Colors::default() };
+    let host = Host::connect_themed(private.endpoint(), None, Some(&first));
+    let colours = |s: &Snapshot| s.panes.first().and_then(|p| p.frame.as_ref()).map(|f| (f.bg(), f.fg()));
+    let checked = (|| {
+        until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
+        host.new_session(Some("live-theme"));
+        let session = until("its session", 20, || host.snapshot().session)?;
+        until("the declared colours on the first pane", 20, || (colours(&host.snapshot()) == Some((0x102030, 0xa0b0c0))).then_some(()))?;
+        pass("a pane shows the colours declared on connecting");
+        let block = until("the pane to go live", 20, || host.snapshot().panes.first().filter(|p| p.live()).map(|p| p.block.clone()))?;
+        run(&host, &block, r"printf '\033[31mR%sD\033[0m\n' E");
+        let red = || {
+            let s = host.snapshot();
+            let f = s.panes.first()?.frame.clone()?;
+            let y = (0..f.row_count()).find(|&y| f.row(y).map(|c| c.text().to_owned()).collect::<String>().trim_end() == "RED")?;
+            f.row(y).next().map(|c| c.fg())
+        };
+        let found = until("the red word", 15, red);
+        if found.is_err() {
+            println!("      screen:\n{}", screen(&host.snapshot()));
+        }
+        ensure(found? == 0x123456, "ANSI colour 1 is the theme's")?;
+        let second = Colors { background: Some(0x302010), foreground: Some(0xc0b0a0), ..first.clone() };
+        host.set_theme(Some(&second));
+        until("the new colours", 20, || (colours(&host.snapshot()) == Some((0x302010, 0xc0b0a0))).then_some(()))?;
+        pass("choosing another theme recolours the pane");
+        host.new_tab(&session, &block);
+        until("a new tab in the new colours", 20, || {
+            let s = host.snapshot();
+            let fresh = s.tabs.len() == 2 && s.panes.first().is_some_and(|p| p.block != block);
+            (fresh && colours(&s) == Some((0x302010, 0xc0b0a0))).then_some(())
+        })?;
+        pass("a new tab starts in them");
+        Ok(())
+    })();
+    drop(host);
+    if checked.is_err() {
+        println!("      private server log:\n{}", private.log());
+    }
+    checked
+}
+
 /// Verify that an unnamed tab and its pane display the program's terminal title.
 fn tab_titled(host: &Host, block: &str) -> Check {
     // Sleep so the shell prompt doesn't immediately overwrite the title.
@@ -837,7 +882,7 @@ fn main() {
     let cleaned = until("cleanup", 20, || (!ids().contains(&session)).then_some(()))
         .and_then(|()| ensure(others.is_subset(&ids()), "throwaway session removed, every other session still there"));
     if result.is_ok() {
-        result = cleaned.and_then(|()| asked());
+        result = cleaned.and_then(|()| asked()).and_then(|()| themed());
     } else if let Err(e) = cleaned {
         println!("FAIL  {e}");
     }

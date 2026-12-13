@@ -10,6 +10,7 @@ An unofficial [Rex](https://www.superlogical.com/rex) client for the COSMIC desk
   - **Notifications…** configures tab activity labels and which events send desktop notifications (Blocked, Error, Done, terminal notifications, and machines needing attention by default, plus optional Working), with a test button.
   - **Server…** shows the local Rex server's uptime, session count, version, API revision, listener address (with a copy button), and Tailscale status.
   - **Interface…** switches between **Above** (default, everything in the title bar) and **Left** (adds a sidebar) toolbar layouts, and toggles Ctrl+J / Ctrl+K navigation in the session menu.
+  - **Themes…** picks separate light and dark themes that switch automatically with COSMIC. See **Themes** below.
   - **Terminal…** sets the terminal font, font size, and minimum contrast. Defaults to COSMIC's system monospace font, with a toggle to show non-monospace fonts. Larger and Smaller text zoom for the current run only, and Default text size resets to the saved size. Its Selection section toggles Copy on selection and the copy animation (both on by default).
   - **Remote Hosts…** lists every machine and its status, with controls to edit, set up SSH keys, connect or disconnect, reorder, remove, or add a host.
   - **Keyboard shortcuts…** lists every shortcut.
@@ -36,7 +37,9 @@ An unofficial [Rex](https://www.superlogical.com/rex) client for the COSMIC desk
 - **Passphrase keys:** the key sheet notices a key the SSH agent doesn't hold, which connections can't use, and offers `ssh-add` in a terminal.
 - **Local echo** draws typing before the server confirms it, underlined until it does.
 - **Minimum contrast,** as in Ghostty: Improve text contrast on the Terminal page moves text that is too close to its background toward black or white until it reaches 3:1, 4.5:1 or 7:1, keeping its hue. It is saved between runs.
-- **Nerd Font icons** in prompts and status lines draw without installing anything: the app bundles Symbols Nerd Font Mono ([MIT](docs/licenses/nerd-fonts.txt), v3.4.0).
+- **Nerd Font icons** in prompts and status lines draw without installing anything: the app bundles Symbols Nerd Font Mono ([MIT](docs/licenses/nerd-fonts.txt), v3.4.0) and fits each icon cleanly inside one cell, matching Ghostty.
+- **Drawn lines and graphs.** Box drawing, block elements, Braille, Powerline separators, and kitty branch-drawing characters (used by lazygit's commit graph) are drawn as pixel-aligned vector shapes rather than font glyphs. Lines meet cleanly across cell boundaries at the font's underline thickness so lazygit, btop, and Neovim panels render sharply.
+- **Themes.** The Themes page offers separate Light Mode and Dark Mode theme card rows (previewing foreground, selection, cursor, and ANSI colors). **COSMIC** is the default for both, using COSMIC Terminal's palettes on the desktop theme's container color and following desktop theme changes. Rex's 50+ built-in themes and imported Ghostty theme files are available too. **Import…** imports a Ghostty theme file into the matching appearance, and installed Ghostty themes can be searched and imported in one click (with the theme from your Ghostty config listed first). Choosing a theme updates both app chrome and terminals via `terminal.set_theme` on owned, unclaimed, new, and reconnected panes (panes owned by another device keep that device's theme), plus local selection and cursor-text colors.
 
 ### Keys
 
@@ -107,6 +110,6 @@ Requires Rust 1.99+, Zig 0.17.1 on `PATH`, and `libxkbcommon-dev` on Pop!_OS/Ubu
     cargo run --release -- --demo      # no server needed (--stress times drawing)
     cargo run --release -- --endpoint local   # this computer's shells, for this run only
 
-The screenshots come from the demo: `cargo run --release -- --demo [--inbox | --ask | --palette | --question | --find | --copy] --bench 4 --screenshot shot.ppm`.
+The screenshots come from the demo: `cargo run --release -- --demo [--inbox | --ask | --palette | --question | --find | --copy | --glyphs | --themes] [--theme rex/rose-pine] --bench 4 --screenshot shot.ppm`.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/design](docs/design).

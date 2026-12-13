@@ -4,14 +4,16 @@ use crate::{
     activity::Settings,
     contrast::Contrast,
     grid,
+    themes::{self, Themes},
     ui::{self, Toolbar, ViewCommand},
 };
 use cosmic::{
     Element,
-    iced::{Alignment, Length},
+    iced::{Alignment, Background, Border, Color, Length},
+    theme,
     widget::{self, settings},
 };
-use rex_backend::{BoxConfig, Compatibility, Snapshot};
+use rex_backend::{BoxConfig, Compatibility, Snapshot, Swatch, Theme, ThemeSource};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
@@ -21,13 +23,14 @@ pub enum Page {
     Server,
     Hosts,
     Interface,
+    Themes,
     Terminal,
     Shortcuts,
 }
 
 impl Page {
-    pub const SETTINGS: [Self; 6] =
-        [Self::Notifications, Self::Server, Self::Interface, Self::Terminal, Self::Hosts, Self::Shortcuts];
+    pub const SETTINGS: [Self; 7] =
+        [Self::Notifications, Self::Server, Self::Interface, Self::Themes, Self::Terminal, Self::Hosts, Self::Shortcuts];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -36,6 +39,7 @@ impl Page {
             Self::Server => "Server",
             Self::Hosts => "Remote Hosts",
             Self::Interface => "Interface",
+            Self::Themes => "Themes",
             Self::Terminal => "Terminal",
             Self::Shortcuts => "Keyboard shortcuts",
         }
@@ -48,6 +52,7 @@ impl Page {
             Self::Server => "Server…",
             Self::Hosts => "Remote Hosts…",
             Self::Interface => "Interface…",
+            Self::Themes => "Themes…",
             Self::Terminal => "Terminal…",
             Self::Shortcuts => "Keyboard shortcuts…",
         }
@@ -130,6 +135,134 @@ pub fn interface<'a>(toolbar: Toolbar, vim: bool) -> Element<'a, Message> {
             .toggler(vim, Message::Vim),
     );
     page(vec![toolbar.into(), keyboard.into()])
+}
+
+/// Themes settings page with light/dark card rows, file import, and Ghostty theme search.
+pub fn themes(t: &Themes) -> Element<'_, Message> {
+    let all = t.all.as_deref().unwrap_or_default();
+    let owner = words("A pane owned by another device keeps that device's theme.");
+    let mut sections = vec![mode(t, all, false), mode(t, all, true), owner];
+    let mut import = settings::section().title("Import Theme").add(
+        settings::item::builder("Import a Ghostty theme file")
+            .description("Themes are matched to an appearance based on their background color.")
+            .control(widget::button::standard("Import…").on_press(Message::ImportTheme)),
+    );
+    if let Some(notice) = &t.notice {
+        import = import.add(words(notice.as_str()));
+    }
+    sections.push(import.into());
+    let ghostty: Vec<&Theme> = all.iter().filter(|th| th.source == ThemeSource::Ghostty).collect();
+    if !ghostty.is_empty() {
+        sections.push(ghostty_themes(t, &ghostty));
+    }
+    page(sections)
+}
+
+fn mode<'a>(t: &'a Themes, all: &'a [Theme], dark: bool) -> Element<'a, Message> {
+    let name = if dark { "Dark Mode" } else { "Light Mode" };
+    let active = t.dark() == dark;
+    let chosen = t.pair.get(dark);
+    let card = |th: &'a Theme| theme_card(&th.name, th.colors.swatch(), th.id == chosen, Message::Theme(dark, th.id.clone()));
+    let mine = |source| all.iter().filter(move |th| th.source == source && th.chrome.dark == dark).map(card).collect::<Vec<_>>();
+    let cosmic = t.cosmic.as_ref().map_or_else(|| themes::cosmic_colors(&t.system), |c| c[usize::from(dark)].clone());
+    let mut body = widget::column::with_capacity(7).spacing(8).padding([8, 0]);
+    if active && let Some(problem) = &t.problem {
+        body = body.push(widget::text::body(format!("Could not load your selected theme, using COSMIC instead: {problem}")));
+    }
+    let custom = mine(ThemeSource::Imported);
+    if !custom.is_empty() {
+        body = body.push(group("Custom", custom));
+    }
+    let default = theme_card("COSMIC", cosmic.swatch(), chosen == themes::COSMIC, Message::Theme(dark, themes::COSMIC.to_owned()));
+    body = body.push(group("Default", vec![default]));
+    let built_in = mine(ThemeSource::Rex);
+    body = body.push(if built_in.is_empty() { words("Reading themes…") } else { group("Built-in", built_in) });
+    settings::section().title(if active { format!("{name} (active)") } else { name.to_owned() }).add(body).into()
+}
+
+fn ghostty_themes<'a>(t: &'a Themes, found: &[&'a Theme]) -> Element<'a, Message> {
+    let card = |th: &&'a Theme| theme_card(&th.name, th.colors.swatch(), false, Message::ImportGhostty(th.name.clone()));
+    let mut body = widget::column::with_capacity(4).spacing(8).padding([8, 0]);
+    let yours: Vec<Element<'a, Message>> = found.iter().filter(|th| t.ghostty.contains(&th.id)).map(card).collect();
+    if !yours.is_empty() {
+        body = body.push(group("From your Ghostty config", yours));
+    }
+    let search = widget::search_input(format!("Search {} themes", found.len()), t.query.as_str())
+        .on_input(Message::ThemeQuery)
+        .on_clear(Message::ThemeQuery(String::new()));
+    body = body.push(search);
+    let query = t.query.trim().to_lowercase();
+    if !query.is_empty() {
+        let hits: Vec<Element<'a, Message>> = found.iter().filter(|th| th.name.to_lowercase().contains(&query)).take(12).map(card).collect();
+        body = body.push(if hits.is_empty() { words("No Ghostty theme has that name.") } else { group("Matches", hits) });
+    }
+    settings::section()
+        .title("Ghostty Themes")
+        .add(words("Click a theme to import and apply it to the matching appearance."))
+        .add(body)
+        .into()
+}
+
+fn group<'a>(title: &'a str, cards: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+    widget::column::with_capacity(2)
+        .spacing(6)
+        .push(widget::text::caption_heading(title))
+        .push(widget::flex_row(cards).spacing(8))
+        .into()
+}
+
+fn theme_card<'a>(name: &'a str, s: Swatch, chosen: bool, on: Message) -> Element<'a, Message> {
+    let rgb = |c: u32| {
+        let [_, r, g, b] = c.to_be_bytes();
+        Color::from_rgb8(r, g, b)
+    };
+    let fill = move |ground: Option<Color>, radius: f32| {
+        theme::Container::custom(move |t: &cosmic::Theme| widget::container::Style {
+            background: Some(Background::Color(ground.unwrap_or(Color { a: 0.35, ..t.cosmic().accent_color().into() }))),
+            border: Border { radius: radius.into(), ..Default::default() },
+            ..Default::default()
+        })
+    };
+    let text = |words: &'a str, size: u16, color: u32| widget::text(words).size(size).class(theme::Text::Color(rgb(color)));
+    let selection = widget::container(text("~/", 12, s.selection_foreground))
+        .padding([1, 4])
+        .class(fill(s.selection_background.map(rgb), 3.0));
+    let cursor = widget::container(text("_", 11, s.cursor_text))
+        .center_x(Length::Fixed(10.0))
+        .center_y(Length::Fixed(18.0))
+        .class(fill(Some(rgb(s.cursor)), 2.0));
+    let top = widget::row::with_capacity(4)
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .push(text("Aa", 18, s.foreground))
+        .push(widget::space::horizontal())
+        .push(selection)
+        .push(cursor);
+    let dot = |c: u32| widget::container(widget::space::horizontal()).width(9).height(9).class(fill(Some(rgb(c)), 4.5)).into();
+    let dots = widget::row::with_children(s.ansi.map(dot)).spacing(3);
+    let ground = rgb(s.background);
+    let face = widget::container(widget::column::with_capacity(2).spacing(10).push(top).push(dots))
+        .padding([10, 8])
+        .width(Length::Fixed(112.0))
+        .class(theme::Container::custom(move |t: &cosmic::Theme| {
+            let accent: Color = t.cosmic().accent_color().into();
+            let ink: Color = t.cosmic().on_bg_color().into();
+            let (color, width) = if chosen { (accent, 2.0) } else { (Color { a: 0.15, ..ink }, 1.0) };
+            widget::container::Style {
+                background: Some(Background::Color(ground)),
+                border: Border { color, width, radius: t.cosmic().radius_s().into() },
+                ..Default::default()
+            }
+        }));
+    let label = if chosen { widget::text::caption_heading(name) } else { widget::text::caption(name) };
+    // Keep the label outside the transparent button so it stays readable.
+    widget::column::with_capacity(2)
+        .spacing(4)
+        .align_x(Alignment::Center)
+        .width(Length::Fixed(112.0))
+        .push(widget::button::custom(face).padding(0).class(theme::Button::Transparent).on_press(on))
+        .push(ui::one_line(label.width(Length::Fill).align_x(Alignment::Center)))
+        .into()
 }
 
 pub fn notifications(s: Settings, tested: Option<&Result<(), String>>) -> Element<'_, Message> {

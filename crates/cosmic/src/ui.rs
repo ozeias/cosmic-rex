@@ -599,7 +599,7 @@ fn tab_class(active: bool) -> theme::Button {
 
 type Text<'a> = widget::Text<'a, Theme>;
 
-fn one_line(text: Text<'_>) -> Text<'_> {
+pub fn one_line(text: Text<'_>) -> Text<'_> {
     use cosmic::iced::advanced::text::{Ellipsize, EllipsizeHeightLimit, Wrapping};
     text.wrapping(Wrapping::None).ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
 }

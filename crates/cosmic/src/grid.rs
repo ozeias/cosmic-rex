@@ -5,7 +5,7 @@
 use cosmic::{
     Renderer, Theme,
     iced::{
-        Background, Border, Color, Event, Length, Point, Rectangle, Size,
+        Background, Border, Color, Event, Length, Point, Rectangle, Size, Vector,
         advanced::{
             Clipboard, Layout, Shell, Widget,
             graphics::text::{Raw, Renderer as _, cosmic_text as ct, font_system},
@@ -27,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{contrast, copy, find, keys};
+use crate::{contrast, copy, find, keys, sprite::{Seg, Shape, Sprite}};
 
 pub const PAD: f32 = 10.0;
 const HEADER: f32 = 34.0;
@@ -48,6 +48,10 @@ pub struct Metrics {
     pub cell: Size,
     /// Screen pixels per layout pixel: 1.5 on a 1440p 24-inch screen.
     pub scale: f32,
+    /// Line thickness for drawn sprites in whole screen pixels (from font underline thickness).
+    pub line: f32,
+    /// Target height for fitted single-cell Nerd Font icons.
+    pub icon: f32,
 }
 
 impl Metrics {
@@ -57,12 +61,17 @@ impl Metrics {
     pub fn measure(wanted: f32, scale: f32) -> Self {
         let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         let mut fonts = font_system().write().expect("font system");
-        let advance = advance(fonts.raw(), wanted);
-        let width = (advance * scale).round().max(1.0) / scale;
+        let face = face(fonts.raw(), wanted);
+        let width = (face.advance * scale).round().max(1.0) / scale;
+        let size = wanted * width / face.advance;
+        let grow = size / wanted;
         Self {
-            size: wanted * width / advance,
+            size,
             cell: Size::new(width, (wanted * 1.45 * scale).round().max(1.0) / scale),
             scale,
+            // Round up underline thickness (matching Ghostty, with epsilon to avoid float noise).
+            line: (face.underline * grow * scale - 1e-3).ceil().max(1.0),
+            icon: face.icon * grow,
         }
     }
 
@@ -99,21 +108,45 @@ impl Metrics {
     }
 }
 
-fn advance(fonts: &mut ct::FontSystem, size: f32) -> f32 {
+struct Face {
+    advance: f32,
+    underline: f32,
+    /// Ghostty single-cell icon height: `(2 * cap_height + line_height) / 3`.
+    icon: f32,
+}
+
+fn face(fonts: &mut ct::FontSystem, size: f32) -> Face {
+    use ct::skrifa::{
+        FontRef, MetadataProvider,
+        instance::{LocationRef, Size},
+    };
     let mut buffer = ct::Buffer::new(fonts, ct::Metrics::new(size, size * 1.3));
     buffer.set_text("M", &attrs(), ct::Shaping::Basic, None);
     buffer.shape_until_scroll(fonts, false);
-    buffer
-        .layout_runs()
-        .next()
-        .and_then(|run| run.glyphs.first().map(|g| g.w))
-        .filter(|w| *w > 0.0)
-        .unwrap_or(size * 0.6)
+    let glyph = buffer.layout_runs().next().and_then(|run| run.glyphs.first().cloned());
+    let advance = glyph.as_ref().map(|g| g.w).filter(|w| *w > 0.0).unwrap_or(size * 0.6);
+    let metrics = glyph.and_then(|g| {
+        let index = fonts.db().face(g.font_id)?.index;
+        let font = fonts.get_font(g.font_id, ct::Weight::NORMAL)?;
+        let font = FontRef::from_index(font.data(), index).ok()?;
+        Some(font.metrics(Size::unscaled(), LocationRef::default()))
+    });
+    let Some(m) = metrics.filter(|m| m.units_per_em > 0 && m.ascent > 0.0) else {
+        return Face { advance, underline: size * 0.08, icon: size * 0.85 };
+    };
+    let px = size / f32::from(m.units_per_em);
+    // Match Ghostty fallback: 75% of ascent when cap height is missing.
+    let cap = m.cap_height.filter(|c| *c > 0.0).unwrap_or(0.75 * m.ascent);
+    let height = m.ascent - m.descent + m.leading;
+    // Fallback underline: 15% of x-height (or 75% of cap height).
+    let fallback = 0.15 * m.x_height.filter(|x| *x > 0.0).unwrap_or(0.75 * cap);
+    let underline = m.underline.map(|u| u.thickness).filter(|t| *t > 0.0).unwrap_or(fallback);
+    Face { advance, underline: underline * px, icon: (2.0 * cap + height) / 3.0 * px }
 }
 
 /// Nerd Fonts' icons, which prompts and status lines use and few installed fonts have. Each is
 /// shaped as its own piece at its own column (see `on_grid`), so its width never moves the text
-/// after it.
+/// after it, and fitted to its cell (see `fit_icon`).
 static SYMBOLS: &[u8] = include_bytes!("../fonts/SymbolsNerdFontMono-Regular.ttf");
 
 const SYMBOLS_FAMILY: &str = "Symbols Nerd Font Mono";
@@ -123,6 +156,33 @@ const SYMBOLS_FAMILY: &str = "Symbols Nerd Font Mono";
 /// rather than taking whichever font fallback finds first.
 fn is_icon(text: &str) -> bool {
     text.chars().next().is_some_and(|c| matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}'))
+}
+
+/// Compute font size and centering offset to fit a bundled Nerd Font icon inside one cell.
+fn fit_icon(fonts: &mut ct::FontSystem, c: char, m: Metrics) -> Option<(f32, Vector)> {
+    use ct::skrifa::{
+        FontRef, MetadataProvider,
+        instance::{LocationRef, Size},
+    };
+    let font = FontRef::new(SYMBOLS).ok()?;
+    let glyph = font.charmap().map(c)?;
+    let b = font.glyph_metrics(Size::unscaled(), LocationRef::default()).bounds(glyph)?;
+    let em = f32::from(font.metrics(Size::unscaled(), LocationRef::default()).units_per_em);
+    let (w, h) = (b.x_max - b.x_min, b.y_max - b.y_min);
+    if w <= 0.0 || h <= 0.0 || em <= 0.0 {
+        return None;
+    }
+    let size = (m.cell.width / w).min(m.icon / h) * em;
+    let mut buffer = ct::Buffer::new(fonts, ct::Metrics::new(size, m.cell.height));
+    buffer.set_wrap(ct::Wrap::None);
+    buffer.set_text(&c.to_string(), &attrs().family(ct::Family::Name(SYMBOLS_FAMILY)), ct::Shaping::Advanced, None);
+    buffer.shape_until_scroll(fonts, false);
+    let run = buffer.layout_runs().next()?;
+    let g = run.glyphs.first()?;
+    let k = size / em;
+    let left = g.x + size * g.x_offset + b.x_min * k;
+    let top = run.line_y + g.y - size * g.y_offset - b.y_max * k;
+    Some((size, Vector::new((m.cell.width - w * k) / 2.0 - left, (m.cell.height - h * k) / 2.0 - top)))
 }
 
 /// Makes the bundled fonts available to shaping. Once, before anything is measured.
@@ -170,11 +230,22 @@ fn attrs() -> ct::Attrs<'static> {
 
 struct Row {
     hash: u64,
-    segments: Segments,
+    shaped: Shaped,
 }
 
-/// Shaped text and the column each piece starts at.
-type Segments = Arc<[(usize, Arc<ct::Buffer>)]>;
+struct Piece {
+    x: usize,
+    nudge: Vector,
+    buffer: Arc<ct::Buffer>,
+}
+
+#[derive(Clone)]
+struct Shaped {
+    pieces: Arc<[Piece]>,
+    sprites: Arc<[(usize, char, u32, bool)]>,
+}
+
+type SpriteKey = (char, u32, u32, u32);
 
 /// Base size and scale, grid columns and rows, pane width and height.
 type FitKey = (u32, u16, u16, u32, u32);
@@ -190,6 +261,17 @@ pub struct Cache {
     fits: RefCell<HashMap<FitKey, Metrics>>,
     /// The minimum contrast ratio text is drawn at; 1 draws colours as sent.
     contrast: std::cell::Cell<f32>,
+    sprites: RefCell<HashMap<SpriteKey, Arc<[Shape]>>>,
+    marks: std::cell::Cell<Marks>,
+}
+
+/// Optional theme overrides for selection and solid block cursor text (`0xRRGGBB`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Marks {
+    pub selection: Option<u32>,
+    pub selection_text: Option<u32>,
+    /// Enables a solid block cursor using this foreground color.
+    pub cursor_text: Option<u32>,
 }
 
 impl Cache {
@@ -198,11 +280,26 @@ impl Cache {
         self.contrast.set(ratio);
     }
 
+    pub fn set_marks(&self, marks: Marks) {
+        self.marks.set(marks);
+    }
+
     /// Clear cached shaped text and metrics (call after changing the font).
     pub fn reset(&self) {
         self.panes.borrow_mut().clear();
         self.guesses.borrow_mut().clear();
         self.fits.borrow_mut().clear();
+        self.sprites.borrow_mut().clear();
+    }
+
+    fn sprite(&self, c: char, w: f32, h: f32, line: f32) -> Arc<[Shape]> {
+        let mut sprites = self.sprites.borrow_mut();
+        if sprites.len() > 4096 {
+            sprites.clear();
+        }
+        let key = (c, w as u32, h as u32, line as u32);
+        let make = || Sprite::of(c).map_or_else(Vec::new, |s| s.shapes(w, h, line)).into();
+        sprites.entry(key).or_insert_with(make).clone()
     }
 
     pub fn retain(&self, keep: impl Fn(&str) -> bool) {
@@ -237,43 +334,42 @@ impl Cache {
         buffer
     }
 
-    /// Shape visible rows, using `on_accent` text over the selected search match or copy cursor.
-    fn rows(&self, block: &str, frame: &Frame, m: Metrics, on_accent: u32, cursor: Option<(usize, usize, usize)>) -> Vec<Segments> {
+    /// Shape visible rows with optional text color overrides (cursor, active search match, selection).
+    fn rows(&self, block: &str, frame: &Frame, m: Metrics, on_accent: u32, cursor: Option<(usize, usize, usize, u32)>) -> Vec<Shaped> {
         let mut panes = self.panes.borrow_mut();
         let rows = panes.entry(block.to_owned()).or_default();
         rows.truncate(frame.row_count());
         let mut fonts = None;
         let contrast = self.contrast.get().max(1.0);
+        let selection = self.marks.get().selection_text;
         for i in 0..frame.row_count() {
-            let ink = match cursor {
-                Some((y, a, b)) if y == i => Some((a, b, on_accent)),
-                _ => frame.search_row(i).iter().find(|piece| piece.2).map(|&(a, b, _)| (a, b, on_accent)),
-            };
+            let ink = [
+                cursor.filter(|c| c.0 == i).map(|(_, a, b, c)| (a, b, c)),
+                frame.search_row(i).iter().find(|piece| piece.2).map(|&(a, b, _)| (a, b, on_accent)),
+                selection.and_then(|c| frame.selection(i).map(|(a, b)| (a, b, c))),
+            ];
             let hash = row_hash(frame, i, m, contrast, ink);
             if rows.get(i).is_some_and(|row| row.hash == hash) {
                 continue;
             }
             let fonts = fonts.get_or_insert_with(|| font_system().write().expect("font system"));
-            let row = Row {
-                hash,
-                segments: shape(fonts.raw(), frame, i, m, contrast, ink),
-            };
+            let row = Row { hash, shaped: shape(fonts.raw(), frame, i, m, contrast, ink) };
             self.shaped.set(self.shaped.get() + 1);
             match rows.get_mut(i) {
                 Some(old) => *old = row,
                 None => rows.push(row),
             }
         }
-        rows.iter().map(|row| row.segments.clone()).collect()
+        rows.iter().map(|row| row.shaped.clone()).collect()
     }
 }
 
-/// Column span `a..=b` drawn in a single foreground color for the selected search match.
-type Ink = Option<(usize, usize, u32)>;
+/// Priority-ordered foreground overrides `[cursor, active_search, selection]` for columns `a..=b`.
+type Ink = [Option<(usize, usize, u32)>; 3];
 
 fn row_hash(frame: &Frame, y: usize, m: Metrics, contrast: f32, ink: Ink) -> u64 {
     let mut h = DefaultHasher::new();
-    m.size.to_bits().hash(&mut h);
+    (m.size.to_bits(), m.scale.to_bits(), m.cell.height.to_bits()).hash(&mut h);
     contrast.to_bits().hash(&mut h);
     ink.hash(&mut h);
     for c in frame.row(y) {
@@ -298,28 +394,38 @@ fn on_grid(text: &str) -> bool {
     }
 }
 
-fn shape(fonts: &mut ct::FontSystem, frame: &Frame, y: usize, m: Metrics, contrast: f32, ink: Ink) -> Segments {
+fn shape(fonts: &mut ct::FontSystem, frame: &Frame, y: usize, m: Metrics, contrast: f32, ink: Ink) -> Shaped {
     type Style = (u32, bool, bool, bool, bool);
     let end = frame
         .row(y)
         .rposition(|c| !c.text().is_empty() && c.text() != " ")
         .map_or(0, |i| i + 1);
     let mut pieces: Vec<(usize, Vec<(Style, String)>)> = Vec::new();
+    let mut sprites = Vec::new();
     let mut open = false;
     // Neighbouring cells mostly share colours, so the last answer is usually the next one.
     let mut last: Option<((u32, u32), u32)> = None;
     for (x, c) in frame.row(y).take(end).enumerate().filter(|(_, c)| !c.is_spacer()) {
-        let fg = match last {
-            _ if ink.is_some_and(|(a, b, _)| (a..=b).contains(&x)) => ink.map_or(c.fg(), |i| i.2),
+        let inked = ink.iter().flatten().find(|(a, b, _)| (*a..=*b).contains(&x)).map(|i| i.2);
+        let fg = match (inked, last) {
+            (Some(fg), _) => fg,
             _ if contrast <= 1.0 => c.fg(),
-            Some((pair, fg)) if pair == (c.fg(), c.bg()) => fg,
+            (_, Some((pair, fg))) if pair == (c.fg(), c.bg()) => fg,
             _ => {
                 let fg = contrast::adjust(c.fg(), c.bg(), contrast);
                 last = Some(((c.fg(), c.bg()), fg));
                 fg
             }
         };
-        let text = if c.text().is_empty() { " " } else { c.text() };
+        let mut text = if c.text().is_empty() { " " } else { c.text() };
+        let mut chars = text.chars();
+        if let (Some(glyph), None) = (chars.next(), chars.next())
+            && Sprite::of(glyph).is_some()
+        {
+            // Drawn as vector sprites instead of font glyphs, leaving a space placeholder.
+            sprites.push((x, glyph, fg, c.faint()));
+            text = " ";
+        }
         let style = (fg, c.bold(), c.italic(), c.faint(), is_icon(text));
         let joins = on_grid(text);
         if !(open && joins) {
@@ -332,9 +438,22 @@ fn shape(fonts: &mut ct::FontSystem, frame: &Frame, y: usize, m: Metrics, contra
             _ => spans.push((style, text.to_owned())),
         }
     }
-    pieces
+    let pieces = pieces
         .into_iter()
         .map(|(x, spans)| {
+            let icon = match spans.as_slice() {
+                [((fg, _, _, faint, true), text)] => text.chars().next().and_then(|c| fit_icon(fonts, c, m)).map(|fit| (fit, *fg, *faint, text)),
+                _ => None,
+            };
+            if let Some(((size, nudge), fg, faint, text)) = icon {
+                let mut buffer = ct::Buffer::new(fonts, ct::Metrics::new(size, m.cell.height));
+                buffer.set_wrap(ct::Wrap::None);
+                let (r, g, b) = bytes(fg);
+                let a = attrs().family(ct::Family::Name(SYMBOLS_FAMILY)).color(ct::Color::rgba(r, g, b, if faint { 150 } else { 255 }));
+                buffer.set_text(text, &a, ct::Shaping::Advanced, None);
+                buffer.shape_until_scroll(fonts, false);
+                return Piece { x, nudge, buffer: Arc::new(buffer) };
+            }
             let mut buffer = ct::Buffer::new(fonts, ct::Metrics::new(m.size, m.cell.height));
             buffer.set_wrap(ct::Wrap::None);
             let styled = spans.iter().map(|((fg, bold, italic, faint, icon), text)| {
@@ -353,9 +472,10 @@ fn shape(fonts: &mut ct::FontSystem, frame: &Frame, y: usize, m: Metrics, contra
             });
             buffer.set_rich_text(styled, &attrs(), ct::Shaping::Advanced, None);
             buffer.shape_until_scroll(fonts, false);
-            (x, Arc::new(buffer))
+            Piece { x, nudge: Vector::ZERO, buffer: Arc::new(buffer) }
         })
-        .collect()
+        .collect();
+    Shaped { pieces, sprites: sprites.into() }
 }
 
 fn bytes(rgb: u32) -> (u8, u8, u8) {
@@ -1258,7 +1378,18 @@ impl<M> Grid<'_, M> {
             let (x, y) = (usize::from(v.cursor.0), usize::from(v.cursor.1));
             (y, x, x + usize::from(v.wide))
         });
-        let rows = self.cache.rows(&pane.block, frame, m, on_accent, copy_cursor);
+        let marks = self.cache.marks.get();
+        let guessed = pane.guess.chars().count();
+        let cursor = frame.cursor().filter(|&(_, y)| !copying && pane.live() && (first..first + visible).contains(&(y as usize)));
+        // Theme cursor_text switches the block cursor to solid fill behind the glyph.
+        let solid = cursor
+            .filter(|_| pane.focused && frame.cursor_shape() == CursorShape::Block)
+            .zip(marks.cursor_text)
+            .map(|((x, y), ink)| (y as usize, x as usize + guessed, ink));
+        let inked = copy_cursor.map(|(y, a, b)| (y, a, b, on_accent)).or(solid.map(|(y, x, ink)| (y, x, x, ink)));
+        let rows = self.cache.rows(&pane.block, frame, m, on_accent, inked);
+        // Drawn after the cursor so sprites layer like text.
+        let mut sprites = Vec::new();
         for y in (first..frame.row_count()).take(visible) {
             let row: Vec<CellRef> = frame.row(y).collect();
             let mut x = 0;
@@ -1273,7 +1404,7 @@ impl<M> Grid<'_, M> {
                 }
             }
             if let Some((a, b)) = frame.selection(y) {
-                fill(r, cell(a, y, b.saturating_sub(a) + 1), Color { a: 0.35, ..accent });
+                fill(r, cell(a, y, b.saturating_sub(a) + 1), marks.selection.map_or(Color { a: 0.35, ..accent }, color));
             }
             // Draw search highlights (tinted outline for all matches, solid accent for selected).
             for &(a, b, selected) in frame.search_row(y) {
@@ -1287,14 +1418,18 @@ impl<M> Grid<'_, M> {
                 let bounds = cell(a, y, b + 1 - a);
                 r.fill_quad(renderer::Quad { bounds, border, ..Default::default() }, Background::Color(accent));
             }
-            for (x, buffer) in rows[y].iter() {
+            if let Some((_, x, _)) = solid.filter(|c| c.0 == y) {
+                fill(r, cell(x, y, 1), color(frame.cursor_color()));
+            }
+            for piece in rows[y].pieces.iter() {
                 r.fill_raw(Raw {
-                    buffer: Arc::downgrade(buffer),
-                    position: cell(*x, y, 1).position(),
+                    buffer: Arc::downgrade(&piece.buffer),
+                    position: cell(piece.x, y, 1).position() + piece.nudge,
                     color: color(frame.fg()),
                     clip_bounds: clip,
                 });
             }
+            sprites.extend(rows[y].sprites.iter().map(|&(x, c, fg, faint)| (cell(x, y, 1), c, fg, faint)));
             for (x, c) in row.iter().enumerate() {
                 let b = cell(x, y, 1);
                 let line = |dy: f32| Rectangle { y: b.y + dy, height: 1.0, ..b };
@@ -1317,12 +1452,7 @@ impl<M> Grid<'_, M> {
                 .collect();
             draw_shine(r, &spans, shine.started.elapsed(), clip, m.cell.width);
         }
-        if !copying
-            && pane.live()
-            && let Some((x, y)) = frame.cursor()
-            && (first..first + visible).contains(&(y as usize))
-        {
-            let guessed = pane.guess.chars().count();
+        if let Some((x, y)) = cursor {
             if guessed > 0 {
                 // Underlined until the server confirms it.
                 let span = cell(x as usize, y as usize, guessed);
@@ -1353,11 +1483,13 @@ impl<M> Grid<'_, M> {
                     CursorShape::Underline => {
                         fill(r, Rectangle { y: b.y + b.height - 2.0, height: 2.0, ..b }, c)
                     }
+                    _ if solid.is_some() => {}
                     // Translucent, so the glyph below stays readable without a second text pass.
                     _ => fill(r, b, Color { a: 0.6, ..c }),
                 }
             }
         }
+        self.draw_sprites(r, &sprites, rect, m);
         // A pane being closed only dims: its program has ended, and words would flash.
         let closing = self.tab.closing || self.tab.closing_panes.contains(&pane.block);
         if closing {
@@ -1399,6 +1531,62 @@ impl<M> Grid<'_, M> {
             );
         }
         outline(r);
+    }
+}
+
+impl<M> Grid<'_, M> {
+    /// Draw cached cell sprites (quads for rects/circles, batched canvas geometry for paths).
+    fn draw_sprites(&self, r: &mut Renderer, sprites: &[(Rectangle, char, u32, bool)], body: Rectangle, m: Metrics) {
+        use cosmic::iced::{advanced::graphics::geometry::Renderer as _, widget::canvas};
+        let s = m.scale;
+        let (w, h) = ((m.cell.width * s).round(), (m.cell.height * s).round());
+        let mut geometry: Option<canvas::Frame> = None;
+        for &(b, c, fg, faint) in sprites {
+            let ink = Color { a: if faint { 150.0 / 255.0 } else { 1.0 }, ..color(fg) };
+            let at = |p: [f32; 2]| Point::new(b.x - body.x + p[0] / s, b.y - body.y + p[1] / s);
+            let path = |segs: &[Seg]| {
+                canvas::Path::new(|p| {
+                    for seg in segs {
+                        match *seg {
+                            Seg::Move(to) => p.move_to(at(to)),
+                            Seg::Line(to) => p.line_to(at(to)),
+                            Seg::Cubic(a, c, to) => p.bezier_curve_to(at(a), at(c), at(to)),
+                            Seg::Close => p.close(),
+                        }
+                    }
+                })
+            };
+            for shape in self.cache.sprite(c, w, h, m.line).iter() {
+                match shape {
+                    Shape::Rect([x0, y0, x1, y1], a) => {
+                        let bounds = Rectangle { x: b.x + x0 / s, y: b.y + y0 / s, width: (x1 - x0) / s, height: (y1 - y0) / s };
+                        r.fill_quad(renderer::Quad { bounds, ..Default::default() }, Background::Color(Color { a: ink.a * a, ..ink }));
+                    }
+                    Shape::Circle { center, radius, ring } => {
+                        let (x, y, radius) = (b.x + center[0] / s, b.y + center[1] / s, radius / s);
+                        let bounds = Rectangle { x: x - radius, y: y - radius, width: 2.0 * radius, height: 2.0 * radius };
+                        let (ground, border) = match *ring {
+                            0.0 => (ink, Border { radius: radius.into(), ..Default::default() }),
+                            ring => (Color::TRANSPARENT, Border { color: ink, width: ring / s, radius: radius.into() }),
+                        };
+                        r.fill_quad(renderer::Quad { bounds, border, ..Default::default() }, Background::Color(ground));
+                    }
+                    Shape::Fill(segs) => {
+                        let frame = geometry.get_or_insert_with(|| canvas::Frame::new(&*r, body.size()));
+                        frame.fill(&path(segs), ink);
+                    }
+                    Shape::Stroke { path: segs, width, round } => {
+                        let cap = if *round { canvas::LineCap::Round } else { canvas::LineCap::Butt };
+                        let stroke = canvas::Stroke::default().with_color(ink).with_width(width / s).with_line_cap(cap);
+                        let frame = geometry.get_or_insert_with(|| canvas::Frame::new(&*r, body.size()));
+                        frame.stroke(&path(segs), stroke);
+                    }
+                }
+            }
+        }
+        if let Some(frame) = geometry {
+            r.with_translation(Vector::new(body.x, body.y), |r| r.draw_geometry(frame.into_geometry()));
+        }
     }
 }
 
@@ -1855,7 +2043,7 @@ mod tests {
         let pane = panes[0].clone();
         let frame = pane.frame.clone().unwrap();
         let cache = Cache::default();
-        let m = Metrics { size: 14.0, cell: Size::new(8.0, 18.0), scale: 1.0 };
+        let m = Metrics { size: 14.0, cell: Size::new(8.0, 18.0), scale: 1.0, line: 1.0, icon: 12.0 };
         let grid = Grid::new(panes, Identity { monogram: "AB".into(), tint: Color::BLACK }, Tab { keyboard: true, closing: false, closing_panes: Vec::new(), panes: 2, last: false }, &cache, m, |a| a);
         let rect = Rectangle { x: 100.0, y: 50.0, width: 800.0, height: 600.0 };
         let origin = Point::new(rect.x + PAD, rect.y + HEADER + PAD);
@@ -1899,7 +2087,7 @@ mod tests {
     }
 
     #[test]
-    fn nerd_font_icons_come_from_the_bundled_font_within_two_cells() {
+    fn nerd_font_icons_come_from_the_bundled_font_and_fit_their_cell() {
         load_fonts();
         let m = Metrics::measure(14.0, 1.0);
         let mut fonts = font_system().write().unwrap();
@@ -1920,19 +2108,87 @@ mod tests {
                 face.families
             );
             assert!(glyph.glyph_id != 0, "{icon:?} has a glyph, not a box");
-            // An em wide: drawn at its own column, it spills into the space that follows it in
-            // prompts and status lines, and never moves the text after it.
-            assert!(run.line_w <= 2.0 * m.cell.width + 0.5, "{icon:?}: {} vs {}", run.line_w, m.cell.width);
+            // Fitted as Ghostty fits icons: in the middle of one cell, no taller than `m.icon`.
+            let c = icon.chars().next().unwrap();
+            let (size, nudge) = fit_icon(fonts, c, m).expect("fits");
+            use ct::skrifa::{FontRef, MetadataProvider, instance::{LocationRef, Size}};
+            let font = FontRef::new(SYMBOLS).unwrap();
+            let bounds = font.glyph_metrics(Size::unscaled(), LocationRef::default()).bounds(font.charmap().map(c).unwrap()).unwrap();
+            let k = size / 2048.0;
+            let (w, h) = ((bounds.x_max - bounds.x_min) * k, (bounds.y_max - bounds.y_min) * k);
+            assert!(w <= m.cell.width + 0.01 && h <= m.icon + 0.01, "{icon:?}: {w}×{h} in {}×{}", m.cell.width, m.icon);
+            assert!((w - m.cell.width).abs() < 0.01 || (h - m.icon).abs() < 0.01, "{icon:?} as large as fits");
+            let mut fitted = ct::Buffer::new(fonts, ct::Metrics::new(size, m.cell.height));
+            fitted.set_text(icon, &icon_attrs, ct::Shaping::Advanced, None);
+            fitted.shape_until_scroll(fonts, false);
+            let run = fitted.layout_runs().next().unwrap();
+            let g = &run.glyphs[0];
+            let left = nudge.x + g.x + bounds.x_min * k;
+            let top = nudge.y + run.line_y + g.y - bounds.y_max * k;
+            assert!((left - (m.cell.width - w) / 2.0).abs() < 0.01 && (top - (m.cell.height - h) / 2.0).abs() < 0.01);
         }
+        use ct::skrifa::{FontRef, MetadataProvider};
+        let font = FontRef::new(SYMBOLS).unwrap();
+        let missing = ('\u{e000}'..='\u{f8ff}').find(|c| font.charmap().map(*c).is_none()).unwrap();
+        assert!(fit_icon(fonts, missing, m).is_none(), "not in the bundled font: drawn as it comes");
+    }
+
+    #[test]
+    fn lines_are_whole_pixels_and_icons_shorter_than_a_line() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let m = Metrics::measure(14.0, scale);
+            assert!(m.line >= 1.0 && m.line.fract() == 0.0, "{scale}: {}", m.line);
+            assert!(m.icon > m.size * 0.5 && m.icon < m.cell.height, "{scale}: {}", m.icon);
+        }
+    }
+
+    #[test]
+    fn box_lines_git_graphs_and_braille_are_drawn_as_shapes_not_text() {
+        load_fonts();
+        let demo = rex_backend::demo::Demo::glyphs();
+        let frame = demo.panes()[0].frame.clone().unwrap();
+        let m = Metrics::measure(14.0, 1.0);
+        let mut fonts = font_system().write().unwrap();
+        let mut drawn = Vec::new();
+        for y in 0..frame.row_count() {
+            let shaped = shape(fonts.raw(), &frame, y, m, 1.0, [None; 3]);
+            for piece in shaped.pieces.iter() {
+                let text: String = piece.buffer.lines.iter().map(|l| l.text().to_owned()).collect();
+                assert!(!text.chars().any(|c| Sprite::of(c).is_some()), "row {y} shapes {text:?} as text");
+            }
+            drawn.extend(shaped.sprites.iter().map(|s| s.1));
+        }
+        for c in ['╭', '─', '│', '╯', '\u{f5fb}', '\u{f604}', '\u{f5d7}', '\u{e0b0}'] {
+            assert!(drawn.contains(&c), "{c:?} drawn");
+        }
+        let frame = demo.panes()[1].frame.clone().unwrap();
+        let braille = (0..frame.row_count()).flat_map(|y| shape(fonts.raw(), &frame, y, m, 1.0, [None; 3]).sprites.to_vec());
+        assert!(braille.into_iter().any(|s| ('\u{2800}'..='\u{28ff}').contains(&s.1)));
     }
 
     #[test]
     fn changing_the_contrast_or_the_selected_match_reshapes_rows() {
         let frame = rex_backend::demo::Demo::new().panes()[0].frame.clone().unwrap();
-        let m = Metrics { size: 14.0, cell: Size::new(8.0, 18.0), scale: 1.0 };
-        assert_ne!(row_hash(&frame, 0, m, 1.0, None), row_hash(&frame, 0, m, 7.0, None));
-        assert_eq!(row_hash(&frame, 0, m, 4.5, None), row_hash(&frame, 0, m, 4.5, None));
-        assert_ne!(row_hash(&frame, 0, m, 1.0, None), row_hash(&frame, 0, m, 1.0, Some((0, 3, 0xffffff))));
+        let m = Metrics { size: 14.0, cell: Size::new(8.0, 18.0), scale: 1.0, line: 1.0, icon: 12.0 };
+        let none = [None; 3];
+        assert_ne!(row_hash(&frame, 0, m, 1.0, none), row_hash(&frame, 0, m, 7.0, none));
+        assert_eq!(row_hash(&frame, 0, m, 4.5, none), row_hash(&frame, 0, m, 4.5, none));
+        assert_ne!(row_hash(&frame, 0, m, 1.0, none), row_hash(&frame, 0, m, 1.0, [None, Some((0, 3, 0xffffff)), None]));
+    }
+
+    #[test]
+    fn a_themes_cursor_and_selection_text_colours_recolour_the_text_under_them() {
+        load_fonts();
+        let frame = rex_backend::demo::Demo::new().panes()[0].frame.clone().unwrap();
+        let m = Metrics::measure(14.0, 1.0);
+        let mut fonts = font_system().write().unwrap();
+        // Row 3 is "|abcdef|ascii|": one cell per glyph.
+        let shaped = shape(fonts.raw(), &frame, 3, m, 1.0, [Some((1, 1, 0x010203)), None, Some((0, 3, 0x0a0b0c))]);
+        let run = shaped.pieces[0].buffer.layout_runs().next().unwrap();
+        let rgb = |g: &ct::LayoutGlyph| g.color_opt.map(|c| u32::from_be_bytes([0, c.r(), c.g(), c.b()]));
+        let colors: Vec<Option<u32>> = run.glyphs.iter().take(5).map(rgb).collect();
+        assert_eq!(colors[..4], [Some(0x0a0b0c), Some(0x010203), Some(0x0a0b0c), Some(0x0a0b0c)], "the cursor's over the selection's");
+        assert_ne!(colors[4], Some(0x0a0b0c), "past the selection");
     }
 
     #[test]

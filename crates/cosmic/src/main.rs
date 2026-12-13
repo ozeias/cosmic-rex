@@ -13,7 +13,9 @@ mod pages;
 mod palette;
 mod reorder;
 mod sleep;
+mod sprite;
 mod switcher;
+mod themes;
 mod ui;
 
 use cosmic::cosmic_config::{ConfigGet as _, ConfigSet as _};
@@ -32,6 +34,7 @@ use rex_backend::{
 };
 use std::{
     hash::{Hash, Hasher},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -59,8 +62,12 @@ const ALL_FONTS_KEY: &str = "all_fonts";
 const VIM_KEY: &str = "vim_motions";
 const COPY_ON_SELECT_KEY: &str = "copy_on_selection";
 const COPY_SHINE_KEY: &str = "copy_animation";
+const THEME_LIGHT_KEY: &str = "theme_light";
+const THEME_DARK_KEY: &str = "theme_dark";
 /// Sanity bound for persisted font family names.
 const FAMILY_MAX: usize = 200;
+/// Sanity bound for persisted theme IDs.
+const THEME_ID_MAX: usize = 600;
 fn switcher_filter() -> widget::Id {
     widget::Id::new("session-filter")
 }
@@ -107,6 +114,9 @@ struct Args {
     /// With --demo: show one pane in each link and size state
     #[arg(long, requires = "demo")]
     links: bool,
+    /// With --demo: show lazygit- and btop-like screens (box lines, git graph, icons, Braille)
+    #[arg(long, requires = "demo")]
+    glyphs: bool,
     /// Exit after this many seconds (with --stress, print draw statistics)
     #[arg(long)]
     bench: Option<u64>,
@@ -128,6 +138,12 @@ struct Args {
     /// With --demo: show a pane in copy mode with a selection and copy animation
     #[arg(long, requires = "demo")]
     copy: bool,
+    /// With --demo: apply a theme by ID (for example rex/rose-pine)
+    #[arg(long, requires = "demo")]
+    theme: Option<String>,
+    /// With --demo: open the Themes page
+    #[arg(long, requires = "demo")]
+    themes: bool,
     /// Start with the inbox open
     #[arg(long)]
     inbox: bool,
@@ -137,6 +153,16 @@ struct Args {
     /// With --bench: save this window (only) as a PPM image before exiting
     #[arg(long, requires = "bench")]
     screenshot: Option<std::path::PathBuf>,
+}
+
+/// Open the desktop file chooser for a Ghostty theme file (returns `None` if cancelled).
+async fn theme_file() -> Result<Option<std::path::PathBuf>, String> {
+    use cosmic::dialog::file_chooser::{Error, open::Dialog};
+    match Dialog::new().title("Import a Ghostty theme").open_file().await {
+        Ok(file) => file.url().to_file_path().map(Some).map_err(|()| "Only a file on this computer can be imported".to_owned()),
+        Err(Error::Cancelled) => Ok(None),
+        Err(error) => Err(format!("The file chooser couldn't open: {error}")),
+    }
 }
 
 fn size_allowed(size: f32) -> bool {
@@ -205,6 +231,12 @@ enum Message {
     Vim(bool),
     CopyOnSelect(bool),
     CopyShine(bool),
+    Theme(bool, String),
+    ThemesRead(Arc<[rex_backend::Theme]>),
+    ThemeQuery(String),
+    ImportTheme,
+    ThemeFile(Result<Option<std::path::PathBuf>, String>),
+    ImportGhostty(String),
     /// Finish leaving copy mode after the copy animation completes.
     CopyEnd(FindKey, u64),
     Notifications(activity::Settings),
@@ -449,6 +481,7 @@ struct App {
     shine: Option<(String, grid::Shine)>,
     copy_on_select: bool,
     copy_shine: bool,
+    themes: themes::Themes,
     started: Instant,
 }
 
@@ -965,8 +998,7 @@ impl App {
             Shortcut::PaneMenu => return self.update(Message::TogglePalette),
             Shortcut::Settings => {
                 self.switcher = None;
-                self.show_page(pages::Page::Terminal);
-                return Task::none();
+                return self.show_page(pages::Page::Terminal);
             }
             // Above layout has no sidebar.
             Shortcut::Sidebar => {
@@ -1339,12 +1371,58 @@ impl App {
         self.fonts = std::iter::once(format!("Default ({})", self.default_font)).chain(grid::families(self.all_fonts)).collect();
     }
 
-    fn show_page(&mut self, page: pages::Page) {
+    fn show_page(&mut self, page: pages::Page) -> Task<Message> {
         let open = self.core.window.show_context && self.page == page;
         self.page = page;
         self.core.window.show_context = !open;
-        if page == pages::Page::Terminal && !open {
-            self.list_fonts();
+        match page {
+            _ if open => {}
+            pages::Page::Terminal => self.list_fonts(),
+            pages::Page::Themes => {
+                let colors = |t: cosmic::Theme| themes::cosmic_colors(t.cosmic());
+                self.themes.cosmic = Some([colors(cosmic::theme::system_light()), colors(cosmic::theme::system_dark())]);
+                self.themes.ghostty = rex_backend::ghostty_choice();
+                return self.read_themes();
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    fn read_themes(&self) -> Task<Message> {
+        let read = rex_backend::Library::from_env().read_all();
+        Task::perform(read, |all| cosmic::Action::App(Message::ThemesRead(all.into())))
+    }
+
+    /// Resolve and apply the active theme across the app, terminals, and grid marks.
+    fn show_theme(&mut self) -> Task<Message> {
+        let custom = self.themes.look.theme.is_some();
+        self.themes.resolve();
+        let look = &self.themes.look;
+        self.cache.set_marks(look.marks());
+        if let Some(demo) = &mut self.demo {
+            demo.set_theme(Some(&look.colors));
+        }
+        self.boxes.set_theme(Some(look.colors.clone()));
+        // Skip resetting theme if COSMIC's system theme is already active.
+        if look.theme.is_none() && !custom {
+            return Task::none();
+        }
+        cosmic::command::set_theme(look.app_theme(&self.themes.system))
+    }
+
+    fn imported(&mut self, id: Result<String, String>) -> Task<Message> {
+        match id.and_then(|id| rex_backend::Library::from_env().load(&id)) {
+            Err(error) => {
+                self.themes.notice = Some(error);
+                Task::none()
+            }
+            Ok(theme) => {
+                let mode = if theme.chrome.dark { "Dark" } else { "Light" };
+                self.themes.notice = Some(format!("“{}” is in {mode} Mode now.", theme.name));
+                let read = self.read_themes();
+                Task::batch([self.update(Message::Theme(theme.chrome.dark, theme.id)), read])
+            }
         }
     }
 
@@ -1397,6 +1475,14 @@ impl Application for App {
         &mut self.core
     }
 
+    fn system_theme_update(&mut self, _keys: &[&'static str], new: &cosmic::cosmic_theme::Theme) -> Task<Message> {
+        self.themes.system = Arc::new(new.clone());
+        if let Some(cards) = &mut self.themes.cosmic {
+            cards[usize::from(new.is_dark)] = themes::cosmic_colors(new);
+        }
+        self.show_theme()
+    }
+
     fn init(core: Core, args: Args) -> (Self, Task<Message>) {
         let mut problem = None;
         let (mut boxes, now) = if args.demo {
@@ -1427,6 +1513,18 @@ impl Application for App {
         let last = settings
             .as_ref()
             .and_then(|s| cosmic::cosmic_config::ConfigGet::get::<(String, String)>(s, LAST_SESSION_KEY).ok());
+        let theme = |key: &str| {
+            let saved = settings.as_ref().and_then(|s| s.get::<String>(key).ok());
+            saved.filter(|id| id.len() <= THEME_ID_MAX).unwrap_or_else(|| themes::COSMIC.to_owned())
+        };
+        let pair = match &args.theme {
+            Some(id) => themes::Pair { light: id.clone(), dark: id.clone() },
+            None => themes::Pair { light: theme(THEME_LIGHT_KEY), dark: theme(THEME_DARK_KEY) },
+        };
+        // libcosmic has already loaded the active desktop theme, while Core updates on changes.
+        let themes = themes::Themes::new(pair, Arc::new(cosmic::theme::active().cosmic().clone()));
+        // Set initial theme before connecting so hosts declare it on their first pane.
+        boxes.set_theme(Some(themes.look.colors.clone()));
         let first = boxes.configs().first().map(|c| c.id.clone());
         let left_off = last.as_ref().and_then(|(endpoint, session)| {
             Some((boxes.iter().find(|c| &c.endpoint == endpoint)?.id.clone(), session.clone()))
@@ -1491,7 +1589,11 @@ impl Application for App {
             notified: std::collections::HashSet::new(),
             tested: None,
             focus: core.main_window_id().into_iter().collect(),
-            demo: args.demo.then(|| if args.links { Demo::links() } else { Demo::new() }),
+            demo: args.demo.then(|| match () {
+                _ if args.links => Demo::links(),
+                _ if args.glyphs => Demo::glyphs(),
+                _ => Demo::new(),
+            }),
             nav: nav_bar::Model::default(),
             boxes,
             now,
@@ -1521,17 +1623,28 @@ impl Application for App {
             shine: None,
             copy_on_select,
             copy_shine,
+            themes,
             started: Instant::now(),
             core,
             args,
         };
         app.apply_font();
+        app.cache.set_marks(app.themes.look.marks());
+        if let Some(demo) = &mut app.demo {
+            demo.set_theme(Some(&app.themes.look.colors));
+        }
         app.core.window.context_is_overlay = false;
         app.core.window.show_context = app.args.inbox;
         if app.args.quiet && !app.args.demo {
             app.core.nav_bar_set_toggled(false);
         }
         let mut task = app.refresh();
+        if app.themes.look.theme.is_some() {
+            task = Task::batch([task, cosmic::command::set_theme(app.themes.look.app_theme(&app.themes.system))]);
+        }
+        if app.args.themes {
+            task = Task::batch([task, app.show_page(pages::Page::Themes)]);
+        }
         if let Some(id) = app.core.main_window_id() {
             task = Task::batch([task, cosmic::iced::window::scale_factor(id).map(|f| cosmic::Action::App(Message::Scale(f)))]);
         }
@@ -1681,6 +1794,7 @@ impl Application for App {
             }
             Page::Hosts => pages::hosts(self.rows()),
             Page::Interface => pages::interface(self.toolbar, self.vim),
+            Page::Themes => pages::themes(&self.themes),
             Page::Notifications => pages::notifications(self.notifications, self.tested.as_ref()),
             Page::Terminal => pages::terminal(pages::TerminalPage {
                 fonts: &self.fonts,
@@ -2224,7 +2338,7 @@ impl Application for App {
             }
             Message::View(ui::ViewCommand::Page(page)) => {
                 self.switcher = None;
-                self.show_page(page);
+                return self.show_page(page);
             }
             Message::View(command) => {
                 let size = match command {
@@ -2407,7 +2521,7 @@ impl Application for App {
                 }
                 return self.show_box(&id);
             }
-            Message::ToggleInbox => self.show_page(pages::Page::Inbox),
+            Message::ToggleInbox => return self.show_page(pages::Page::Inbox),
             Message::ClosePage => self.core.window.show_context = false,
             Message::Font(at) => {
                 let family = if at == 0 { Some(String::new()) } else { self.fonts.get(at).cloned() };
@@ -2445,6 +2559,24 @@ impl Application for App {
                 }
                 self.save("the copy animation setting", |s| s.set(COPY_SHINE_KEY, on));
             }
+            Message::Theme(dark, id) => {
+                self.themes.pair.set(dark, id);
+                let (key, id) = if dark { (THEME_DARK_KEY, &self.themes.pair.dark) } else { (THEME_LIGHT_KEY, &self.themes.pair.light) };
+                self.save("the theme", |s| s.set(key, id));
+                if dark == self.themes.dark() {
+                    return self.show_theme();
+                }
+            }
+            Message::ThemesRead(all) => self.themes.all = Some(all),
+            Message::ThemeQuery(query) => self.themes.query = query.chars().take(100).collect(),
+            Message::ImportTheme => {
+                self.themes.notice = None;
+                return Task::perform(theme_file(), |file| cosmic::Action::App(Message::ThemeFile(file)));
+            }
+            Message::ThemeFile(Ok(None)) => {}
+            Message::ThemeFile(Ok(Some(path))) => return self.imported(rex_backend::Library::from_env().import(&path)),
+            Message::ThemeFile(Err(error)) => self.themes.notice = Some(error),
+            Message::ImportGhostty(name) => return self.imported(rex_backend::Library::from_env().import_ghostty(&name)),
             // An End from an earlier copy mode is ignored by a pane in a newer one.
             Message::CopyEnd(key, epoch) => return self.send_copy(&key, epoch, CopyOp::End, None),
             Message::Notifications(new) => {

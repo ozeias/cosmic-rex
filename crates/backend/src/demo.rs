@@ -63,6 +63,84 @@ const STYLES: &str = "\x1b[1mbold\x1b[0m \x1b[3mitalic\x1b[0m \x1b[4munderline\x
     ┌──────┬──────┐\r\n│ box  │ draw │\r\n└──────┴──────┘\r\n\
     => != -> :: |> fi fl\r\n$ ";
 
+/// Visible character count, ignoring ANSI escape sequences.
+fn shown(text: &str) -> usize {
+    let mut escape = false;
+    text.chars()
+        .filter(|&c| {
+            let counts = !escape && c != '\x1b';
+            escape = if escape { !c.is_ascii_alphabetic() } else { c == '\x1b' };
+            counts
+        })
+        .count()
+}
+
+/// Render a bordered panel of `inner` visible columns using box characters from `kit`.
+fn panel(out: &mut String, tint: &str, kit: [char; 6], title: &str, rows: &[String], inner: usize) {
+    let [tl, across, tr, down, bl, br] = kit;
+    let line = |n: usize| across.to_string().repeat(n);
+    out.push_str(&format!("{tint}{tl}{across}{title}{tint}{}{tr}\x1b[0m\r\n", line(inner - 1 - shown(title))));
+    for row in rows {
+        let pad = " ".repeat(inner.saturating_sub(shown(row)));
+        out.push_str(&format!("{tint}{down}\x1b[0m{row}{pad}{tint}{down}\x1b[0m\r\n"));
+    }
+    out.push_str(&format!("{tint}{bl}{}{br}\x1b[0m\r\n", line(inner)));
+}
+
+const ROUND: [char; 6] = ['╭', '─', '╮', '│', '╰', '╯'];
+
+/// Sample lazygit-like pane with rounded borders, kitty branch glyphs, Nerd Font icons, and Powerline.
+fn lazygit() -> String {
+    let (blue, green, orange, magenta, yellow, red, off) =
+        ("\x1b[34m", "\x1b[32m", "\x1b[38;5;208m", "\x1b[35m", "\x1b[33m", "\x1b[31m", "\x1b[0m");
+    let mut out = String::new();
+    panel(&mut out, blue, ROUND, "[1]─Status", &[format!(" {green}✓{off} cosmic-rex → main")], 56);
+    let file = |icon: &str, tint: &str, name: &str| format!(" {red}??{off} {tint}{icon}{off} {name}");
+    let files = [
+        file("\u{e5ff}", "\x1b[90m", "screenshots"),
+        file("\u{f48a}", blue, "TODO.md"),
+        file("\u{f1c5}", "\x1b[36m", "lazygit.png"),
+        file("\u{e7a8}", orange, "sprite.rs"),
+    ];
+    panel(&mut out, orange, ROUND, "[2]─Files", &files, 56);
+    // Lane 0 is main, and a side branch on lane 2 merges into the second commit.
+    let graph = [
+        ("\u{f5f7}  ", "8728150", "Add copy mode and copy on select"),
+        ("\u{f604}\u{f5d0}\u{f5d7}", "8aebeba", "Merge branch 'find'"),
+        ("\u{f5d1} \u{f5fb}", "1f54952", "Add local find bar"),
+        ("\u{f5d1} \u{f5fb}", "f5bdcbc", "Add scrollback search"),
+        ("\u{f605}\u{f5d0}\u{f5d9}", "7ecfc92", "Add command palette"),
+        ("\u{f5fb}  ", "4e01211", "Add tab activity indicators"),
+        ("\u{f5f9}  ", "15976dc", "Add settings pages"),
+    ];
+    let commits: Vec<String> =
+        graph.iter().map(|(lanes, hash, words)| format!(" {yellow}{hash}{off} {magenta}{lanes}{off} {words}")).collect();
+    panel(&mut out, blue, ROUND, "[4]─Commits", &commits, 56);
+    out.push_str("\x1b[44;97m  ~/cosmic-rex \x1b[34;42m\u{e0b0}\x1b[30;42m \u{e0a0} main \x1b[0;32m\u{e0b0}\x1b[0m ");
+    out.push_str("\u{e0b6}\x1b[45;97m 14:02 \x1b[0;35m\u{e0b4}\x1b[0m \u{e0b1} \u{e0b5}\r\n");
+    out
+}
+
+/// Sample btop-like pane with Braille graphs, block bars, shades, and box-drawing styles.
+fn btop() -> String {
+    let (green, yellow, red, cyan, off) = ("\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[36m", "\x1b[0m");
+    let mut out = String::new();
+    let cpu = [
+        format!(" {green}⡀⣀⣠⣤⣴⣶⣾⣿⣷⣶⣦⣤⣄⣀⡀⢀⣀⣤⣶⣿⣿⣷⣦⣄⣀⡀⢀⣀⣠⣤⣶⣾{off}"),
+        format!(" {yellow}⣿⣿⣷⣶⣦⣄⣀⡀  ⢀⣀⣠⣴⣾⣿⣿⣿⣷⣦⣄⡀ ⢀⣠⣴⣾⣿⣿⣿⣷⣦{off}"),
+    ];
+    panel(&mut out, cyan, ['┏', '━', '┓', '┃', '┗', '┛'], "━ cpu ", &cpu, 36);
+    let mem = [
+        format!(" Used  {red}█████████████▋      {off}▏ 68%"),
+        format!(" Cache {yellow}██████▎             {off}▏ 31%"),
+    ];
+    panel(&mut out, "", ['╔', '═', '╗', '║', '╚', '╝'], "═ mem ", &mem, 36);
+    out.push_str(&format!(" {green}▁▂▃▄▅▆▇█{off} ░▒▓█ ▖▗▘▙▚▛▜▝▞▟ ▔▕\r\n"));
+    out.push_str(" ┄┄┄┄ ┅┅┅┅ ╌╌╌╌ ╱╲╳ ┌┬┐ ╓╥╖ ┼╋╬\r\n");
+    out.push_str(" \u{f5d2}\u{f5d0}\u{f5d0}\u{f5d3} \u{f5ee}\u{f5d0}\u{f5ef} faded and nodes\r\n$ ");
+    out
+}
+
 const LIVE_THEIRS: Look =
     Look { title: "claude-code", size: Size::Elsewhere, state: AgentState::Blocked, link: PaneLink::Live };
 const LIVE_MINE: Look =
@@ -86,6 +164,15 @@ impl Demo {
         ])
     }
 
+    /// Demo layout showing lazygit- and btop-like panes for sprite rendering.
+    pub fn glyphs() -> Self {
+        let tool = |title| Look { title, size: Size::Here, state: AgentState::Idle, link: PaneLink::Live };
+        Self::of(vec![
+            source("demo:lazygit", [0.0, 0.0, 0.6, 1.0], &lazygit(), tool("lazygit")),
+            source("demo:btop", [0.6, 0.0, 0.4, 1.0], &btop(), tool("btop")),
+        ])
+    }
+
     /// Demo layout showing one pane for each link and size state.
     pub fn links() -> Self {
         let quiet = |title, link| Look { title, size: Size::Unclaimed, state: AgentState::Idle, link };
@@ -97,6 +184,13 @@ impl Demo {
             source("demo:loading", [0.4, 0.5, 0.3, 0.5], "", quiet("Shell", PaneLink::Loading)),
             source("demo:other", [0.7, 0.5, 0.3, 0.5], "", quiet("Browser", PaneLink::NotTerminal)),
         ])
+    }
+
+    pub fn set_theme(&mut self, theme: Option<&crate::Colors>) {
+        for source in &mut self.sources {
+            crate::theme::paint(&mut source.terminal, theme);
+            source.render();
+        }
     }
 
     fn of(sources: Vec<Source>) -> Self {

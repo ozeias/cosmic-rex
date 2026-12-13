@@ -183,6 +183,7 @@ pub struct Boxes {
     boxes: Vec<(BoxConfig, Option<Host>)>,
     /// Boxes whose connection stopped retrying, as last seen, by id.
     paused: HashMap<String, Snapshot>,
+    theme: Option<crate::Colors>,
 }
 
 /// Each retry of these is another refused login on the box, which can get this computer
@@ -212,12 +213,13 @@ impl Boxes {
             path: Some(path.to_owned()),
             boxes: with_this_computer(configs).into_iter().map(|c| (c, None)).collect(),
             paused: HashMap::new(),
+            theme: None,
         })
     }
 
     /// Boxes for this run only; nothing is written.
     pub fn temporary(configs: Vec<BoxConfig>) -> Self {
-        Self { path: None, boxes: configs.into_iter().map(|c| (c, None)).collect(), paused: HashMap::new() }
+        Self { path: None, boxes: configs.into_iter().map(|c| (c, None)).collect(), paused: HashMap::new(), theme: None }
     }
 
     /// Fallback containing only the local Rex server when the saved config cannot be read.
@@ -265,7 +267,7 @@ impl Boxes {
             self.paused.remove(&config.id);
         }
         if config.endpoint != old.endpoint && host.take().is_some() {
-            *host = Some(Host::connect(config.endpoint.clone(), None));
+            *host = Some(Host::connect_themed(config.endpoint.clone(), None, self.theme.as_ref()));
         }
         Ok(())
     }
@@ -310,14 +312,24 @@ impl Boxes {
         if let Some((config, host)) = self.boxes.iter_mut().find(|(c, _)| c.id == id)
             && host.is_none()
         {
-            *host = Some(Host::connect(config.endpoint.clone(), session));
+            *host = Some(Host::connect_themed(config.endpoint.clone(), session, self.theme.as_ref()));
         }
     }
     pub fn connect_on_start(&mut self) {
         for (config, host) in &mut self.boxes {
             if config.connect_on_start && host.is_none() {
-                *host = Some(Host::connect(config.endpoint.clone(), None));
+                *host = Some(Host::connect_themed(config.endpoint.clone(), None, self.theme.as_ref()));
             }
+        }
+    }
+    /// Declare terminal colors to all connected and future hosts (no-op if unchanged).
+    pub fn set_theme(&mut self, theme: Option<crate::Colors>) {
+        if self.theme == theme {
+            return;
+        }
+        self.theme = theme;
+        for host in self.boxes.iter().filter_map(|(_, h)| h.as_ref()) {
+            host.set_theme(self.theme.as_ref());
         }
     }
     /// Close cleanly, so the server drops this client at once.

@@ -18,6 +18,7 @@ mod model;
 mod predict;
 mod setup;
 mod tailnet;
+mod theme;
 
 pub use actions::{Answer, Asked, Prompt, PromptItem, PromptKind, Queued, ServerAction};
 pub use answer::{AnswerKey, Asker, Outcome, Question, Reply, Ticket, pause};
@@ -34,6 +35,7 @@ pub use setup::{
     HostKey, Problem, Started, install_program, scan_host_key, start_local_server, start_preview, start_server, trust_host_key,
 };
 pub use tailnet::{TailnetMachine, tailnet};
+pub use theme::{Chrome, Colors, Library, Source as ThemeSource, Swatch, Theme, ghostty_choice};
 pub use model::{
     Agent, AgentState, Compatibility, PaneLink, PaneView, ProgramNotice, Progress, ServerView, Session, Size, Snapshot,
     Tab, TabActivity, WaitingFor, plain,
