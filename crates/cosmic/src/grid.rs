@@ -335,6 +335,8 @@ pub struct Marks {
     pub selection_text: Option<u32>,
     /// Enables a solid block cursor using this foreground color.
     pub cursor_text: Option<u32>,
+    /// App surface color that matching-polarity pane backgrounds blend into.
+    pub surface: Option<u32>,
 }
 
 impl Cache {
@@ -402,6 +404,11 @@ impl Cache {
         buffer
     }
 
+    /// Resolve a pane's drawn background color via [`rex_backend::ground`].
+    fn ground(&self, bg: u32) -> u32 {
+        self.marks.get().surface.map_or(bg, |surface| rex_backend::ground(bg, surface))
+    }
+
     fn paint(&self, term: TermLook) -> Paint {
         let marks = self.marks.get();
         Paint { fill: term.selection_fill, text: term.selection_text, theme: (marks.selection, marks.selection_text) }
@@ -415,6 +422,7 @@ impl Cache {
         let mut fonts = None;
         let contrast = self.contrast.get().max(1.0);
         let paint = self.paint(m.term);
+        let ground = self.ground(frame.bg());
         for i in 0..frame.row_count() {
             let ink = Ink {
                 over: [
@@ -423,12 +431,12 @@ impl Cache {
                 ],
                 selection: frame.selection(i).map(|span| (span, paint)),
             };
-            let hash = row_hash(frame, i, m, contrast, ink);
+            let hash = row_hash(frame, i, m, contrast, ground, ink);
             if rows.get(i).is_some_and(|row| row.hash == hash) {
                 continue;
             }
             let fonts = fonts.get_or_insert_with(|| font_system().write().expect("font system"));
-            let row = Row { hash, shaped: shape(fonts.raw(), frame, i, m, contrast, ink) };
+            let row = Row { hash, shaped: shape(fonts.raw(), frame, i, m, contrast, ground, ink) };
             self.shaped.set(self.shaped.get() + 1);
             match rows.get_mut(i) {
                 Some(old) => *old = row,
@@ -466,12 +474,15 @@ impl Ink {
     }
 }
 
-fn row_hash(frame: &Frame, y: usize, m: Metrics, contrast: f32, ink: Ink) -> u64 {
+fn row_hash(frame: &Frame, y: usize, m: Metrics, contrast: f32, ground: u32, ink: Ink) -> u64 {
     let mut h = DefaultHasher::new();
     (m.size.to_bits(), m.scale.to_bits(), m.cell.width.to_bits(), m.cell.height.to_bits(), m.letter.to_bits()).hash(&mut h);
     (m.term.ligatures_on(), m.term.style, m.term.bold_italic).hash(&mut h);
     contrast.to_bits().hash(&mut h);
     ink.hash(&mut h);
+    if contrast > 1.0 {
+        ground.hash(&mut h);
+    }
     for c in frame.row(y) {
         c.text().hash(&mut h);
         (c.is_spacer(), c.fg(), c.bold(), c.italic(), c.faint()).hash(&mut h);
@@ -494,7 +505,9 @@ fn on_grid(text: &str) -> bool {
     }
 }
 
-fn shape(fonts: &mut ct::FontSystem, frame: &Frame, y: usize, m: Metrics, contrast: f32, ink: Ink) -> Shaped {
+/// `ground` is the drawn pane background used when computing minimum contrast.
+#[allow(clippy::too_many_arguments)]
+fn shape(fonts: &mut ct::FontSystem, frame: &Frame, y: usize, m: Metrics, contrast: f32, ground: u32, ink: Ink) -> Shaped {
     type Style = (u32, bool, bool, bool, bool);
     let end = frame
         .row(y)
@@ -507,13 +520,14 @@ fn shape(fonts: &mut ct::FontSystem, frame: &Frame, y: usize, m: Metrics, contra
     let mut last: Option<((u32, u32), u32)> = None;
     for (x, c) in frame.row(y).take(end).enumerate().filter(|(_, c)| !c.is_spacer()) {
         let inked = ink.at(x, c);
+        let bg = if c.bg() == frame.bg() { ground } else { c.bg() };
         let fg = match (inked, last) {
             (Some(fg), _) => fg,
             _ if contrast <= 1.0 => c.fg(),
-            (_, Some((pair, fg))) if pair == (c.fg(), c.bg()) => fg,
+            (_, Some((pair, fg))) if pair == (c.fg(), bg) => fg,
             _ => {
-                let fg = contrast::adjust(c.fg(), c.bg(), contrast);
-                last = Some(((c.fg(), c.bg()), fg));
+                let fg = contrast::adjust(c.fg(), bg, contrast);
+                last = Some(((c.fg(), bg), fg));
                 fg
             }
         };
@@ -1613,7 +1627,7 @@ impl<M> Grid<'_, M> {
         // One surface: the header sits on the terminal's own background.
         let (ground, ink) = pane.frame.as_ref().map_or_else(
             || (Color::from(c.primary_container_color()), Color::from(c.on_bg_color())),
-            |f| (color(f.bg()), color(f.fg())),
+            |f| (color(self.cache.ground(f.bg())), color(f.fg())),
         );
         let surface = if pane.focused { ground } else { Color { a: look.inactive_surface, ..ground } };
         rounded(r, rect, surface, radius);
@@ -2704,7 +2718,7 @@ mod tests {
         let mut fonts = font_system().write().unwrap();
         let mut drawn = Vec::new();
         for y in 0..frame.row_count() {
-            let shaped = shape(fonts.raw(), &frame, y, m, 1.0, Ink::default());
+            let shaped = shape(fonts.raw(), &frame, y, m, 1.0, frame.bg(), Ink::default());
             for piece in shaped.pieces.iter() {
                 let text: String = piece.buffer.lines.iter().map(|l| l.text().to_owned()).collect();
                 assert!(!text.chars().any(|c| Sprite::of(c).is_some()), "row {y} shapes {text:?} as text");
@@ -2715,7 +2729,7 @@ mod tests {
             assert!(drawn.contains(&c), "{c:?} drawn");
         }
         let frame = demo.panes()[1].frame.clone().unwrap();
-        let braille = (0..frame.row_count()).flat_map(|y| shape(fonts.raw(), &frame, y, m, 1.0, Ink::default()).sprites.to_vec());
+        let braille = (0..frame.row_count()).flat_map(|y| shape(fonts.raw(), &frame, y, m, 1.0, frame.bg(), Ink::default()).sprites.to_vec());
         assert!(braille.into_iter().any(|s| ('\u{2800}'..='\u{28ff}').contains(&s.1)));
     }
 
@@ -2724,16 +2738,19 @@ mod tests {
         let frame = rex_backend::demo::Demo::new().panes()[0].frame.clone().unwrap();
         let m = Metrics { size: 14.0, cell: Size::new(8.0, 18.0), scale: 1.0, line: 1.0, icon: 12.0, letter: 0.0, term: TermLook::default(), weights: None };
         let none = Ink::default();
-        assert_ne!(row_hash(&frame, 0, m, 1.0, none), row_hash(&frame, 0, m, 7.0, none));
-        assert_eq!(row_hash(&frame, 0, m, 4.5, none), row_hash(&frame, 0, m, 4.5, none));
+        assert_ne!(row_hash(&frame, 0, m, 1.0, frame.bg(), none), row_hash(&frame, 0, m, 7.0, frame.bg(), none));
+        let on = |ground, contrast| row_hash(&frame, 0, m, contrast, ground, none);
+        assert_ne!(on(0x000000, 4.5), on(0xffffff, 4.5), "kept contrast is measured against the ground drawn");
+        assert_eq!(on(0x000000, 1.0), on(0xffffff, 1.0), "and only then depends on it");
+        assert_eq!(row_hash(&frame, 0, m, 4.5, frame.bg(), none), row_hash(&frame, 0, m, 4.5, frame.bg(), none));
         let found = Ink { over: [None, Some((0, 3, 0xffffff))], selection: None };
-        assert_ne!(row_hash(&frame, 0, m, 1.0, none), row_hash(&frame, 0, m, 1.0, found));
+        assert_ne!(row_hash(&frame, 0, m, 1.0, frame.bg(), none), row_hash(&frame, 0, m, 1.0, frame.bg(), found));
         let paint = |text| Paint { fill: SelectionColor::Theme, text, theme: (None, None) };
         let selected = |text| Ink { over: [None; 2], selection: Some(((0, 3), paint(text))) };
         let (theme, cell) = (selected(SelectionColor::Theme), selected(SelectionColor::CellBackground));
-        assert_ne!(row_hash(&frame, 0, m, 1.0, theme), row_hash(&frame, 0, m, 1.0, cell));
+        assert_ne!(row_hash(&frame, 0, m, 1.0, frame.bg(), theme), row_hash(&frame, 0, m, 1.0, frame.bg(), cell));
         for term in [TermLook { ligatures: true, ..m.term }, TermLook { style: crate::look::FontStyle::Bold, ..m.term }] {
-            assert_ne!(row_hash(&frame, 0, m, 1.0, none), row_hash(&frame, 0, Metrics { term, ..m }, 1.0, none), "{term:?}");
+            assert_ne!(row_hash(&frame, 0, m, 1.0, frame.bg(), none), row_hash(&frame, 0, Metrics { term, ..m }, 1.0, frame.bg(), none), "{term:?}");
         }
     }
 
@@ -2758,7 +2775,7 @@ mod tests {
         // Row 3 is "|abcdef|ascii|": one cell per glyph.
         let paint = Paint { fill: SelectionColor::Theme, text: SelectionColor::Theme, theme: (None, Some(0x0a0b0c)) };
         let ink = Ink { over: [Some((1, 1, 0x010203)), None], selection: Some(((0, 3), paint)) };
-        let shaped = shape(fonts.raw(), &frame, 3, m, 1.0, ink);
+        let shaped = shape(fonts.raw(), &frame, 3, m, 1.0, frame.bg(), ink);
         let run = shaped.pieces[0].buffer.layout_runs().next().unwrap();
         let rgb = |g: &ct::LayoutGlyph| g.color_opt.map(|c| u32::from_be_bytes([0, c.r(), c.g(), c.b()]));
         let colors: Vec<Option<u32>> = run.glyphs.iter().take(5).map(rgb).collect();

@@ -66,6 +66,8 @@ const COPY_ON_SELECT_KEY: &str = "copy_on_selection";
 const COPY_SHINE_KEY: &str = "copy_animation";
 const THEME_LIGHT_KEY: &str = "theme_light";
 const THEME_DARK_KEY: &str = "theme_dark";
+/// Persisted once terminal colors have been declared to a Rex server.
+const THEME_DECLARED_KEY: &str = "theme_declared";
 const PANES_KEY: &str = "pane_look";
 const TERM_KEY: &str = "terminal_look";
 const TABS_KEY: &str = "tab_look";
@@ -1421,8 +1423,8 @@ impl App {
             _ if open => {}
             pages::Page::Terminal => self.list_fonts(),
             pages::Page::Themes => {
-                let colors = |t: cosmic::Theme| themes::cosmic_colors(t.cosmic());
-                self.themes.cosmic = Some([colors(cosmic::theme::system_light()), colors(cosmic::theme::system_dark())]);
+                let of = |t: cosmic::Theme| themes::Defaults::of(t.cosmic());
+                self.themes.defaults = Some([of(cosmic::theme::system_light()), of(cosmic::theme::system_dark())]);
                 self.themes.ghostty = rex_backend::ghostty_choice();
                 return self.read_themes();
             }
@@ -1445,12 +1447,20 @@ impl App {
         if let Some(demo) = &mut self.demo {
             demo.set_theme(Some(&look.colors));
         }
-        self.boxes.set_theme(Some(look.colors.clone()));
+        self.boxes.set_theme(look.declared.clone());
         // Skip resetting theme if COSMIC's system theme is already active.
         if look.theme.is_none() && !custom {
             return Task::none();
         }
         cosmic::command::set_theme(look.app_theme(&self.themes.system))
+    }
+
+    /// Persist that terminal colors were declared so Follow server resets panes going forward.
+    fn note_declared(&mut self) {
+        self.themes.declared = true;
+        self.save("the theme", |s| s.set(THEME_DECLARED_KEY, true));
+        self.themes.resolve();
+        self.boxes.set_theme(self.themes.look.declared.clone());
     }
 
     fn imported(&mut self, id: Result<String, String>) -> Task<Message> {
@@ -1531,8 +1541,8 @@ impl Application for App {
 
     fn system_theme_update(&mut self, _keys: &[&'static str], new: &cosmic::cosmic_theme::Theme) -> Task<Message> {
         self.themes.system = Arc::new(new.clone());
-        if let Some(cards) = &mut self.themes.cosmic {
-            cards[usize::from(new.is_dark)] = themes::cosmic_colors(new);
+        if let Some(cards) = &mut self.themes.defaults {
+            cards[usize::from(new.is_dark)] = themes::Defaults::of(new);
         }
         self.show_theme()
     }
@@ -1569,16 +1579,18 @@ impl Application for App {
             .and_then(|s| cosmic::cosmic_config::ConfigGet::get::<(String, String)>(s, LAST_SESSION_KEY).ok());
         let theme = |key: &str| {
             let saved = settings.as_ref().and_then(|s| s.get::<String>(key).ok());
-            saved.filter(|id| id.len() <= THEME_ID_MAX).unwrap_or_else(|| themes::COSMIC.to_owned())
+            saved.filter(|id| id.len() <= THEME_ID_MAX).unwrap_or_else(|| themes::SERVER.to_owned())
         };
         let pair = match &args.theme {
             Some(id) => themes::Pair { light: id.clone(), dark: id.clone() },
             None => themes::Pair { light: theme(THEME_LIGHT_KEY), dark: theme(THEME_DARK_KEY) },
         };
+        // Prior versions always declared colors, so treat existing installs as already declared.
+        let declared = settings.as_ref().map(|s| s.get::<bool>(THEME_DECLARED_KEY).unwrap_or(last.is_some()));
         // libcosmic has already loaded the active desktop theme, while Core updates on changes.
-        let themes = themes::Themes::new(pair, Arc::new(cosmic::theme::active().cosmic().clone()));
+        let themes = themes::Themes::new(pair, Arc::new(cosmic::theme::active().cosmic().clone()), declared.unwrap_or(false));
         // Set initial theme before connecting so hosts declare it on their first pane.
-        boxes.set_theme(Some(themes.look.colors.clone()));
+        boxes.set_theme(themes.look.declared.clone());
         let term = settings.as_ref().and_then(|s| s.get::<look::TermLook>(TERM_KEY).ok()).unwrap_or_default().normalize();
         boxes.set_cursor_style(term.cursor.shape());
         let mut panes = settings.as_ref().and_then(|s| s.get::<look::PaneLook>(PANES_KEY).ok()).unwrap_or_default().normalize();
@@ -2288,6 +2300,9 @@ impl Application for App {
                 self.now[at].1 = new;
                 if emptied && let (Some(host), Some(session)) = (self.boxes.host(&id), self.now[at].1.session.as_deref()) {
                     host.end_empty_session(session);
+                }
+                if self.now[at].1.theme_declared && !self.themes.declared {
+                    self.note_declared();
                 }
                 self.track(&id);
                 let requests = self.requests(&id);

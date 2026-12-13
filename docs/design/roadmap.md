@@ -163,7 +163,7 @@ Usability check: with the phone app, switch tabs while typing a long command her
 
 ## Later, unordered
 
-Theme editor (Rex's "New" theme) and "Use extended theme palette", removing an imported theme, smooth scrolling (needs scrollback rows from the core, which sends only visible ones), key sequence hints (once there are multi-key bindings), bold as bright colors (the palette stays inside the core), Rex's Links that open apps and Trusted links, autobalancing splits or a Balance splits command (needs draggable dividers first), Rex's highlight animation, per-box "careful" mode and multi-line paste confirmation, copy mode `f`/`t` character motions (not in the core yet, while find and copy mode are built), rebinding UI, mute and mark-unread per tab, port forwarding, file drop, floating layers.
+Theme editor (Rex's "New" theme) and "Use extended theme palette", removing an imported theme, Rex's "Keep program backgrounds" switch (OSC 11 backgrounds are drawn as the app surface on the same side, its default), smooth scrolling (needs scrollback rows from the core, which sends only visible ones), key sequence hints (once there are multi-key bindings), bold as bright colors (the palette stays inside the core), Rex's Links that open apps and Trusted links, autobalancing splits or a Balance splits command (needs draggable dividers first), Rex's highlight animation, per-box "careful" mode and multi-line paste confirmation, copy mode `f`/`t` character motions (not in the core yet, while find and copy mode are built), rebinding UI, mute and mark-unread per tab, port forwarding, file drop, floating layers.
 
 ## Checks that can end or reshape the plan
 

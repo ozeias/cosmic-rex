@@ -423,6 +423,7 @@ impl Local {
             // Local sessions close automatically with their last tab.
             no_tabs: false,
             ended: false,
+            theme_declared: false,
             tab: window.map(|w| w.id.clone()),
             panes: placed
                 .into_iter()

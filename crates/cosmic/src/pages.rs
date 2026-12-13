@@ -17,7 +17,7 @@ use cosmic::{
     theme,
     widget::{self, settings},
 };
-use rex_backend::{BoxConfig, Compatibility, Snapshot, Swatch, Theme, ThemeSource};
+use rex_backend::{BoxConfig, Colors, Compatibility, Snapshot, Swatch, Theme, ThemeSource};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
@@ -367,17 +367,29 @@ fn mode<'a>(t: &'a Themes, all: &'a [Theme], dark: bool) -> Element<'a, Message>
     let chosen = t.pair.get(dark);
     let card = |th: &'a Theme| theme_card(&th.name, th.colors.swatch(), th.id == chosen, Message::Theme(dark, th.id.clone()));
     let mine = |source| all.iter().filter(move |th| th.source == source && th.chrome.dark == dark).map(card).collect::<Vec<_>>();
-    let cosmic = t.cosmic.as_ref().map_or_else(|| themes::cosmic_colors(&t.system), |c| c[usize::from(dark)].clone());
-    let mut body = widget::column::with_capacity(7).spacing(8).padding([8, 0]);
+    let defaults = t.defaults.as_ref().map_or_else(|| themes::Defaults::of(&t.system), |d| d[usize::from(dark)].clone());
+    let mut body = widget::column::with_capacity(8).spacing(8).padding([8, 0]);
     if active && let Some(problem) = &t.problem {
-        body = body.push(widget::text::body(format!("Could not load your selected theme, using COSMIC instead: {problem}")));
+        body = body.push(widget::text::body(format!("Could not load your selected theme, using Follow server instead: {problem}")));
     }
     let custom = mine(ThemeSource::Imported);
     if !custom.is_empty() {
         body = body.push(group("Custom", custom));
     }
-    let default = theme_card("COSMIC", cosmic.swatch(), chosen == themes::COSMIC, Message::Theme(dark, themes::COSMIC.to_owned()));
-    body = body.push(group("Default", vec![default]));
+    let default = |name, colors: &Colors, id: &str| theme_card(name, colors.swatch(), chosen == id, Message::Theme(dark, id.to_owned()));
+    body = body.push(group(
+        "Default",
+        vec![
+            default("Follow server", &defaults.server, themes::SERVER),
+            default("Rex default colors", &defaults.server, themes::REX),
+            default("COSMIC", &defaults.cosmic, themes::COSMIC),
+        ],
+    ));
+    body = body.push(words(if t.declared {
+        "Follow server resets this app's panes to Rex's default colors since colors were sent previously. Panes owned by another device keep their own colors."
+    } else {
+        "Follow server sends no colors, so panes keep the server's colors."
+    }));
     let built_in = mine(ThemeSource::Rex);
     body = body.push(if built_in.is_empty() { words("Reading themes…") } else { group("Built-in", built_in) });
     settings::section().title(if active { format!("{name} (active)") } else { name.to_owned() }).add(body).into()

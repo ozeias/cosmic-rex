@@ -104,8 +104,9 @@ impl Colors {
     }
 
     pub fn swatch(&self) -> Swatch {
-        let (fg, bg, ansi) = *defaults();
-        let (foreground, background) = (self.foreground.unwrap_or(fg), self.background.unwrap_or(bg));
+        let own = Self::ghostty();
+        let foreground = self.foreground.or(own.foreground).unwrap_or(0xffffff);
+        let background = self.background.or(own.background).unwrap_or(0x000000);
         Swatch {
             background,
             foreground,
@@ -113,23 +114,34 @@ impl Colors {
             cursor_text: self.cursor_text.unwrap_or(background),
             selection_background: self.selection_background,
             selection_foreground: self.selection_foreground.unwrap_or(foreground),
-            ansi: std::array::from_fn(|i| self.ansi(i as u8).unwrap_or(ansi[i])),
+            ansi: std::array::from_fn(|i| self.ansi(i as u8).or(own.ansi(i as u8)).unwrap_or(0x808080)),
         }
+    }
+
+    /// Ghostty's default foreground, background, and 16 ANSI colors read from the linked `ghostty-vt` library.
+    pub fn ghostty() -> &'static Colors {
+        static OWN: std::sync::OnceLock<Colors> = std::sync::OnceLock::new();
+        OWN.get_or_init(|| {
+            use ghostty_vt::{Terminal, terminal::Options};
+            let terminal = Terminal::new(Options { cols: 1, rows: 1, max_scrollback: 0 }).ok();
+            let frame = terminal.as_ref().and_then(|t| rex_rune::terminal::Renderer::new().ok()?.frame(t).ok());
+            let palette = terminal.as_ref().and_then(|t| t.default_color_palette().ok());
+            let rgb = |c: ghostty_vt::style::RgbColor| u32::from_be_bytes([0, c.r, c.g, c.b]);
+            Colors {
+                background: frame.as_ref().map(|f| f.bg),
+                foreground: frame.as_ref().map(|f| f.fg),
+                palette: palette.map_or_else(Vec::new, |p| (0..16).map(|i| (i, rgb(p.0[usize::from(i)]))).collect()),
+                ..Colors::default()
+            }
+        })
     }
 }
 
-/// Default Ghostty foreground, background, and 8 normal ANSI colors.
-fn defaults() -> &'static (u32, u32, [u32; 8]) {
-    static DEFAULTS: std::sync::OnceLock<(u32, u32, [u32; 8])> = std::sync::OnceLock::new();
-    DEFAULTS.get_or_init(|| {
-        use ghostty_vt::{Terminal, terminal::Options};
-        let terminal = Terminal::new(Options { cols: 1, rows: 1, max_scrollback: 0 }).ok();
-        let frame = terminal.as_ref().and_then(|t| rex_rune::terminal::Renderer::new().ok()?.frame(t).ok());
-        let palette = terminal.as_ref().and_then(|t| t.default_color_palette().ok());
-        let rgb = |c: ghostty_vt::style::RgbColor| u32::from_be_bytes([0, c.r, c.g, c.b]);
-        let ansi = std::array::from_fn(|i| palette.as_ref().map_or(0x808080, |p| rgb(p.0[i])));
-        frame.map_or((0xffffff, 0x000000, ansi), |f| (f.fg, f.bg, ansi))
-    })
+/// Return the drawn pane background (matching the official client): uses `surface` when `frame_bg`
+/// and `surface` share the same light/dark polarity, otherwise keeps `frame_bg` so default text stays readable.
+pub fn ground(frame_bg: u32, surface: u32) -> u32 {
+    use rex_rune::color::is_light;
+    if is_light(frame_bg) == is_light(surface) { surface } else { frame_bg }
 }
 
 impl Chrome {
@@ -412,12 +424,21 @@ mod tests {
         assert_eq!((rose.background, rose.foreground, rose.cursor_text), (0x191724, 0xe0def4, 0x191724));
         assert_eq!((rose.selection_background, rose.ansi[1]), (Some(0x403d52), 0xeb6f92));
         let midnight = library.load("rex/midnight").unwrap().colors.swatch();
-        let (fg, _, ansi) = *defaults();
-        assert_eq!((midnight.background, midnight.foreground, midnight.ansi), (0x001528, fg, ansi), "the terminal's own");
-        assert_eq!(midnight.cursor, fg);
+        let own = Colors::ghostty().swatch();
+        assert_eq!((midnight.background, midnight.foreground, midnight.ansi), (0x001528, own.foreground, own.ansi), "the terminal's own");
+        assert_eq!(midnight.cursor, own.foreground);
         assert_eq!(midnight.selection_background, None, "the app draws its own");
-        assert_ne!(ansi[1], ansi[2], "a real palette");
+        assert_eq!(Colors::ghostty().palette.len(), 16);
+        assert_ne!(own.ansi[1], own.ansi[2], "a real palette");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_panes_own_background_gives_way_to_the_app_only_on_the_same_side() {
+        assert_eq!(ground(0x000000, 0x1b1b1b), 0x1b1b1b, "Rex's black under a dark app");
+        assert_eq!(ground(0x1a1b26, 0x2e2e2e), 0x2e2e2e, "another device's dark theme too");
+        assert_eq!(ground(0x000000, 0xf6f6f6), 0x000000, "kept under a light app, so its text stays readable");
+        assert_eq!(ground(0xfdf6e3, 0xf6f6f6), 0xf6f6f6);
     }
 
     #[test]

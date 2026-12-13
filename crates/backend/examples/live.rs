@@ -519,6 +519,41 @@ fn themed() -> Check {
     })
 }
 
+/// Verify Follow server: declaring nothing shows Ghostty's default colors, and an empty theme
+/// restores them after a custom theme was declared.
+fn followed() -> Check {
+    privately(|private| {
+        let host = Host::connect(private.endpoint(), None);
+        let colours = |s: &Snapshot| s.panes.first().and_then(|p| p.frame.as_ref()).map(|f| (f.bg(), f.fg()));
+        until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
+        host.new_session(Some("live-follow"));
+        let block = until("the pane to go live", 20, || host.snapshot().panes.first().filter(|p| p.live()).map(|p| p.block.clone()))?;
+        let own = Colors::ghostty();
+        let server = (own.background.unwrap_or_default(), own.foreground.unwrap_or_default());
+        let shown = until("the pane's colors", 20, || colours(&host.snapshot()))?;
+        if shown != server {
+            println!("      the server shows {shown:06x?}, Ghostty's defaults are {server:06x?}");
+        }
+        ensure(shown == server && !host.snapshot().theme_declared, "with nothing declared a pane shows Ghostty's default colors")?;
+        run(&host, &block, r"printf '\033[31mR%sD\033[0m\n' E");
+        let red = until("the red word", 15, || {
+            let s = host.snapshot();
+            let f = s.panes.first()?.frame.clone()?;
+            let y = (0..f.row_count()).find(|&y| f.row(y).map(|c| c.text().to_owned()).collect::<String>().trim_end() == "RED")?;
+            f.row(y).next().map(|c| c.fg())
+        })?;
+        ensure(Some(red) == own.ansi(1), "and Ghostty's default ANSI colors")?;
+        let declared = Colors { background: Some(0x102030), foreground: Some(0xa0b0c0), ..Colors::default() };
+        host.set_theme(Some(&declared));
+        until("the declared colors", 20, || (colours(&host.snapshot()) == Some((0x102030, 0xa0b0c0))).then_some(()))?;
+        ensure(host.snapshot().theme_declared, "the box reports declared colors")?;
+        host.set_theme(Some(&Colors::default()));
+        until("the server's default colors again", 20, || (colours(&host.snapshot()) == Some(server)).then_some(()))?;
+        pass("declaring nothing shows the server's Ghostty colors, and Follow server restores them after a custom theme");
+        Ok(())
+    })
+}
+
 /// Verify Rex's focus-based sizing rule on an isolated server.
 fn fronted() -> Check {
     privately(|private| {
@@ -1038,7 +1073,7 @@ fn main() {
     let cleaned = until("cleanup", 20, || (!ids().contains(&session)).then_some(()))
         .and_then(|()| ensure(others.is_subset(&ids()), "throwaway session removed, every other session still there"));
     if result.is_ok() {
-        result = cleaned.and_then(|()| [asked, themed, fronted, shelled, foldered, exited].into_iter().try_for_each(|check| check()));
+        result = cleaned.and_then(|()| [asked, themed, followed, fronted, shelled, foldered, exited].into_iter().try_for_each(|check| check()));
     } else if let Err(e) = cleaned {
         println!("FAIL  {e}");
     }
