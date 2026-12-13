@@ -141,6 +141,10 @@ fn btop() -> String {
     out
 }
 
+/// Pane ID and demo hover cell for [`Demo::urls`].
+pub const URLS: &str = "demo:urls";
+pub const URL_AT: (u16, u16) = (30, 2);
+
 const LIVE_THEIRS: Look =
     Look { title: "claude-code", size: Size::Elsewhere, state: AgentState::Blocked, link: PaneLink::Live };
 const LIVE_MINE: Look =
@@ -176,6 +180,20 @@ impl Demo {
     /// One pane showing `text` as a program wrote it, for tests.
     pub fn text(text: &str) -> Self {
         Self::of(vec![source("demo:text", [0.0, 0.0, 1.0, 1.0], text, LIVE_MINE)])
+    }
+
+    /// Demo shell with written URLs and an OSC 8 hyperlink for Ctrl+click screenshots.
+    pub fn urls() -> Self {
+        let text = concat!(
+            "$ git push\r\n",
+            "remote: Create a pull request for 'links' on GitHub by visiting:\r\n",
+            "remote:      https://github.com/example/cosmic-rex/pull/new/links\r\n",
+            "$ ls --hyperlink\r\n",
+            "\x1b]8;;https://docs.example.org/rex/links\x1b\\README.md\x1b]8;;\x1b\\  Cargo.toml  ",
+            "file:///etc/hosts (not a link)\r\n",
+            "$ ",
+        );
+        Self::of(vec![source(URLS, [0.0, 0.0, 1.0, 1.0], text, LIVE_MINE)])
     }
 
     /// Demo layout showing one pane for each link and size state.
@@ -312,6 +330,7 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
         endpoint: format!("ssh://demo@{label}"),
         connect_on_start: false,
         shell: None,
+        folder: None,
     };
     let session = |id: &str, state| Session {
         id: id.into(),

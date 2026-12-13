@@ -2,8 +2,8 @@
 //!
 //! Creates one throwaway session, uses only that, and destroys it at the end whatever happens.
 //! A second client stands in for the Mac app. Prints nothing about any other session. Action
-//! prompts, themes, window focus, and default shell checks run on an isolated temporary server
-//! (see `Private`), since each affects state beyond one session.
+//! prompts, themes, window focus, default shell, and default folder checks run on an isolated
+//! temporary server (see `Private`), since each affects state beyond one session.
 use rex_backend::{
     AgentState, Answer, AnswerKey, Colors, CopyOp, Host, Key, KeyAction, Outcome, Pointer, Progress, PromptKind, Queued, Reply, Select,
     Size, Snapshot, WaitingFor,
@@ -602,6 +602,61 @@ fn shelled() -> Check {
     checked
 }
 
+/// Verify OSC 8 hyperlinks and plain URLs are detected at their screen cells.
+fn linked(host: &Host, block: &str) -> Check {
+    run(host, block, r"clear; printf 'see \033]8;;https://example.org/live-link\033\\the-docs\033]8;;\033\\ or https://written.example/path.\n'");
+    let (frame, row) = until("the links on screen", 15, || {
+        let s = host.snapshot();
+        let row = screen(&s).lines().position(|l| l.starts_with("see the-docs or"))?;
+        Some((s.panes.first()?.frame.clone()?, u16::try_from(row).ok()?))
+    })?;
+    let program = frame.link_at(5, row).map(|l| l.uri);
+    ensure(program.as_deref() == Some("https://example.org/live-link"), "a program's link is found under its text")?;
+    let written = frame.link_at(20, row).map(|l| (l.uri, l.start, l.end));
+    ensure(
+        written == Some(("https://written.example/path".to_owned(), (16, row), (43, row))),
+        "a written address is found whole, without the full stop after it",
+    )?;
+    ensure(frame.link_at(1, row).is_none() && frame.link_at(13, row).is_none(), "the words around them are not links")
+}
+
+/// Verify a box's default folder is used for new sessions and the session is selected once listed.
+fn foldered() -> Check {
+    let private = Private::start()?;
+    let folder = private.dir.0.join("home").join("work dir");
+    std::fs::DirBuilder::new().mode(0o700).create(&folder).map_err(|e| format!("folder: {e}"))?;
+    let folder = folder.to_str().ok_or("the folder's path is not UTF-8")?.to_owned();
+    let host = Host::connect(private.endpoint(), None);
+    host.set_shell(Some("/bin/sh".into()));
+    host.set_folder(Some(folder.clone()));
+    let checked = (|| {
+        until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
+        host.new_session(Some("live-folder"));
+        let block = until("the new session to be shown", 20, || {
+            let s = host.snapshot();
+            let ours = s.sessions.iter().find(|x| x.label == "live-folder")?;
+            (s.session.as_deref() == Some(ours.id.as_str())).then_some(())?;
+            s.panes.first().filter(|p| p.live()).map(|p| p.block.clone())
+        })?;
+        run(&host, &block, r#"echo "DIR-$PWD""#);
+        let want = format!("DIR-{folder}");
+        let found = until("the new session's folder", 15, || {
+            screen(&host.snapshot()).lines().any(|l| l.trim() == want).then_some(())
+        });
+        if found.is_err() {
+            println!("      screen:\n{}", screen(&host.snapshot()));
+        }
+        found?;
+        pass("a new session starts in the box's default folder and is shown");
+        Ok(())
+    })();
+    drop(host);
+    if checked.is_err() {
+        println!("      private server log:\n{}", private.log());
+    }
+    checked
+}
+
 /// Verify that an unnamed tab and its pane display the program's terminal title.
 fn tab_titled(host: &Host, block: &str) -> Check {
     // Sleep so the shell prompt doesn't immediately overwrite the title.
@@ -737,6 +792,7 @@ fn checks(mac: &HostConnection, host: &Host, block: &str, session: &str) -> Chec
     acted(host, block)?;
     found(host, block)?;
     copied(host, block)?;
+    linked(host, block)?;
     tab_titled(host, block)?;
     rechecked(host, block)?;
 
@@ -823,6 +879,18 @@ fn tabs(host: &Host, block: &str, session: &str) -> Check {
     host.close_tab(session, &new.id);
     until("the tab to close", 15, || (host.snapshot().tabs == first).then_some(()))?;
     ensure(host.snapshot().sessions.iter().any(|s| s.id == session), "closing a tab closes only that tab")?;
+    ensure(host.can_undo_close(), "this server can bring back a close")?;
+    host.undo_close();
+    let back = until("the closed tab to come back", 15, || {
+        host.snapshot().tabs.into_iter().find(|t| t.label == "live-renamed")
+    });
+    if back.is_err() {
+        println!("      notice: {:?}", host.snapshot().notice);
+    }
+    let back = back?;
+    pass("Undo close brings the closed tab back");
+    host.close_tab(session, &back.id);
+    until("the tab to close again", 15, || (host.snapshot().tabs == first).then_some(()))?;
     sessions(host, session)
 }
 
@@ -953,7 +1021,7 @@ fn main() {
     let cleaned = until("cleanup", 20, || (!ids().contains(&session)).then_some(()))
         .and_then(|()| ensure(others.is_subset(&ids()), "throwaway session removed, every other session still there"));
     if result.is_ok() {
-        result = cleaned.and_then(|()| asked()).and_then(|()| themed()).and_then(|()| fronted()).and_then(|()| shelled());
+        result = cleaned.and_then(|()| asked()).and_then(|()| themed()).and_then(|()| fronted()).and_then(|()| shelled()).and_then(|()| foldered());
     } else if let Err(e) = cleaned {
         println!("FAIL  {e}");
     }

@@ -4,7 +4,10 @@ use crate::{
     activity::Settings,
     contrast::Contrast,
     grid,
-    look::{BoldItalic, Blink, CursorStyle, Fill, FontStyle, Headers, LINE_HEIGHT, PaneLook, SelectionColor, SpacingUnit, TermLook},
+    look::{
+        BoldItalic, Blink, CursorStyle, Fill, FontStyle, Headers, LINE_HEIGHT, LastTab, PaneLook, SelectionColor, SpacingUnit,
+        TabLook, TermLook, ToolbarBehavior, UndoClose, Weight,
+    },
     themes::{self, Themes},
     ui::{self, Toolbar, ViewCommand},
 };
@@ -103,6 +106,8 @@ pub struct TerminalPage<'a> {
     pub copy_on_select: bool,
     pub copy_shine: bool,
     pub look: TermLook,
+    /// Variable font `wght` axis range, if available.
+    pub weights: Option<(u16, u16)>,
 }
 
 pub fn terminal(p: TerminalPage<'_>) -> Element<'_, Message> {
@@ -125,6 +130,16 @@ pub fn terminal(p: TerminalPage<'_>) -> Element<'_, Message> {
                 .description("Larger and Smaller text in the View menu change it for this run only.")
                 .control(widget::spin_button(size, p.size, 1.0, p.sizes.0, p.sizes.1, Message::FontSize)),
         )
+        .add(match p.weights {
+            Some((least, most)) => settings::item::builder("Font weight")
+                .description("Stroke weight for this variable font.")
+                .control(widget::spin_button(t.weight.0.clamp(least, most).to_string(), t.weight.0.clamp(least, most), Weight::RANGE.2, least, most, move |w| {
+                    Message::TermLook(TermLook { weight: Weight(w), ..t })
+                })),
+            None => settings::item::builder("Font weight")
+                .description("Only available for variable fonts. This font uses fixed weights.")
+                .control(widget::text::body(t.weight.0.to_string())),
+        })
         .add(settings::item::builder("Font style").control(choice(&FontStyle::LABELS, &FontStyle::ALL, t.style, move |style| {
             Message::TermLook(TermLook { style, ..t })
         })))
@@ -221,13 +236,42 @@ pub fn terminal(p: TerminalPage<'_>) -> Element<'_, Message> {
     page(vec![typography.into(), advanced.into(), colors.into(), cursor.into(), selection.into()])
 }
 
-pub fn interface<'a>(toolbar: Toolbar, vim: bool, p: PaneLook) -> Element<'a, Message> {
+pub fn interface<'a>(toolbar: Toolbar, vim: bool, p: PaneLook, tabs: TabLook) -> Element<'a, Message> {
     let layout = Toolbar::ALL.iter().position(|t| *t == toolbar);
-    let toolbar = settings::section().title("Toolbar").add(
-        settings::item::builder("Toolbar layout")
-            .description("Above puts the session menu in the title bar. Left shows the sidebar instead.")
-            .control(widget::dropdown(&Toolbar::LABELS[..], layout, |i| Message::View(ViewCommand::Toolbar(Toolbar::ALL[i])))),
-    );
+    let toolbar = settings::section()
+        .title("Toolbar")
+        .add(
+            settings::item::builder("Toolbar layout")
+                .description("Above puts the session menu in the title bar. Left shows the sidebar instead.")
+                .control(widget::dropdown(&Toolbar::LABELS[..], layout, |i| Message::View(ViewCommand::Toolbar(Toolbar::ALL[i])))),
+        )
+        .add(
+            settings::item::builder("Toolbar behavior")
+                .description(match tabs.toolbar {
+                    ToolbarBehavior::Always => "Keeps its row above the panes.",
+                    ToolbarBehavior::OnHover => "Floats over the panes when resting on the top edge without resizing terminals.",
+                    ToolbarBehavior::Hidden => "Hidden until revealed with Ctrl+Alt+Shift+T or the command palette.",
+                })
+                .control(choice(&ToolbarBehavior::LABELS, &ToolbarBehavior::ALL, tabs.toolbar, move |toolbar| {
+                    Message::TabLook(TabLook { toolbar, ..tabs })
+                })),
+        );
+    let closing = settings::section()
+        .title("Closing tabs")
+        .add(
+            settings::item::builder("Closing last tab")
+                .description("Keep session leaves the session open with no tabs. Applies when closing the last tab or when its last program exits.")
+                .control(choice(&LastTab::LABELS, &LastTab::ALL, tabs.last_tab, move |last_tab| {
+                    Message::TabLook(TabLook { last_tab, ..tabs })
+                })),
+        )
+        .add(
+            settings::item::builder("Undo Close time limit")
+                .description("How long Undo close in the command palette can restore a closed pane, tab, or session. Servers before API 33 always hold closes for 1 minute.")
+                .control(choice(&UndoClose::LABELS, &UndoClose::ALL, tabs.undo_close, move |undo_close| {
+                    Message::TabLook(TabLook { undo_close, ..tabs })
+                })),
+        );
     let keyboard = settings::section().title("Keyboard").add(
         settings::item::builder("Vim motions in list search fields")
             .description("Ctrl+J and Ctrl+K move the highlight in the session menu.")
@@ -290,7 +334,7 @@ pub fn interface<'a>(toolbar: Toolbar, vim: bool, p: PaneLook) -> Element<'a, Me
             .description("Focuses a pane when the pointer enters it.")
             .toggler(p.follow_mouse, move |follow_mouse| Message::Panes(PaneLook { follow_mouse, ..p })),
     );
-    page(vec![toolbar.into(), panes.into(), active.into(), inactive.into(), focus.into(), keyboard.into()])
+    page(vec![toolbar.into(), closing.into(), panes.into(), active.into(), inactive.into(), focus.into(), keyboard.into()])
 }
 
 /// Themes settings page with light/dark card rows, file import, and Ghostty theme search.

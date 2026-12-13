@@ -31,6 +31,9 @@ pub struct BoxConfig {
     /// Default shell for new sessions, tabs, and splits (`None` uses the remote login shell).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
+    /// Default working directory for new sessions on this machine (`None` uses the server's default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
 }
 fn yes() -> bool {
     true
@@ -58,13 +61,13 @@ impl BoxConfig {
             .find(|id| others.iter().all(|o| &o.id != id))
             .expect("unbounded");
         let tint = (0..TINTS).find(|t| others.iter().all(|o| o.tint != *t)).unwrap_or(0);
-        let new = Self { id, monogram: monogram(&label, others), label, tint, endpoint, connect_on_start: true, shell: None };
+        let new = Self { id, monogram: monogram(&label, others), label, tint, endpoint, connect_on_start: true, shell: None, folder: None };
         check(&new, others)?;
         Ok(new)
     }
 
-    /// This box with a new name or address, checked as a new one would be. It keeps its id,
-    /// tint, start-up choice and shell, and its monogram unless the name changed.
+    /// Return an updated copy checked like a new box, keeping its id, tint, start-up choice,
+    /// shell, folder, and monogram (unless renamed).
     pub fn edited(&self, label: &str, endpoint: &str, others: &[BoxConfig]) -> Result<Self, String> {
         let rest: Vec<BoxConfig> = others.iter().filter(|o| o.id != self.id).cloned().collect();
         let fresh = Self::new(label, endpoint, &rest)?;
@@ -81,12 +84,17 @@ impl BoxConfig {
             tint: self.tint,
             connect_on_start: self.connect_on_start,
             shell: self.shell.clone(),
+            folder: self.folder.clone(),
             ..fresh
         })
     }
 
     pub fn with_shell(self, given: &str) -> Result<Self, String> {
         Ok(Self { shell: default_shell(given)?, ..self })
+    }
+
+    pub fn with_folder(self, given: &str) -> Result<Self, String> {
+        Ok(Self { folder: default_folder(given)?, ..self })
     }
 }
 
@@ -100,6 +108,23 @@ pub fn default_shell(given: &str) -> Result<Option<String>, String> {
     }
     if given.chars().any(char::is_whitespace) || crate::plain(given, SHELL_MAX) != given {
         return Err("Enter one shell name or path, without arguments".into());
+    }
+    Ok((!given.is_empty()).then(|| given.to_owned()))
+}
+
+const FOLDER_MAX: usize = 4096;
+
+/// Validate a default folder (an absolute path on that machine, or empty for the server's default).
+pub fn default_folder(given: &str) -> Result<Option<String>, String> {
+    let given = given.trim();
+    if given.chars().count() > FOLDER_MAX {
+        return Err(format!("Keep the folder under {FOLDER_MAX} characters"));
+    }
+    if crate::plain(given, FOLDER_MAX) != given {
+        return Err("Enter a folder path without control characters".into());
+    }
+    if !given.is_empty() && !given.starts_with('/') {
+        return Err("Enter a full path, starting with /".into());
     }
     Ok((!given.is_empty()).then(|| given.to_owned()))
 }
@@ -206,13 +231,28 @@ pub struct Boxes {
     /// Boxes whose connection stopped retrying, as last seen, by id.
     paused: HashMap<String, Snapshot>,
     theme: Option<crate::Colors>,
-    cursor: crate::CursorShape,
+    prefs: Prefs,
 }
 
-fn open(config: &BoxConfig, session: Option<String>, theme: Option<&crate::Colors>, cursor: crate::CursorShape) -> Host {
+/// Settings propagated to every box connection, including boxes connected later.
+#[derive(Clone, Copy)]
+struct Prefs {
+    cursor: crate::CursorShape,
+    undo: Option<u32>,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self { cursor: crate::CursorShape::Block, undo: Some(60) }
+    }
+}
+
+fn open(config: &BoxConfig, session: Option<String>, theme: Option<&crate::Colors>, prefs: Prefs) -> Host {
     let host = Host::connect_themed(config.endpoint.clone(), session, theme);
-    host.set_cursor_style(cursor);
+    host.set_cursor_style(prefs.cursor);
+    host.set_undo_close(prefs.undo);
     host.set_shell(config.shell.clone());
+    host.set_folder(config.folder.clone());
     host
 }
 
@@ -232,7 +272,7 @@ impl Boxes {
     }
 
     /// A missing file is an empty list. A broken one is an error, so it is never overwritten.
-    /// A shell that would not be accepted in the form is dropped.
+    /// A shell or folder that would not be accepted in the form is dropped.
     pub fn load(path: &Path) -> Result<Self, String> {
         let mut configs: Vec<BoxConfig> = match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -242,20 +282,21 @@ impl Boxes {
         };
         for c in &mut configs {
             c.shell = c.shell.take().and_then(|s| default_shell(&s).ok().flatten());
+            c.folder = c.folder.take().and_then(|f| default_folder(&f).ok().flatten());
         }
         Ok(Self {
             path: Some(path.to_owned()),
             boxes: with_this_computer(configs).into_iter().map(|c| (c, None)).collect(),
             paused: HashMap::new(),
             theme: None,
-            cursor: crate::CursorShape::Block,
+            prefs: Prefs::default(),
         })
     }
 
     /// Boxes for this run only; nothing is written.
     pub fn temporary(configs: Vec<BoxConfig>) -> Self {
         let boxes = configs.into_iter().map(|c| (c, None)).collect();
-        Self { path: None, boxes, paused: HashMap::new(), theme: None, cursor: crate::CursorShape::Block }
+        Self { path: None, boxes, paused: HashMap::new(), theme: None, prefs: Prefs::default() }
     }
 
     /// Fallback containing only the local Rex server when the saved config cannot be read.
@@ -303,10 +344,11 @@ impl Boxes {
             self.paused.remove(&config.id);
         }
         if config.endpoint != old.endpoint && host.take().is_some() {
-            *host = Some(open(config, None, self.theme.as_ref(), self.cursor));
+            *host = Some(open(config, None, self.theme.as_ref(), self.prefs));
         }
-        if let Some(host) = host.as_ref().filter(|_| config.shell != old.shell) {
+        if let Some(host) = host.as_ref() {
             host.set_shell(config.shell.clone());
+            host.set_folder(config.folder.clone());
         }
         Ok(())
     }
@@ -351,13 +393,13 @@ impl Boxes {
         if let Some((config, host)) = self.boxes.iter_mut().find(|(c, _)| c.id == id)
             && host.is_none()
         {
-            *host = Some(open(config, session, self.theme.as_ref(), self.cursor));
+            *host = Some(open(config, session, self.theme.as_ref(), self.prefs));
         }
     }
     pub fn connect_on_start(&mut self) {
         for (config, host) in &mut self.boxes {
             if config.connect_on_start && host.is_none() {
-                *host = Some(open(config, None, self.theme.as_ref(), self.cursor));
+                *host = Some(open(config, None, self.theme.as_ref(), self.prefs));
             }
         }
     }
@@ -373,12 +415,19 @@ impl Boxes {
     }
     /// The cursor every box's terminals show until their program asks for a shape.
     pub fn set_cursor_style(&mut self, shape: crate::CursorShape) {
-        if self.cursor == shape {
+        if self.prefs.cursor == shape {
             return;
         }
-        self.cursor = shape;
+        self.prefs.cursor = shape;
         for host in self.boxes.iter().filter_map(|(_, h)| h.as_ref()) {
             host.set_cursor_style(shape);
+        }
+    }
+    /// Set how long servers hold closed items for Undo close (`None` closes immediately).
+    pub fn set_undo_close(&mut self, secs: Option<u32>) {
+        self.prefs.undo = secs;
+        for host in self.boxes.iter().filter_map(|(_, h)| h.as_ref()) {
+            host.set_undo_close(secs);
         }
     }
     /// Close cleanly, so the server drops this client at once.
@@ -476,6 +525,7 @@ mod tests {
             endpoint: LOCAL.into(),
             connect_on_start: true,
             shell: None,
+            folder: None,
         };
         let replaced = with_this_computer(vec![shells, far.clone()]);
         assert_eq!(replaced.len(), 2);
@@ -705,9 +755,26 @@ mod tests {
         assert_eq!(loaded.config(&new.id).unwrap().shell.as_deref(), Some("/bin/zsh"));
         // One written by hand that the form would refuse is dropped.
         let written = std::fs::read_to_string(&path).unwrap().replace("/bin/zsh", "zsh -c evil");
+        let written = written.replace("\"shell\"", "\"folder\":\"relative/dir\",\"shell\"");
         std::fs::write(&path, written).unwrap();
-        assert_eq!(Boxes::load(&path).unwrap().config(&new.id).unwrap().shell, None);
+        let loaded = Boxes::load(&path).unwrap();
+        assert_eq!((&loaded.config(&new.id).unwrap().shell, &loaded.config(&new.id).unwrap().folder), (&None, &None));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_default_folder_is_a_full_path_kept_through_edits() {
+        assert_eq!(default_folder(" "), Ok(None), "empty is the server's default");
+        assert_eq!(default_folder(" /home/me/Work Space "), Ok(Some("/home/me/Work Space".into())));
+        for bad in ["~/src", "src", "./x", "/tmp/a\nb", "/tmp/\u{202e}x", "/\u{7}"] {
+            assert!(default_folder(bad).is_err(), "{bad:?}");
+        }
+        assert!(default_folder(&format!("/{}", "x".repeat(FOLDER_MAX - 1))).is_ok());
+        assert!(default_folder(&format!("/{}", "x".repeat(FOLDER_MAX))).is_err());
+        let new = BoxConfig::new("forge", "ssh://forge", &[]).unwrap().with_folder("/srv/app").unwrap();
+        let renamed = new.edited("anvil", "ssh://forge", std::slice::from_ref(&new)).unwrap();
+        assert_eq!(renamed.folder.as_deref(), Some("/srv/app"), "a new name keeps the folder");
+        assert_eq!(renamed.with_folder("").unwrap().folder, None);
     }
 
     #[test]
@@ -726,6 +793,7 @@ mod tests {
             endpoint: format!("unix:///nonexistent/{n}.sock"),
             connect_on_start: n == 1,
             shell: None,
+            folder: None,
         };
         let mut boxes = Boxes::temporary(vec![make(1), make(2)]);
         boxes.connect_on_start();
@@ -746,6 +814,7 @@ mod tests {
             endpoint: endpoint.into(),
             connect_on_start: true,
             shell: None,
+            folder: None,
         };
         let mut boxes =
             Boxes::temporary(vec![make("here", LOCAL), make("far", "unix:///nonexistent/far.sock")]);

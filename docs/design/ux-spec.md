@@ -165,7 +165,17 @@ libcosmic sets `is_condensed` when width is under (280 + 8 + 360) × scale and t
 - Under 420 px the window controls stay, the overflow menu absorbs everything but the monogram and the chip.
 
 ### 7.4 Header bar
-`header_start`: nav toggle (libcosmic, Left layout only), View menu (text size and settings pages in the right-hand context drawer), and the session button (monogram, session, box, ▾, Above layout only), which opens the session menu (12) and whose right-click menu acts on the active session. `header_end`: attention chip, overflow menu (New tab, Split, New session…, Reconnect box, Settings). No toolbar of icons: commands live in the switcher.
+`header_start`: nav toggle (libcosmic, Left layout only), View menu (text size and settings pages in the right-hand context drawer), and the session button (monogram, session, box, ▾, Above layout only), which opens the session menu (12) and whose right-click menu acts on the active session. `header_end`: attention chip, overflow menu (New tab, Split, New session…, Reconnect box, Settings). No toolbar of icons: commands live in the switcher. Toolbar behavior (7.9) can hide this bar.
+
+### 7.9 Toolbar behavior and closing tabs
+Built from Rex's Interface settings and the core's rules (rex-rune `app/toolbar_reveal.rs`, `settings/interface.rs`). Saved as `tab_look`.
+
+- **Toolbar behavior.** Always show (default) keeps the bar's row. Show on hover and Hidden remove the row so panes fill the window with a 12 px top margin. Show on hover floats the bar over the panes after resting 80 ms in the top 8 px, keeps it visible while hovered, and hides it 320 ms after leaving. Clicking before it appears cancels the wait, and terminals are never resized. Reveal toolbar (Ctrl+Alt+Shift+T or the palette) floats it in either mode until triggered again. Deviation: the bar also stays visible while one of its menus is open (the session menu, or after clicking the bar until clicking elsewhere or pressing Escape). Since COSMIC can only remove libcosmic's entire header bar, the floating bar is a matching `header_bar` with the same contents, window buttons, dragging, double-click to maximize, and right-click window menu.
+- **Closing last tab.** Keep session (default, matching the core) leaves the session open with no tabs: the page shows "This session has no tabs" with a New tab button, and New tab works from the keyboard and palette. Close session closes the session along with its last tab (the dialog notes this, and Undo close can restore it), and also closes the active session when its last program exits while focused.
+- **Undo Close time limit.** Off, 1 minute (default), 5, or 10 minutes. Undo close in the palette sends `client.undo_close` for this connection's last close. Off sends closes as immediate final requests. Servers before API 33 always hold closes for 1 minute, and before API 20 undo is unavailable so the palette omits the command.
+
+### 7.10 Links
+Built from the core's rules (rex-rune `src/links.rs`). Holding Ctrl over a link underlines it (1 px in its first cell's color, across every row it covers) and shows a pointer cursor. After resting 500 ms, a tooltip below the link (above it on the last rows) reads "Ctrl+click to open" with the target URL, since OSC 8 link text can display a different address. Ctrl+click opens it with `xdg-open` on release over the same link, even in mouse-tracking programs, and clears any selection. An OSC 8 link takes precedence over its text. Plain URLs are matched from `https://`, `http://`, `ftp://`, or `mailto:` across soft-wrapped rows, stopping at whitespace, quotes, angle brackets, or box drawing, and trimming trailing sentence punctuation or unmatched closing brackets. Only those four schemes open: `file:`, `ssh:`, and others are never treated as links. Not built: Rex's Links that open apps and Trusted links (Bleeding Edge, undocumented). If opening fails, the pane caption explains why.
 
 ### 7.5 Find in the terminal
 Built, modeled on Rex's find bar (rex-rune `src/app/find.rs`): Ctrl+Shift+F (or Find… in the palette) opens or focuses a floating bar over the focused pane's terminal. It starts in the top-right corner at up to 320 px wide without moving or resizing the terminal, with a "Search terminal" field, match position ("3/12", or "No matches" in the destructive color), Find next (↑, Enter), Find previous (↓, Shift+Enter), and Close (Escape). The bar moves to the first unobstructed corner (top right, bottom right, top left, bottom left) only when it would cover the selected match, and resets when closed. Each pane keeps its own bar and remembers its last query: Find next or Find previous with the bar closed reopens it at the newest match without taking keyboard focus from the terminal (or opens empty if nothing was searched yet). Matching uses libghostty's plain-text search (ASCII case-insensitive, no regex). Matches are tinted at 18% accent with a 1 px accent outline, while the selected match uses solid accent with contrasting text and scrolls into view. Search runs locally via `terminal::search` for both Rex panes and local shells, so it also works on paused screens. Clicking the terminal returns keyboard focus to it while leaving the bar open. Escape closes the bar regardless of how it got focus, and app shortcuts (other than Copy and Paste) still work while typing in it.
@@ -192,8 +202,10 @@ Built from Rex's settings and the core's rules (rex-rune `settings/interface.rs`
 
 - **Interface → Panes.** Pane style Comfortable (cards with a 12 px gap and window margin) or Compact (edge to edge, 1 px dividers, no margin). Pane headers Automatic (Comfortable only), Always, On hover, or Hidden. On hover reveals the header over the pane's top 36 px after 90 ms and hides it 220 ms after the pointer leaves without resizing the terminal. Padding X and Y range from 0 to 32 px (default 8). Fill with program colors supports Off, Automatic, or Always: Automatic follows Ghostty's `window-padding-color = extend` and skips top/bottom extension on the primary screen where the edge row has the default background or a powerline glyph.
 - **Active and inactive panes.** Highlight active pane edges (on in Comfortable, off in Compact until set) with configurable opacity, inactive pane content and surface opacity down to 20%, and focus follows mouse.
-- **Terminal.** Font style, line height (-20% to +100%), character spacing in points or percent (widening cells while keeping font size), ligatures (off by default, matching Rex, and only active with zero spacing), and bold/italic rendering. Cursor style Block, Bar, or Underline when programs don't set one, Force style, and blink Off, Slow, Normal, or Fast. Selection foreground and background from theme or cell colors (with inverse fallback when both match), plus rounded corners.
+- **Terminal.** Font weight 100 to 900 (default 400) for variable fonts, drawn on the font's `wght` axis (grayed out for fixed-weight fonts). Font style, line height (-20% to +100%), character spacing in points or percent (widening cells while keeping font size), ligatures (off by default, matching Rex, and only active with zero spacing), and bold/italic rendering. Cursor style Block, Bar, or Underline when programs don't set one, Force style, and blink Off, Slow, Normal, or Fast. Selection foreground and background from theme or cell colors (with inverse fallback when both match), plus rounded corners.
 - **Default shell per machine** (Edit box): single program name or path without arguments, used for new sessions, tabs, and splits on that machine without affecting running terminals.
+- **Default folder per machine** (Edit box, not for This Computer's local shells): an absolute path where new sessions start (empty uses the server's default). Tabs and splits start in their pane's folder.
+- **Not built, with reasons:** smooth scrolling (the core sends only visible rows), key sequence hints (no multi-key bindings yet), bold as bright colors (the palette stays inside the core, Bleeding Edge in Rex).
 
 ## 8. Box identity
 
@@ -346,6 +358,8 @@ After Add the box appears connected, observing only: sessions and statuses are l
 | Ends a program | Close pane or tab with a running program, close session | Dialog titled with the box: "Close tab 'tests' on studio?", lists what will end, default **Keep running**, destructive button is `button::destructive`, never the Enter default, inert 300 ms. A pane at an idle shell prompt closes at once with an "Undo" toast when the server supports undo (API 20 [V protocol]) |
 | Server level | Stop or install a server | Not offered |
 
+Built: Undo close (7.9) restores the last pane, tab, or session closed from this window.
+
 Never available from a notification, the applet, or while the box is not online. Creation is always explicit and names its target box before it runs.
 
 ## 16. Keyboard
@@ -376,6 +390,8 @@ Principles: a focused terminal receives every key except chords with **Ctrl+Shif
 | Ctrl+Shift+C / V / F | Copy / paste / find | Convention |
 | Ctrl+Shift+R | Reconnect the focused pane's terminal stream | Built, matching the core |
 | Ctrl+Shift+B | Sidebar (Left layout only, since Above has none) | Built |
+| Ctrl+Alt+Shift+T | Reveal toolbar (7.9) | Built, matching the core's Linux default. Undo close has no shortcut since Ctrl+Shift+T is New tab |
+| Ctrl+click | Open the link under the pointer (7.10) | Built, matching the core, and Ctrl alone sends nothing to programs |
 | Ctrl+F6, Ctrl+Shift+F6 | Cycle regions: panes, tabs, sidebar, header, inbox | Bare F6 belongs to htop and mc |
 | Ctrl+, | Settings (the Terminal page) | Built (cosmic-term [V]) |
 | Ctrl+= / - / 0 | Larger / smaller / default text size (Ctrl+Shift+- stays Ctrl+_ for programs) | Built |

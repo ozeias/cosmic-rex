@@ -30,6 +30,7 @@ pub enum Command {
     Page(Page),
     AddHost,
     TestNotification,
+    UndoClose,
     /// Built-in shortcut exposed directly in the palette.
     Key(Shortcut),
     /// Server action from the box's Rex config or a block kind, by name.
@@ -42,6 +43,10 @@ pub struct Context {
     pub session: bool,
     pub pane: bool,
     pub toolbar: Toolbar,
+    /// Active host supports Undo close.
+    pub undo: bool,
+    /// Toolbar has no fixed row, so Reveal toolbar can float it.
+    pub reveal: bool,
 }
 
 pub struct Entry {
@@ -67,11 +72,18 @@ pub fn entries(cx: Context, actions: &[ServerAction]) -> Vec<Entry> {
         all.push(entry(C::ChangeSession, "Change session…", Some(Shortcut::Sessions)));
     }
     if cx.session {
-        all.extend([entry(C::RenameSession, "Rename session…", None), entry(C::CloseSession, "Close session…", None)]);
+        all.extend([
+            entry(C::RenameSession, "Rename session…", None),
+            entry(C::CloseSession, "Close session…", None),
+            // Also available when a session is kept open with no tabs.
+            entry(C::NewTab, "New tab", Some(Shortcut::NewTab)),
+        ]);
+    }
+    if cx.undo {
+        all.push(entry(C::UndoClose, "Undo close", None));
     }
     if cx.session && cx.pane {
         all.extend([
-            entry(C::NewTab, "New tab", Some(Shortcut::NewTab)),
             entry(C::RenameTab, "Rename tab…", None),
             entry(C::CloseTab, "Close tab…", None),
             entry(C::Key(Shortcut::Tab(true)), "Next tab", Some(Shortcut::Tab(true))),
@@ -106,6 +118,9 @@ pub fn entries(cx: Context, actions: &[ServerAction]) -> Vec<Entry> {
         Toolbar::Left => Toolbar::Above,
     };
     all.push(entry(C::Toolbar(other), &format!("Toolbar layout: {}", other.label()), None));
+    if cx.reveal {
+        all.push(entry(C::Key(Shortcut::RevealToolbar), "Reveal toolbar", Some(Shortcut::RevealToolbar)));
+    }
     all.extend(Page::SETTINGS.map(|page| entry(C::Page(page), page.menu_label(), None)));
     all.push(entry(C::AddHost, "Add Remote Host…", None));
     all.push(entry(C::TestNotification, "Send test notification", None));
@@ -213,20 +228,26 @@ mod tests {
         let bare = entries(Context::default(), &[]);
         assert!(!labels(&bare).contains(&"New tab") && !labels(&bare).contains(&"Change session…"), "no box on screen");
         assert!(labels(&bare).contains(&"Notifications…") && labels(&bare).contains(&"Toolbar layout: Left (sidebar)"));
-        let session = entries(Context { shown: true, session: true, pane: false, toolbar: Toolbar::Above }, &[]);
+        let session = entries(Context { shown: true, session: true, pane: false, toolbar: Toolbar::Above, undo: false, reveal: false }, &[]);
         assert!(labels(&session).contains(&"Close session…") && !labels(&session).contains(&"Close tab…"), "no pane");
-        let full = entries(Context { shown: true, session: true, pane: true, toolbar: Toolbar::Left }, &[]);
+        assert!(labels(&session).contains(&"New tab"), "a session kept with no tabs gets one");
+        assert!(!labels(&session).contains(&"Undo close") && !labels(&session).contains(&"Reveal toolbar"));
+        let full = entries(Context { shown: true, session: true, pane: true, toolbar: Toolbar::Left, undo: false, reveal: false }, &[]);
         assert!(labels(&full).contains(&"Split pane right") && labels(&full).contains(&"Toolbar layout: Above"));
         let keys = |label: &str| full.iter().find(|r| r.label == label).and_then(|r| r.hint.clone());
         assert_eq!(keys("Split pane right").as_deref(), Some("Ctrl+Shift+D"));
         assert_eq!(keys("Larger text").as_deref(), Some("Ctrl+="));
         assert_eq!(keys("Rename tab…"), None);
+        let more = entries(Context { shown: true, session: true, pane: true, toolbar: Toolbar::Left, undo: true, reveal: true }, &[]);
+        let more_keys = |label: &str| more.iter().find(|r| r.label == label).map(|r| r.hint.clone());
+        assert_eq!(more_keys("Undo close"), Some(None), "no key: Ctrl+Shift+T is New tab");
+        assert_eq!(more_keys("Reveal toolbar"), Some(Some("Ctrl+Alt+Shift+T".to_owned())));
         assert!(full.iter().enumerate().all(|(i, r)| full[..i].iter().all(|o| o.command != r.command)), "each once");
     }
 
     #[test]
     fn typing_narrows_by_words_and_puts_the_best_start_first() {
-        let all = || entries(Context { shown: true, session: true, pane: true, toolbar: Toolbar::Above }, &[]);
+        let all = || entries(Context { shown: true, session: true, pane: true, toolbar: Toolbar::Above, undo: false, reveal: false }, &[]);
         assert_eq!(labels(&matching(all(), "split down")), ["Split pane down"]);
         assert_eq!(labels(&matching(all(), "  TAB ")[..3]), ["New tab", "Rename tab…", "Close tab…"], "any case, trimmed");
         assert_eq!(labels(&matching(all(), "copy mode")), ["Copy mode"]);
@@ -261,7 +282,7 @@ mod tests {
             action("com.superlogical.terminal.reset", "Reset Terminal", true),
             action("copy_it", "Copy…", false),
         ];
-        let session = Context { shown: true, session: true, pane: false, toolbar: Toolbar::Above };
+        let session = Context { shown: true, session: true, pane: false, toolbar: Toolbar::Above, undo: false, reveal: false };
         let rows = entries(session, &actions);
         let at = |label: &str| rows.iter().position(|r| r.label == label).expect(label);
         assert!(at("Open Project…") > at("Send test notification"), "after the built-in commands");

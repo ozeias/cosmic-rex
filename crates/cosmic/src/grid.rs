@@ -17,7 +17,8 @@ use cosmic::{
     },
 };
 use rex_backend::{
-    Button, CellRef, CursorShape, Frame, Key, KeyAction, Mouse, PaneLink, PaneView, Pointer, Select, Size as Owner, Underline,
+    Button, CellRef, CursorShape, Frame, Key, KeyAction, Link, Mouse, PaneLink, PaneView, Pointer, Select, Size as Owner,
+    Underline,
 };
 use std::{
     cell::RefCell,
@@ -49,6 +50,8 @@ pub const SHINE: Duration = Duration::from_millis(450);
 const PAUSE_GRACE: Duration = Duration::from_millis(1200);
 /// Presses closer together than this, on the same cell, count as a double or triple click.
 const MULTI_CLICK: Duration = Duration::from_millis(400);
+/// Hover delay before showing a link's "Ctrl+click to open" tooltip.
+const LINK_TIP_AFTER: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Metrics {
@@ -63,6 +66,8 @@ pub struct Metrics {
     /// Letter spacing in em to match configured character spacing.
     pub letter: f32,
     pub term: TermLook,
+    /// Variable font `wght` axis range, if available.
+    pub weights: Option<(u16, u16)>,
 }
 
 impl Metrics {
@@ -88,6 +93,7 @@ impl Metrics {
             icon: face.icon * grow,
             letter,
             term,
+            weights: face.weights,
         }
     }
 
@@ -130,6 +136,7 @@ struct Face {
     underline: f32,
     /// Ghostty single-cell icon height: `(2 * cap_height + line_height) / 3`.
     icon: f32,
+    weights: Option<(u16, u16)>,
 }
 
 fn face(fonts: &mut ct::FontSystem, size: f32) -> Face {
@@ -142,14 +149,19 @@ fn face(fonts: &mut ct::FontSystem, size: f32) -> Face {
     buffer.shape_until_scroll(fonts, false);
     let glyph = buffer.layout_runs().next().and_then(|run| run.glyphs.first().cloned());
     let advance = glyph.as_ref().map(|g| g.w).filter(|w| *w > 0.0).unwrap_or(size * 0.6);
-    let metrics = glyph.and_then(|g| {
+    let font = glyph.and_then(|g| {
         let index = fonts.db().face(g.font_id)?.index;
-        let font = fonts.get_font(g.font_id, ct::Weight::NORMAL)?;
-        let font = FontRef::from_index(font.data(), index).ok()?;
-        Some(font.metrics(Size::unscaled(), LocationRef::default()))
+        Some((fonts.get_font(g.font_id, ct::Weight::NORMAL)?, index))
     });
+    let font = font.as_ref().and_then(|(font, index)| FontRef::from_index(font.data(), *index).ok());
+    let weights = font.as_ref().and_then(|f| {
+        let axis = f.axes().iter().find(|a| a.tag() == ct::skrifa::Tag::new(b"wght"))?;
+        let (least, most) = (axis.min_value().round().max(1.0) as u16, axis.max_value().round().min(1000.0) as u16);
+        (least < most).then_some((least, most))
+    });
+    let metrics = font.map(|f| f.metrics(Size::unscaled(), LocationRef::default()));
     let Some(m) = metrics.filter(|m| m.units_per_em > 0 && m.ascent > 0.0) else {
-        return Face { advance, underline: size * 0.08, icon: size * 0.85 };
+        return Face { advance, underline: size * 0.08, icon: size * 0.85, weights };
     };
     let px = size / f32::from(m.units_per_em);
     // Match Ghostty fallback: 75% of ascent when cap height is missing.
@@ -158,7 +170,7 @@ fn face(fonts: &mut ct::FontSystem, size: f32) -> Face {
     // Fallback underline: 15% of x-height (or 75% of cap height).
     let fallback = 0.15 * m.x_height.filter(|x| *x > 0.0).unwrap_or(0.75 * cap);
     let underline = m.underline.map(|u| u.thickness).filter(|t| *t > 0.0).unwrap_or(fallback);
-    Face { advance, underline: underline * px, icon: (2.0 * cap + height) / 3.0 * px }
+    Face { advance, underline: underline * px, icon: (2.0 * cap + height) / 3.0 * px, weights }
 }
 
 /// Nerd Fonts' icons, which prompts and status lines use and few installed fonts have. Each is
@@ -258,16 +270,19 @@ fn text_attrs(m: &Metrics) -> ct::Attrs<'static> {
             .disable(ct::FeatureTag::DISCRETIONARY_LIGATURES);
         a = a.font_features(off);
     }
-    styled(a, m.term, false, false)
+    styled(a, m, false, false)
 }
 
-/// Bold and italic from the face ordinary text is drawn in, and from the cell where they are
-/// drawn at all.
-fn styled(mut a: ct::Attrs<'static>, term: TermLook, bold: bool, italic: bool) -> ct::Attrs<'static> {
+/// Apply configured font style, cell bold/italic, and variable font weight.
+/// Fixed-weight fonts stay at normal weight so setting e.g. 600 does not jump to bold.
+fn styled(mut a: ct::Attrs<'static>, m: &Metrics, bold: bool, italic: bool) -> ct::Attrs<'static> {
     use crate::look::{BoldItalic as B, FontStyle as F};
+    let term = m.term;
     let draws = |b| matches!((term.bold_italic, b), (B::Both, _) | (B::BoldOnly, true) | (B::ItalicOnly, false));
     if matches!(term.style, F::Bold | F::BoldItalic) || (bold && draws(true)) {
         a = a.weight(ct::Weight::BOLD);
+    } else if let Some((least, most)) = m.weights {
+        a = a.weight(ct::Weight(term.weight.0.clamp(least, most)));
     }
     if matches!(term.style, F::Italic | F::BoldItalic) || (italic && draws(false)) {
         a = a.style(ct::Style::Italic);
@@ -544,7 +559,7 @@ fn shape(fonts: &mut ct::FontSystem, frame: &Frame, y: usize, m: Metrics, contra
             let base = text_attrs(&m);
             let runs = spans.iter().map(|((fg, bold, italic, faint, icon), text)| {
                 let (r, g, b) = bytes(*fg);
-                let mut a = styled(base.clone(), m.term, *bold, *italic).color(ct::Color::rgba(r, g, b, if *faint { 150 } else { 255 }));
+                let mut a = styled(base.clone(), &m, *bold, *italic).color(ct::Color::rgba(r, g, b, if *faint { 150 } else { 255 }));
                 if *icon {
                     a = a.family(ct::Family::Name(SYMBOLS_FAMILY));
                 }
@@ -623,6 +638,7 @@ pub enum Action {
     FindCorner(String, find::Corner),
     /// Copy-mode key event with the pane's visible row count.
     CopyKey(String, copy::Key, Option<u16>),
+    OpenLink(String),
 }
 
 /// Copy confirmation highlight animation across copied cell spans.
@@ -693,6 +709,8 @@ pub enum Shortcut {
     Settings,
     Sidebar,
     CopyMode,
+    /// Toggle the floating toolbar when it has no dedicated row.
+    RevealToolbar,
 }
 
 /// What holds for the tab on screen as a whole.
@@ -728,6 +746,8 @@ pub struct Grid<'a, M> {
     finds: Vec<(String, find::Corner)>,
     copy: Option<(String, String)>,
     shine: Option<Shine>,
+    /// Demo-only pre-hovered link cell for screenshots.
+    held_link: Option<(String, (u16, u16))>,
     on: Box<dyn Fn(Action) -> M + 'a>,
 }
 
@@ -824,7 +844,13 @@ impl<'a, M> Grid<'a, M> {
         metrics: Metrics,
         on: impl Fn(Action) -> M + 'a,
     ) -> Self {
-        Self { panes, identity, tab, cache, metrics, finds: Vec::new(), copy: None, shine: None, on: Box::new(on) }
+        let (finds, copy, shine, held_link) = (Vec::new(), None, None, None);
+        Self { panes, identity, tab, cache, metrics, finds, copy, shine, held_link, on: Box::new(on) }
+    }
+
+    pub fn held_link(mut self, at: Option<(String, (u16, u16))>) -> Self {
+        self.held_link = at;
+        self
     }
 
     pub fn finds(mut self, finds: Vec<(String, find::Corner)>) -> Self {
@@ -936,6 +962,42 @@ impl<'a, M> Grid<'a, M> {
         pane.frame.as_ref().is_some_and(Frame::mouse_tracking) && !m.shift()
     }
 
+    /// Return the cell and link under `p`, ignoring pane padding and headers.
+    fn link_cell(&self, state: &State, pane: &PaneView, rect: Rectangle, p: Point, now: Instant) -> Option<((u16, u16), Link)> {
+        if self.header_shown(state, &pane.block, now) && p.y < rect.y + HEADER {
+            return None;
+        }
+        let at = self.pointer(pane, rect, p)?;
+        let frame = pane.frame.as_ref()?;
+        let (x, y) = at.position;
+        let inside = x >= 0.0 && y >= 0.0 && y < at.height && x < f32::from(frame.cols()) * at.cell_width;
+        inside.then(|| frame.link_at(at.cell.0, at.cell.1).map(|link| (at.cell, link))).flatten()
+    }
+
+    /// Track the link under the pointer while Ctrl is held, resetting the tooltip delay on change.
+    fn hover_link(&self, state: &mut State, p: Option<Point>, bounds: Rectangle, now: Instant, shell: &mut Shell<'_, M>) {
+        let held = state.modifiers.control() && state.press.is_none() && self.copy.is_none();
+        let found = p.filter(|_| held).and_then(|p| {
+            let pane = self.at(p, bounds)?;
+            let (cell, link) = self.link_cell(state, pane, self.rect(pane, bounds), p, now)?;
+            Some(Hovered { block: pane.block.clone(), cell, link, since: now })
+        });
+        let same = |a: &Hovered, b: &Hovered| a.block == b.block && a.link == b.link;
+        match (&mut state.link, found) {
+            (Some(was), Some(new)) if same(was, &new) => was.cell = new.cell,
+            (was, found) => {
+                if was.is_none() && found.is_none() {
+                    return;
+                }
+                if let Some(h) = &found {
+                    shell.request_redraw_at(h.since + LINK_TIP_AFTER);
+                }
+                *was = found;
+                shell.request_redraw();
+            }
+        }
+    }
+
     /// Bring an On hover header out, or let it go, with the pointer in `band`'s top band now.
     fn reveal_to(&self, state: &mut State, band: Option<&str>, now: Instant, shell: &mut Shell<'_, M>) {
         let was = state.reveal.as_ref().filter(|v| v.shown(now)).map(|v| v.block.clone());
@@ -990,6 +1052,36 @@ struct State {
     blink: Option<Instant>,
     /// Last pane under the pointer for focus-follows-mouse.
     under: Option<String>,
+    /// Link currently hovered while Ctrl is held.
+    link: Option<Hovered>,
+    /// Link pressed with Ctrl+click as `(pane, uri)`, opened if released on the same link.
+    pressed_link: Option<(String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Hovered {
+    block: String,
+    cell: (u16, u16),
+    link: Link,
+    since: Instant,
+}
+
+impl Hovered {
+    fn tip(&self, now: Instant) -> bool {
+        now >= self.since + LINK_TIP_AFTER
+    }
+}
+
+/// Visible `(screen_row, start_col, end_col)` spans of `link` within `first..first + visible`.
+fn link_spans(link: &Link, cols: u16, first: usize, visible: usize) -> Vec<(usize, u16, u16)> {
+    let (start, end) = (usize::from(link.start.1), usize::from(link.end.1));
+    (start.max(first)..=end.min((first + visible).saturating_sub(1)))
+        .map(|y| {
+            let a = if y == start { link.start.0 } else { 0 };
+            let b = if y == end { link.end.0 } else { cols.saturating_sub(1) };
+            (y - first, a, b)
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1037,7 +1129,13 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
         tree::Tag::of::<State>()
     }
     fn state(&self) -> tree::State {
-        tree::State::new(State::default())
+        let held = self.held_link.as_ref().and_then(|(block, cell)| {
+            let frame = self.panes.iter().find(|p| &p.block == block)?.frame.as_ref()?;
+            let since = Instant::now().checked_sub(LINK_TIP_AFTER).unwrap_or_else(Instant::now);
+            Some(Hovered { block: block.clone(), cell: *cell, link: frame.link_at(cell.0, cell.1)?, since })
+        });
+        let modifiers = if held.is_some() { keyboard::Modifiers::CTRL } else { keyboard::Modifiers::empty() };
+        tree::State::new(State { link: held, modifiers, ..State::default() })
     }
     fn size(&self) -> Size<Length> {
         Size::new(Length::Fill, Length::Fill)
@@ -1083,6 +1181,15 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
             state.corners.insert(block.clone(), settled);
         }
         let now = Instant::now();
+        // Re-check hovered cell in case terminal output replaced or removed the link.
+        if let Some(h) = &state.link {
+            let pane = self.panes.iter().find(|p| p.block == h.block);
+            let link = pane.and_then(|p| p.frame.as_ref()?.link_at(h.cell.0, h.cell.1));
+            if link.as_ref() != Some(&h.link) {
+                state.link = link.map(|link| Hovered { link, since: now, ..h.clone() });
+                shell.request_redraw();
+            }
+        }
         if self.shine.as_ref().is_some_and(|s| s.running(now)) {
             shell.request_redraw();
         }
@@ -1102,7 +1209,10 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
         }
 
         match event {
-            Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => state.modifiers = *m,
+            Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
+                state.modifiers = *m;
+                self.hover_link(state, cursor.position_over(bounds), bounds, now, shell);
+            }
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key, physical_key, modifiers, text, repeat, ..
             }) if self.tab.keyboard && !shell.is_event_captured() => {
@@ -1160,6 +1270,16 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
                 shell.capture_event();
                 let Some(at) = self.pointer(pane, rect, p).filter(|_| !header || p.y >= rect.y + HEADER) else { return };
                 let block = pane.block.clone();
+                // Ctrl+click opens links even in mouse-tracking apps (in copy mode, clicking just exits copy mode).
+                state.pressed_link = None;
+                if state.modifiers.control()
+                    && self.copy.is_none()
+                    && let Some((_, link)) = self.link_cell(state, pane, rect, p, now)
+                {
+                    shell.publish((self.on)(Action::Select(block.clone(), Select::Clear, at)));
+                    state.pressed_link = Some((block, link.uri));
+                    return;
+                }
                 if Self::reports(pane, state.modifiers) {
                     if self.tab.keyboard {
                         let report = Mouse::Press(Button::Left);
@@ -1183,6 +1303,7 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
                     let band = over.filter(|(p, pane)| p.y < self.rect(pane, bounds).y + REVEAL).map(|(_, pane)| pane.block.as_str());
                     self.reveal_to(state, band, now, shell);
                 }
+                self.hover_link(state, over.map(|(p, _)| p), bounds, now, shell);
                 if look.follow_mouse && state.press.is_none() && self.tab.keyboard {
                     let under = over.map(|(_, pane)| pane.block.clone());
                     if under != state.under {
@@ -1220,11 +1341,21 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
             Event::Mouse(mouse::Event::CursorLeft) => {
                 self.reveal_to(state, None, now, shell);
                 state.under = None;
-                if state.hover.take().is_some() {
+                if state.hover.take().is_some() | state.link.take().is_some() {
                     shell.request_redraw();
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if let Some((block, uri)) = state.pressed_link.take() {
+                    let over = cursor.position_over(bounds).and_then(|p| {
+                        let pane = self.at(p, bounds).filter(|pane| pane.block == block)?;
+                        self.link_cell(state, pane, self.rect(pane, bounds), p, now)
+                    });
+                    if over.is_some_and(|(_, link)| link.uri == uri) {
+                        shell.publish((self.on)(Action::OpenLink(uri)));
+                    }
+                    return;
+                }
                 let Some(press) = state.press.take() else { return };
                 let Some(pane) = self.panes.iter().find(|p| p.block == press.block) else { return };
                 let at = cursor
@@ -1307,7 +1438,8 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
             let rect = self.rect(pane, bounds);
             let state = tree.state.downcast_ref::<State>();
             let header = self.header_shown(state, &pane.block, Instant::now());
-            if header && self.buttons(rect).iter().any(|(b, _)| b.contains(p)) {
+            let link = state.link.as_ref().is_some_and(|h| h.block == pane.block);
+            if (header && self.buttons(rect).iter().any(|(b, _)| b.contains(p))) || link {
                 mouse::Interaction::Pointer
             } else if (header && p.y < rect.y + HEADER) || Self::reports(pane, state.modifiers) {
                 mouse::Interaction::None
@@ -1343,8 +1475,12 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
             let down = state.down_since.get(&pane.block).map_or(Duration::ZERO, Instant::elapsed);
             let notice = notice(pane.link, down);
             let floating = floats && self.header_shown(state, &pane.block, now);
+            let link = state.link.as_ref().filter(|h| h.block == pane.block).map(|h| &h.link);
             // A layer per pane keeps a wider server-sized grid from spilling into neighbours.
-            renderer.with_layer(clip, |r| self.draw_pane(r, pane, rect, clip, theme, hover, notice, floating, cursor_on));
+            renderer.with_layer(clip, |r| self.draw_pane(r, pane, rect, clip, theme, hover, notice, floating, cursor_on, link));
+        }
+        if let Some(h) = state.link.as_ref().filter(|h| h.tip(now)) {
+            self.draw_link_tip(renderer, theme, h, bounds);
         }
     }
 }
@@ -1462,6 +1598,7 @@ impl<M> Grid<'_, M> {
         floating: bool,
         // A blinking cursor is in its shown half.
         cursor_on: bool,
+        link: Option<&Link>,
     ) {
         let look = self.cache.look.get();
         let inset = self.inset();
@@ -1608,6 +1745,15 @@ impl<M> Grid<'_, M> {
                 }
             }
         }
+        // Underline the hovered link in its first cell's color.
+        if let Some(link) = link {
+            let start = frame.row(usize::from(link.start.1)).nth(usize::from(link.start.0));
+            let ink = color(start.map_or(frame.fg(), |c| c.fg()));
+            for (y, a, b) in link_spans(link, frame.cols(), first, visible) {
+                let span = cell(usize::from(a), y + first, usize::from(b - a) + 1);
+                fill(r, Rectangle { y: span.y + span.height - 2.0, height: 1.0, ..span }, ink);
+            }
+        }
         if let Some(shine) = self.shine.as_ref().filter(|s| s.block == pane.block && s.running(Instant::now())) {
             let spans: Vec<Rectangle> = (shine.spans.iter())
                 .filter(|(y, ..)| (first..first + visible).contains(y))
@@ -1706,6 +1852,50 @@ impl<M> Grid<'_, M> {
             label(r, word, bounds.x + 8.0, bounds.center_y(), width - 12.0, 11.0, c.on_accent_color().into(), clip);
         }
         outline(r);
+    }
+
+    /// Draw the "Ctrl+click to open" tooltip below the link (or above it on the bottom rows)
+    /// showing the actual target URL.
+    fn draw_link_tip(&self, r: &mut Renderer, theme: &Theme, h: &Hovered, bounds: Rectangle) {
+        let Some(pane) = self.panes.iter().find(|p| p.block == h.block) else { return };
+        let Some(frame) = &pane.frame else { return };
+        let rect = self.rect(pane, bounds);
+        let m = self.pane_metrics(pane, rect);
+        let origin = self.origin(rect);
+        let visible = (self.inset().inner(rect).height / m.cell.height).floor().max(1.0) as usize;
+        let first = frame.first_row(visible);
+        let spans = link_spans(&h.link, frame.cols(), first, visible);
+        let (Some(top), Some(bottom)) = (spans.first(), spans.last()) else { return };
+        let c = theme.cosmic();
+        let (size, height) = (12.0, 24.0);
+        let text = format!("Ctrl+click to open {}", h.link.uri);
+        let width = (text_width(&text, size) + 16.0).min(bounds.width - 16.0).max(0.0);
+        let x = (origin.x + f32::from(top.1) * m.cell.width).min(bounds.x + bounds.width - width - 8.0).max(bounds.x + 8.0);
+        let below = origin.y + (bottom.0 + 1) as f32 * m.cell.height + 4.0;
+        let y = if below + height <= bounds.y + bounds.height {
+            below
+        } else {
+            origin.y + top.0 as f32 * m.cell.height - height - 4.0
+        };
+        let tip = Rectangle { x, y, width, height };
+        r.with_layer(bounds, |r| {
+            use cosmic::iced::advanced::text::{self, Renderer as _};
+            rounded(r, tip, c.palette.neutral_2.into(), c.radius_s());
+            // Measure width so the full target URL is shown whenever it fits.
+            let content = text::Text {
+                content: text,
+                bounds: Size::new(width - 16.0, height),
+                size: size.into(),
+                line_height: text::LineHeight::default(),
+                font: cosmic::font::default(),
+                align_x: text::Alignment::Left,
+                align_y: cosmic::iced::alignment::Vertical::Center,
+                shaping: text::Shaping::Advanced,
+                wrapping: text::Wrapping::None,
+                ellipsize: text::Ellipsize::End(text::EllipsizeHeightLimit::Lines(1)),
+            };
+            r.fill_text(content, Point::new(x + 8.0, y + height / 2.0), c.on_bg_color().into(), tip);
+        });
     }
 
     /// Draw a pane header (`floating` carries the card corner radius when overlaying the terminal top).
@@ -1957,6 +2147,10 @@ pub(crate) fn shortcut(key: &keyboard::key::Physical, m: keyboard::Modifiers) ->
             Code::Comma => Some(Shortcut::Settings),
             _ => None,
         },
+        (true, true, true) => match code {
+            Code::KeyT => Some(Shortcut::RevealToolbar),
+            _ => None,
+        },
         (true, true, false) => Some(match code {
             // Ctrl++ on keyboards where + is Shift+=.
             Code::Equal => Shortcut::FontBigger,
@@ -2008,6 +2202,7 @@ enum Mods {
     Ctrl,
     CtrlShift,
     CtrlAlt,
+    CtrlAltShift,
     Shift,
 }
 
@@ -2019,6 +2214,7 @@ impl Mods {
             Mods::Ctrl => M::CTRL,
             Mods::CtrlShift => M::CTRL | M::SHIFT,
             Mods::CtrlAlt => M::CTRL | M::ALT,
+            Mods::CtrlAltShift => M::CTRL | M::ALT | M::SHIFT,
             Mods::Shift => M::SHIFT,
         }
     }
@@ -2028,6 +2224,7 @@ impl Mods {
             Mods::Ctrl => "Ctrl+",
             Mods::CtrlShift => "Ctrl+Shift+",
             Mods::CtrlAlt => "Ctrl+Alt+",
+            Mods::CtrlAltShift => "Ctrl+Alt+Shift+",
             Mods::Shift => "Shift+",
         }
     }
@@ -2070,7 +2267,7 @@ pub(crate) fn keys_for(s: Shortcut) -> Option<String> {
 
 /// Shortcut list for the Keyboard shortcuts page (tested against [`shortcut`]).
 pub(crate) const KEY_ROWS: &[KeyRow] = {
-    use Mods::{Ctrl, CtrlAlt, CtrlShift, Shift};
+    use Mods::{Ctrl, CtrlAlt, CtrlAltShift, CtrlShift, Shift};
     use keyboard::key::Code;
     use rex_backend::Side;
     const fn row(group: &'static str, label: &'static str, s: Shortcut, code: Code, mods: Mods) -> KeyRow {
@@ -2119,6 +2316,7 @@ pub(crate) const KEY_ROWS: &[KeyRow] = {
         row(S, "Command palette", Shortcut::Palette, Code::KeyP, CtrlShift),
         row(W, "Settings", Shortcut::Settings, Code::Comma, Ctrl),
         row(W, "Show or hide the sidebar", Shortcut::Sidebar, Code::KeyB, CtrlShift),
+        row(W, "Reveal toolbar", Shortcut::RevealToolbar, Code::KeyT, CtrlAltShift),
         menu("Open session 1 to 9", "Ctrl+Shift+1…9"),
         menu("Move the highlight", "↑ ↓"),
         menu("Move the highlight (Vim motions)", "Ctrl+K Ctrl+J"),
@@ -2182,6 +2380,7 @@ mod tests {
             Shortcut::TabAcross(false), Shortcut::MoveTab(true), Shortcut::MoveTab(false), Shortcut::FocusPane(Side::Left),
             Shortcut::Page(true), Shortcut::Page(false), Shortcut::Prompt(true), Shortcut::Prompt(false),
             Shortcut::PaneMenu, Shortcut::Reconnect, Shortcut::Settings, Shortcut::Sidebar, Shortcut::CopyMode,
+            Shortcut::RevealToolbar,
         ];
         for s in every {
             // Exhaustive match ensures every Shortcut variant is checked here.
@@ -2192,7 +2391,7 @@ mod tests {
                 | Shortcut::Sessions | Shortcut::Palette | Shortcut::Find | Shortcut::Tab(_) | Shortcut::TabAcross(_)
                 | Shortcut::MoveTab(_) | Shortcut::FocusPane(_) | Shortcut::Page(_) | Shortcut::Prompt(_)
                 | Shortcut::PaneMenu | Shortcut::Reconnect | Shortcut::Settings | Shortcut::Sidebar
-                | Shortcut::CopyMode => {}
+                | Shortcut::CopyMode | Shortcut::RevealToolbar => {}
             }
             assert!(KEY_ROWS.iter().any(|r| pressed(r) == Some(s)), "{s:?} is not on the page");
         }
@@ -2350,7 +2549,7 @@ mod tests {
         let pane = panes[0].clone();
         let frame = pane.frame.clone().unwrap();
         let cache = Cache::default();
-        let m = Metrics { size: 14.0, cell: Size::new(8.0, 18.0), scale: 1.0, line: 1.0, icon: 12.0, letter: 0.0, term: TermLook::default() };
+        let m = Metrics { size: 14.0, cell: Size::new(8.0, 18.0), scale: 1.0, line: 1.0, icon: 12.0, letter: 0.0, term: TermLook::default(), weights: None };
         let tab = Tab { keyboard: true, closing: false, closing_panes: Vec::new(), panes: 2, last: false, active: true };
         let grid = Grid::new(panes, Identity { monogram: "AB".into(), tint: Color::BLACK }, tab, &cache, m, |a| a);
         let rect = Rectangle { x: 100.0, y: 50.0, width: 800.0, height: 600.0 };
@@ -2368,6 +2567,42 @@ mod tests {
         let below = at(1e4, 1e4).cell;
         assert_eq!(below.0, frame.cols() - 1);
         assert!(below.1 < frame.rows() && usize::from(below.1 - first) < visible);
+    }
+
+    #[test]
+    fn ctrl_finds_a_link_on_the_grid_itself_and_its_tip_waits_for_a_rest() {
+        let panes = rex_backend::demo::Demo::urls().panes();
+        let pane = panes[0].clone();
+        let cache = Cache::default();
+        let m = Metrics { size: 14.0, cell: Size::new(8.0, 18.0), scale: 1.0, line: 1.0, icon: 12.0, letter: 0.0, term: TermLook::default(), weights: None };
+        let tab = Tab { keyboard: true, closing: false, closing_panes: Vec::new(), panes: 1, last: true, active: true };
+        let grid = Grid::new(panes, Identity { monogram: "AB".into(), tint: Color::BLACK }, tab, &cache, m, |a| a);
+        let rect = Rectangle { x: 100.0, y: 50.0, width: 800.0, height: 600.0 };
+        let inset = inset(&PaneLook::default());
+        let origin = Point::new(rect.x + inset.x, rect.y + inset.top);
+        let at = |col: u16, row: u16| Point::new(origin.x + (f32::from(col) + 0.5) * 8.0, origin.y + (f32::from(row) + 0.5) * 18.0);
+        let (state, now) = (State::default(), Instant::now());
+        let (cell, link) = grid.link_cell(&state, &pane, rect, at(30, 2), now).unwrap();
+        assert_eq!((cell, link.uri.as_str()), ((30, 2), "https://github.com/example/cosmic-rex/pull/new/links"));
+        assert_eq!(grid.link_cell(&state, &pane, rect, at(3, 2), now), None, "the text before it");
+        let padding = Point::new(origin.x - 3.0, at(30, 2).y);
+        assert_eq!(grid.link_cell(&state, &pane, rect, padding, now), None, "the padding beside the grid");
+        let header = Point::new(at(30, 0).x, rect.y + 4.0);
+        assert_eq!(grid.link_cell(&state, &pane, rect, header, now), None, "the header over it");
+        let readme = grid.link_cell(&state, &pane, rect, at(2, 4), now).unwrap().1;
+        assert_eq!(readme.uri, "https://docs.example.org/rex/links", "a program's link names its target");
+        assert_eq!(grid.link_cell(&state, &pane, rect, at(36, 4), now), None, "file: is never a link");
+        let hovered = Hovered { block: pane.block.clone(), cell, link, since: now };
+        assert!(!hovered.tip(now + Duration::from_millis(499)) && hovered.tip(now + LINK_TIP_AFTER));
+    }
+
+    #[test]
+    fn a_links_underline_follows_its_rows_on_screen() {
+        let link = Link { uri: "https://a.example/".into(), start: (70, 3), end: (5, 5) };
+        assert_eq!(link_spans(&link, 80, 0, 24), [(3, 70, 79), (4, 0, 79), (5, 0, 5)]);
+        assert_eq!(link_spans(&link, 80, 4, 24), [(0, 0, 79), (1, 0, 5)], "rows above the screen are left out");
+        assert_eq!(link_spans(&link, 80, 0, 4), [(3, 70, 79)], "and rows below it");
+        assert!(link_spans(&link, 80, 6, 10).is_empty());
     }
 
     #[test]
@@ -2476,7 +2711,7 @@ mod tests {
     #[test]
     fn changing_the_contrast_or_the_selected_match_reshapes_rows() {
         let frame = rex_backend::demo::Demo::new().panes()[0].frame.clone().unwrap();
-        let m = Metrics { size: 14.0, cell: Size::new(8.0, 18.0), scale: 1.0, line: 1.0, icon: 12.0, letter: 0.0, term: TermLook::default() };
+        let m = Metrics { size: 14.0, cell: Size::new(8.0, 18.0), scale: 1.0, line: 1.0, icon: 12.0, letter: 0.0, term: TermLook::default(), weights: None };
         let none = Ink::default();
         assert_ne!(row_hash(&frame, 0, m, 1.0, none), row_hash(&frame, 0, m, 7.0, none));
         assert_eq!(row_hash(&frame, 0, m, 4.5, none), row_hash(&frame, 0, m, 4.5, none));
@@ -2489,6 +2724,18 @@ mod tests {
         for term in [TermLook { ligatures: true, ..m.term }, TermLook { style: crate::look::FontStyle::Bold, ..m.term }] {
             assert_ne!(row_hash(&frame, 0, m, 1.0, none), row_hash(&frame, 0, Metrics { term, ..m }, 1.0, none), "{term:?}");
         }
+    }
+
+    #[test]
+    fn a_variable_font_draws_at_its_weight_and_a_fixed_one_keeps_its_regular_face() {
+        let term = TermLook { weight: crate::look::Weight(300), ..TermLook::default() };
+        let m = Metrics { size: 14.0, cell: Size::new(8.0, 18.0), scale: 1.0, line: 1.0, icon: 12.0, letter: 0.0, term, weights: Some((100, 800)) };
+        assert_eq!(styled(attrs(), &m, false, false).weight, ct::Weight(300));
+        assert_eq!(styled(attrs(), &m, true, false).weight, ct::Weight::BOLD, "bold stays bold");
+        let narrow = Metrics { weights: Some((350, 800)), ..m };
+        assert_eq!(styled(attrs(), &narrow, false, false).weight, ct::Weight(350), "within the font's own range");
+        let fixed = Metrics { weights: None, ..m };
+        assert_eq!(styled(attrs(), &fixed, false, false).weight, ct::Weight::NORMAL);
     }
 
     #[test]

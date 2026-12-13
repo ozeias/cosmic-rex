@@ -134,6 +134,7 @@ mod tests {
             endpoint: format!("ssh://{id}"),
             connect_on_start: true,
             shell: None,
+            folder: None,
         }
     }
 

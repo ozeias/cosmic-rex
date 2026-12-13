@@ -202,6 +202,82 @@ impl BoldItalic {
 
 pub const LINE_HEIGHT: (i16, i16, i16) = (-20, 100, 5);
 
+/// Behavior when closing a session's last tab (or when its last program exits).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LastTab {
+    CloseSession,
+    #[default]
+    KeepSession,
+}
+
+impl LastTab {
+    pub const ALL: [Self; 2] = [Self::CloseSession, Self::KeepSession];
+    pub const LABELS: [&'static str; 2] = ["Close session", "Keep session"];
+}
+
+/// How long closed panes, tabs, and sessions can be restored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UndoClose {
+    Off,
+    #[default]
+    OneMinute,
+    FiveMinutes,
+    TenMinutes,
+}
+
+impl UndoClose {
+    pub const ALL: [Self; 4] = [Self::Off, Self::OneMinute, Self::FiveMinutes, Self::TenMinutes];
+    pub const LABELS: [&'static str; 4] = ["Off", "1 minute", "5 minutes", "10 minutes"];
+
+    /// Hold duration in seconds, or `None` when closes are immediate.
+    pub fn secs(self) -> Option<u32> {
+        match self {
+            Self::Off => None,
+            Self::OneMinute => Some(60),
+            Self::FiveMinutes => Some(300),
+            Self::TenMinutes => Some(600),
+        }
+    }
+}
+
+/// Whether the toolbar stays fixed, floats on top-edge hover, or stays hidden until revealed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolbarBehavior {
+    #[default]
+    Always,
+    OnHover,
+    Hidden,
+}
+
+impl ToolbarBehavior {
+    pub const ALL: [Self; 3] = [Self::Always, Self::OnHover, Self::Hidden];
+    pub const LABELS: [&'static str; 3] = ["Always show", "Show on hover", "Hidden"];
+}
+
+/// Interface settings for toolbar behavior, closing tabs, and Undo close.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TabLook {
+    pub last_tab: LastTab,
+    pub undo_close: UndoClose,
+    pub toolbar: ToolbarBehavior,
+}
+
+/// Variable font stroke weight (CSS scale: 400 regular, 700 bold).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Weight(pub u16);
+
+impl Default for Weight {
+    fn default() -> Self {
+        Self(400)
+    }
+}
+
+impl Weight {
+    /// Allowed `(min, max, step)` before clamping to the font's own axis range.
+    pub const RANGE: (u16, u16, u16) = (100, 900, 100);
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TermLook {
@@ -215,6 +291,8 @@ pub struct TermLook {
     pub selection_rounded: bool,
     pub style: FontStyle,
     pub line_height: i16,
+    /// Applied only to variable fonts (bold text still uses bold).
+    pub weight: Weight,
     pub spacing: i16,
     pub spacing_unit: SpacingUnit,
     /// Only active when character spacing is 0.
@@ -225,6 +303,7 @@ pub struct TermLook {
 impl TermLook {
     pub fn normalize(mut self) -> Self {
         self.line_height = self.line_height.clamp(LINE_HEIGHT.0, LINE_HEIGHT.1);
+        self.weight = Weight(self.weight.0.clamp(Weight::RANGE.0, Weight::RANGE.1));
         let (least, most, _) = self.spacing_unit.range();
         self.spacing = self.spacing.clamp(least, most);
         self
@@ -290,6 +369,8 @@ mod tests {
         assert_eq!((text.normalize().line_height, text.normalize().spacing), (100, -30));
         let points = TermLook { spacing: -40, ..TermLook::default() }.normalize();
         assert_eq!(points.spacing, -3);
+        assert_eq!(TermLook { weight: Weight(5000), ..TermLook::default() }.normalize().weight, Weight(900));
+        assert_eq!(TermLook::default().weight, Weight(400), "regular until set");
     }
 
     #[test]
@@ -327,6 +408,14 @@ mod tests {
         assert_eq!(selected(Fg, Fg, (None, None), text, ground), (Some(text), Some(ground)));
         assert_eq!(selected(Bg, Bg, (None, None), text, ground), (Some(ground), Some(text)));
         assert_eq!(selected(Bg, Fg, (None, None), 0x202020, 0x202020), (Some(0x202020), Some(0x202020)), "nothing to swap");
+    }
+
+    #[test]
+    fn tabs_keep_their_session_and_closes_stay_undoable_for_a_minute_until_set() {
+        let tabs = TabLook::default();
+        assert_eq!((tabs.last_tab, tabs.undo_close.secs(), tabs.toolbar), (LastTab::KeepSession, Some(60), ToolbarBehavior::Always));
+        assert_eq!(UndoClose::Off.secs(), None, "closed for good at once");
+        assert_eq!(UndoClose::TenMinutes.secs(), Some(600), "the longest a server holds a close");
     }
 
     #[test]

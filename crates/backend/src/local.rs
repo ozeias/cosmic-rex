@@ -420,6 +420,8 @@ impl Local {
                 .flat_map(|s| &s.windows)
                 .map(|w| Tab { id: w.id.clone(), label: tab_label(w) })
                 .collect(),
+            // Local sessions close automatically with their last tab.
+            no_tabs: false,
             tab: window.map(|w| w.id.clone()),
             panes: placed
                 .into_iter()

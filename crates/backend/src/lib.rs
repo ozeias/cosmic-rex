@@ -13,6 +13,7 @@ mod frame;
 mod host;
 mod input;
 mod keys;
+mod links;
 mod local;
 mod model;
 mod predict;
@@ -25,6 +26,7 @@ pub use answer::{AnswerKey, Asker, Outcome, Question, Reply, Ticket, pause};
 pub use boxes::{BoxConfig, Boxes, LOCAL, TINTS};
 pub use copy::{CopyMotion, CopyOp, CopyUnit, CopyView, Yank};
 pub use frame::{CellRef, CursorShape, Frame, Underline};
+pub use links::{Link, open_link};
 pub use host::{Button, Host, Key, KeyAction, Mouse, Pointer, Select, Side, Split, Wake};
 pub use keys::{
     KeyCheck, KeyState, add_to_agent_program, check_key, install_key_program, key_state, keys_only_program,
