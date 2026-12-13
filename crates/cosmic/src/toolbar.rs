@@ -6,35 +6,65 @@ use crate::look::ToolbarBehavior;
 use std::time::{Duration, Instant};
 
 /// Top-edge hover band height, kept within the padding above a terminal's first row.
-pub const EDGE: f32 = 8.0;
-pub const HEIGHT: f32 = 48.0;
+const EDGE: f32 = 8.0;
+const HEIGHT: f32 = 48.0;
 /// Hover reveal and hide delays so passing over the edge while leaving the window does not trigger it.
 const REVEAL_AFTER: Duration = Duration::from_millis(80);
 const HIDE_AFTER: Duration = Duration::from_millis(320);
 
+/// Pointer vertical zone for floating toolbar hover tracking.
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+pub enum Zone {
+    Edge,
+    Bar,
+    #[default]
+    Away,
+}
+
+impl Zone {
+    pub fn of(y: Option<f32>) -> Self {
+        match y {
+            Some(y) if (0.0..EDGE).contains(&y) => Self::Edge,
+            Some(y) if (0.0..HEIGHT).contains(&y) => Self::Bar,
+            _ => Self::Away,
+        }
+    }
+}
+
 /// Ephemeral floating toolbar state (not persisted).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 pub struct Reveal {
-    pub hover: bool,
-    pub pinned: bool,
+    hover: bool,
+    pinned: bool,
     /// Keeps the floating bar visible after clicking it (for dropdown menus) until a click elsewhere or Escape.
     pub held: bool,
-    y: Option<f32>,
+    zone: Zone,
+    /// Set when a click cancels a pending reveal so the next pointer move rearms it.
+    rearm: bool,
     deadline: Option<Instant>,
 }
 
 impl Reveal {
-    /// Update pointer height (`None` when leaving the window) and return the next timer deadline, if any.
+    /// Last pointer zone processed by the app, used to filter out redundant moves in the same zone.
+    pub fn heard(&self) -> Option<Zone> {
+        (!self.rearm).then_some(self.zone)
+    }
+
+    /// Update the pointer height (`None` when leaving the window) and return a newly armed timer deadline.
     pub fn pointer(&mut self, y: Option<f32>, now: Instant) -> Option<Instant> {
-        self.y = y;
-        let band = if self.hover { HEIGHT } else { EDGE };
-        let inside = y.is_some_and(|y| (0.0..band).contains(&y));
+        self.zone = Zone::of(y);
+        self.rearm = false;
+        let inside = if self.hover { self.zone != Zone::Away } else { self.zone == Zone::Edge };
         if self.hover == inside {
             self.deadline = None;
             return None;
         }
-        let delay = if inside { REVEAL_AFTER } else { HIDE_AFTER };
-        Some(*self.deadline.get_or_insert(now + delay))
+        if self.deadline.is_some() {
+            return None;
+        }
+        let at = now + if inside { REVEAL_AFTER } else { HIDE_AFTER };
+        self.deadline = Some(at);
+        Some(at)
     }
 
     /// Apply a pending reveal or hide transition once its delay elapses.
@@ -49,10 +79,10 @@ impl Reveal {
 
     /// Handle a click anywhere in the window, cancelling a pending reveal and holding the bar if clicked.
     pub fn press(&mut self, floating: bool) {
-        if !self.hover {
-            self.deadline = None;
+        if !self.hover && self.deadline.take().is_some() {
+            self.rearm = true;
         }
-        self.held = floating && self.y.is_some_and(|y| (0.0..HEIGHT).contains(&y));
+        self.held = floating && self.zone != Zone::Away;
     }
 
     pub fn toggle(&mut self, behavior: ToolbarBehavior) {
@@ -80,7 +110,7 @@ mod tests {
         let mut r = Reveal::default();
         assert_eq!(r.pointer(Some(20.0), t0), None, "below the edge");
         assert_eq!(r.pointer(Some(3.0), t0), Some(ms(80)));
-        assert_eq!(r.pointer(Some(5.0), ms(40)), Some(ms(80)), "moving along the edge keeps the time it came");
+        assert_eq!(r.pointer(Some(5.0), ms(40)), None, "moving along the edge keeps the timer it started");
         assert!(!r.poll(ms(79)) && r.poll(ms(80)) && r.hover);
         assert_eq!(r.pointer(Some(40.0), ms(100)), None, "the bar it brought out keeps it");
         assert_eq!(r.pointer(Some(200.0), ms(200)), Some(ms(520)));
@@ -91,6 +121,21 @@ mod tests {
         assert_eq!(r.pointer(Some(2.0), ms(1100)), Some(ms(1180)));
         assert_eq!(r.pointer(Some(30.0), ms(1150)), None, "a pass over the edge shows nothing");
         assert!(!r.poll(ms(1200)) && !r.hover);
+    }
+
+    #[test]
+    fn only_a_move_into_another_zone_is_worth_sending() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        assert_eq!([3.0, 20.0, 48.0, -1.0].map(|y| Zone::of(Some(y))), [Zone::Edge, Zone::Bar, Zone::Away, Zone::Away]);
+        let mut r = Reveal::default();
+        assert_eq!(r.heard(), Some(Zone::Away), "a move below the bar changes nothing");
+        r.pointer(Some(3.0), t0);
+        assert_eq!(r.heard(), Some(Zone::Edge));
+        r.press(false);
+        assert_eq!(r.heard(), None, "a press that cancelled the wait needs the next move");
+        assert_eq!(r.pointer(Some(4.0), ms(100)), Some(ms(180)), "which arms it again");
+        assert_eq!(r.heard(), Some(Zone::Edge));
     }
 
     #[test]

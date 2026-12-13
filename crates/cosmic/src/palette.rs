@@ -228,11 +228,11 @@ mod tests {
         let bare = entries(Context::default(), &[]);
         assert!(!labels(&bare).contains(&"New tab") && !labels(&bare).contains(&"Change session…"), "no box on screen");
         assert!(labels(&bare).contains(&"Notifications…") && labels(&bare).contains(&"Toolbar layout: Left (sidebar)"));
-        let session = entries(Context { shown: true, session: true, pane: false, toolbar: Toolbar::Above, undo: false, reveal: false }, &[]);
+        let session = entries(Context { shown: true, session: true, pane: false, toolbar: Toolbar::Above, ..Context::default() }, &[]);
         assert!(labels(&session).contains(&"Close session…") && !labels(&session).contains(&"Close tab…"), "no pane");
         assert!(labels(&session).contains(&"New tab"), "a session kept with no tabs gets one");
         assert!(!labels(&session).contains(&"Undo close") && !labels(&session).contains(&"Reveal toolbar"));
-        let full = entries(Context { shown: true, session: true, pane: true, toolbar: Toolbar::Left, undo: false, reveal: false }, &[]);
+        let full = entries(Context { shown: true, session: true, pane: true, toolbar: Toolbar::Left, ..Context::default() }, &[]);
         assert!(labels(&full).contains(&"Split pane right") && labels(&full).contains(&"Toolbar layout: Above"));
         let keys = |label: &str| full.iter().find(|r| r.label == label).and_then(|r| r.hint.clone());
         assert_eq!(keys("Split pane right").as_deref(), Some("Ctrl+Shift+D"));
@@ -247,7 +247,7 @@ mod tests {
 
     #[test]
     fn typing_narrows_by_words_and_puts_the_best_start_first() {
-        let all = || entries(Context { shown: true, session: true, pane: true, toolbar: Toolbar::Above, undo: false, reveal: false }, &[]);
+        let all = || entries(Context { shown: true, session: true, pane: true, toolbar: Toolbar::Above, ..Context::default() }, &[]);
         assert_eq!(labels(&matching(all(), "split down")), ["Split pane down"]);
         assert_eq!(labels(&matching(all(), "  TAB ")[..3]), ["New tab", "Rename tab…", "Close tab…"], "any case, trimmed");
         assert_eq!(labels(&matching(all(), "copy mode")), ["Copy mode"]);
@@ -282,7 +282,7 @@ mod tests {
             action("com.superlogical.terminal.reset", "Reset Terminal", true),
             action("copy_it", "Copy…", false),
         ];
-        let session = Context { shown: true, session: true, pane: false, toolbar: Toolbar::Above, undo: false, reveal: false };
+        let session = Context { shown: true, session: true, pane: false, toolbar: Toolbar::Above, ..Context::default() };
         let rows = entries(session, &actions);
         let at = |label: &str| rows.iter().position(|r| r.label == label).expect(label);
         assert!(at("Open Project…") > at("Send test notification"), "after the built-in commands");

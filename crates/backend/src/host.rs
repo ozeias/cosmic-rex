@@ -2,7 +2,7 @@
 use crate::{
     PaneLink, Size, Snapshot,
     actions::{Answer, Prompts, ServerAction},
-    input::Input,
+    input::{Input, UNANSWERED},
     model::size,
     predict::Predictor,
 };
@@ -27,8 +27,9 @@ use std::{
 /// Further down than any scrollback, so the view returns to the live screen.
 const TO_BOTTOM: isize = 1 << 30;
 const SESSION_LABEL_MAX: usize = 64;
-/// Window to auto-select a newly created session requested with a custom folder.
-const CREATED_WITHIN: Duration = Duration::from_secs(10);
+/// Max time a custom-folder `session.create` waits for the request connection to come up.
+const LINK_WAIT: Duration = Duration::from_secs(8);
+const UNNAMED_SESSION: &str = "the server did not say which session it made";
 
 /// Default cursor shape and the terminals already notified, keyed by `(block, model_ptr)`.
 #[derive(Default)]
@@ -240,7 +241,7 @@ impl Host {
     /// unclaimed, new, and reconnected panes) or set defaults for local shells.
     pub fn set_theme(&self, theme: Option<&crate::Colors>) {
         match &self.0 {
-            Kind::Rex(h) => h.send(HostCommand::Theme(theme.map(|t| t.core().args()))),
+            Kind::Rex(h) => h.set_theme(theme.map(|t| t.core().args())),
             Kind::Local(h) => h.set_theme(theme),
         }
     }
@@ -262,14 +263,9 @@ impl Host {
         match &self.0 {
             Kind::Rex(h) => match h.folder() {
                 None => h.send(HostCommand::CreateSession { label, shell: h.shell() }),
-                // `CreateSession` does not accept a cwd, so call `session.create` directly and
-                // select the new session once listed.
                 Some(cwd) => {
-                    let known = h.core.model.lock().expect("host model").sessions.iter().map(|s| s.session_id.clone()).collect();
-                    *h.created.lock().expect("created") = Some((known, Instant::now() + CREATED_WITHIN));
                     let tab_label = Some(DEFAULT_TAB_LABEL.into());
-                    let new = NewSession { label, tab_label, shell: h.shell(), cwd: Some(cwd), ..Default::default() };
-                    h.send(HostCommand::Request { method: "session.create".into(), payload: new.params(None) });
+                    h.create(NewSession { label, tab_label, shell: h.shell(), cwd: Some(cwd), ..Default::default() });
                 }
             },
             Kind::Local(h) => h.new_session(label.as_deref()),
@@ -311,9 +307,9 @@ impl Host {
     pub fn can_undo_close(&self) -> bool {
         let Kind::Rex(h) = &self.0 else { return false };
         let m = h.core.model.lock().expect("host model");
-        m.connected && m.protocol.api_revision.is_none_or(|api| api >= UNDO_CLOSE_MIN_API_REVISION)
+        m.connected && m.protocol.api_revision_at_least(UNDO_CLOSE_MIN_API_REVISION)
     }
-    /// Destroy an empty session after its last program exits (nothing running to undo).
+    /// Destroy an empty session whose last program exited ([`Snapshot::ended`]), with nothing left to undo.
     pub fn end_empty_session(&self, session: &str) {
         if let Kind::Rex(h) = &self.0 {
             h.send(HostCommand::Request { method: HumanClose::Session.method().into(), payload: json!({"session_id": session}) });
@@ -365,8 +361,8 @@ impl Host {
         fn select(&self, session: String);
         fn open(&self, session: String, window: Option<String>);
         fn zoom(&self, session: &str, block: &str);
-        /// A new tab, starting in `block`'s directory.
-        fn new_tab(&self, session: &str, block: &str);
+        /// Open a new tab starting in `block`'s directory (or the server's default when `None`).
+        fn new_tab(&self, session: &str, block: Option<&str>);
         /// Ends every program in the tab. Only on a confirmed, explicit request; sent once.
         fn close_tab(&self, session: &str, window: &str);
         /// Ends the program in one pane. Only on a confirmed, explicit request; sent once.
@@ -483,8 +479,10 @@ struct Remote {
     folder: Mutex<Option<String>>,
     /// Undo close hold duration in seconds (`None` closes immediately).
     undo_for: Mutex<Option<u32>>,
-    /// Pending `session.create` tracking: previously known session IDs and expiry time.
-    created: Mutex<Option<(HashSet<String>, Instant)>>,
+    /// Theme colors declared to the server, attached to sessions created directly here.
+    theme: Mutex<Option<rexrs::api::terminal::SetTheme>>,
+    /// Currently selected session ID and the block IDs it last contained.
+    shown: Mutex<(Option<String>, Vec<String>)>,
     predictors: Mutex<HashMap<String, Predictor>>,
     /// Each pane's last selection step and its revision, so a release or clear can follow it.
     selections: Mutex<HashMap<String, (u64, Option<selection::Input>)>>,
@@ -507,7 +505,8 @@ fn next_serial() -> u64 {
 impl Remote {
     fn connect(endpoint: String, session: Option<String>, theme: Option<rexrs::api::terminal::SetTheme>) -> Self {
         let label = rex_rune::settings::hostname();
-        let core = HostConnection::spawn_with_prompts(endpoint.clone(), session, None, None, true, theme, label, None, true);
+        let core =
+            HostConnection::spawn_with_prompts(endpoint.clone(), session, None, None, true, theme.clone(), label, None, true);
         // Fetch server version and status on connect for the Server page.
         let _ = core.commands.send(HostCommand::Identify);
         // Request server actions for the palette without declaring client actions so the server
@@ -530,12 +529,69 @@ impl Remote {
             shell: Mutex::default(),
             folder: Mutex::default(),
             undo_for: Mutex::new(Some(DEFAULT_UNDO_CLOSE_SECS)),
-            created: Mutex::default(),
+            theme: Mutex::new(theme),
+            shown: Mutex::default(),
             predictors: Mutex::default(),
             selections: Mutex::default(),
             prompts: Mutex::default(),
             actions: Mutex::default(),
         }
+    }
+
+    fn set_theme(&self, theme: Option<rexrs::api::terminal::SetTheme>) {
+        *self.theme.lock().expect("theme") = theme.clone();
+        self.send(HostCommand::Theme(theme));
+    }
+
+    /// Create a session with a custom folder via `session.create` (including declared theme colors
+    /// unless unsupported) and select its returned ID. Sent once, never retried.
+    fn create(&self, new: NewSession) {
+        let theme = self.theme.lock().expect("theme").clone();
+        let theme = {
+            let mut m = self.core.model.lock().expect("host model");
+            let theme = theme.filter(|_| !m.themes_unsupported);
+            m.theme_declared |= theme.is_some();
+            theme
+        };
+        let payload = new.params(theme.as_ref());
+        let (sender, state, commands) = (self.input.sender(), self.input.state.clone(), self.core.commands.clone());
+        let failed = |e: String| format!("No session was created: {e}");
+        let make = move || {
+            // The request connection opens shortly after the core connection.
+            let end = Instant::now() + LINK_WAIT;
+            while !state.live() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let made = sender.ask("session.create", payload);
+            let made = made.and_then(|answer| answer.recv().unwrap_or_else(|_| Err(UNANSWERED.into())));
+            match made.and_then(|m| m["session_id"].as_str().map(str::to_owned).ok_or_else(|| UNNAMED_SESSION.into())) {
+                Ok(id) => drop(commands.send(HostCommand::Select(id))),
+                Err(e) => state.tell(failed(e)),
+            }
+        };
+        if std::thread::Builder::new().name("cosmic-rex-new-session".into()).spawn(make).is_err() {
+            self.input.state.tell(failed("this computer could not start it".into()));
+        }
+    }
+
+    /// Whether the active session lost its last tab because its programs exited rather than being
+    /// closed by a client.
+    fn ended(&self, m: &HostModel, empty: bool) -> bool {
+        let blocks = || {
+            let layers = m.view().into_iter().flat_map(|v| &v.windows).flat_map(|w| &w.layers);
+            layers.flat_map(|l| &l.blocks).filter_map(|b| b.block_id.as_deref())
+        };
+        let mut shown = self.shown.lock().expect("shown");
+        if shown.0 != m.selected {
+            *shown = (m.selected.clone(), Vec::new());
+        }
+        if blocks().next().is_some() {
+            if !blocks().eq(shown.1.iter().map(String::as_str)) {
+                shown.1 = blocks().map(str::to_owned).collect();
+            }
+            return false;
+        }
+        empty && !shown.1.is_empty() && shown.1.iter().all(|b| self.input.state.exited(b))
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -565,16 +621,7 @@ impl Remote {
             snapshot.actions = actions.actions.clone();
             drop(actions);
             let due = self.claims.lock().expect("claims").due(&live);
-            let created = {
-                let mut created = self.created.lock().expect("created");
-                let waiting = created.take().filter(|(_, until)| Instant::now() < *until);
-                let new = waiting.as_ref().and_then(|(known, _)| live.sessions.iter().find(|s| !known.contains(&s.session_id)));
-                let new = new.map(|s| s.session_id.clone());
-                if new.is_none() {
-                    *created = waiting;
-                }
-                new
-            };
+            snapshot.ended = self.ended(&live, snapshot.no_tabs);
             if !live.connected {
                 snapshot.problem = live
                     .ssh_problem
@@ -582,13 +629,9 @@ impl Remote {
                     .zip(self.target.as_ref())
                     .map(|(p, t)| crate::Problem::from_core(p, t));
             }
-            (snapshot, live.terminals.clone(), performs, (due, created))
+            (snapshot, live.terminals.clone(), performs, due)
         };
-        let (due, created) = due;
         self.take(due);
-        if let Some(session) = created {
-            self.send(HostCommand::Select(session));
-        }
         for p in performs {
             self.send(HostCommand::PerformReply {
                 epoch: p.epoch,
@@ -914,8 +957,8 @@ impl Remote {
             payload: json!({"session_id": session, "block_id": block}),
         });
     }
-    /// A new tab, starting in `block`'s directory.
-    pub fn new_tab(&self, session: &str, block: &str) {
+    /// Open a new tab starting in `block`'s directory (or the server's default when `None`).
+    pub fn new_tab(&self, session: &str, block: Option<&str>) {
         self.send(HostCommand::NewTerminal {
             method: "session.new_window".into(),
             payload: json!({
@@ -924,7 +967,7 @@ impl Remote {
                 "layout": layout::shell_layout(self.shell().as_deref(), None),
                 "focus": true,
             }),
-            cwd_from: block.to_owned(),
+            cwd_from: block.unwrap_or_default().to_owned(),
         });
     }
     /// Ends every program in the tab. Only on a confirmed, explicit request; sent once.
@@ -1097,7 +1140,8 @@ mod tests {
             shell: Mutex::default(),
             folder: Mutex::default(),
             undo_for: Mutex::new(Some(DEFAULT_UNDO_CLOSE_SECS)),
-            created: Mutex::default(),
+            theme: Mutex::default(),
+            shown: Mutex::default(),
             predictors: Mutex::default(),
             selections: Mutex::default(),
             prompts: Mutex::default(),
@@ -1279,7 +1323,7 @@ mod tests {
         };
         let all = |host: &Host| {
             host.new_session(None);
-            host.new_tab("session:a", "block:1");
+            host.new_tab("session:a", Some("block:1"));
             host.split("session:a", "block:1", Split::Right);
         };
         all(&host);
@@ -1290,30 +1334,73 @@ mod tests {
     }
 
     #[test]
-    fn a_new_session_with_a_folder_starts_there_and_opens_once_listed() {
-        let (remote, sent, _typed) = intercepted(None, true);
-        let listed = |id: &str| serde_json::from_value(json!({"session_id": id, "label": id})).unwrap();
-        remote.core.model.lock().unwrap().sessions = vec![listed("session:a")];
+    fn a_new_session_with_a_folder_starts_there_in_the_declared_colors_and_opens_by_its_id() {
+        let (remote, sent, mut typed) = intercepted(None, true);
         let host = Host(Kind::Rex(Box::new(remote)));
+        let Kind::Rex(remote) = &host.0 else { unreachable!() };
+        host.set_theme(Some(&crate::Colors { background: Some(0x102030), ..Default::default() }));
+        assert!(matches!(sent.try_recv(), Ok(HostCommand::Theme(Some(_)))));
         host.set_shell(Some("zsh".into()));
         host.set_folder(Some("/srv/app".into()));
+        let ask = |typed: &mut UnboundedReceiver<Outgoing>| {
+            let end = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(asked) = typed.try_recv() {
+                    return asked;
+                }
+                assert!(Instant::now() < end, "asked where the answer comes back");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
         host.new_session(Some("deploy"));
-        let Ok(HostCommand::Request { method, payload }) = sent.try_recv() else { panic!("asks the server itself") };
-        assert_eq!(method, "session.create");
-        assert_eq!(payload["label"], "deploy");
-        assert_eq!(payload["initial_windows"][0]["layout"]["block"]["options"]["cwd"], "/srv/app");
-        assert_eq!(payload["initial_windows"][0]["layout"]["block"]["options"]["shell"], "zsh");
-        let Kind::Rex(remote) = &host.0 else { unreachable!() };
-        let _ = host.snapshot();
-        assert!(sent.try_recv().is_err(), "nothing to open before it is listed");
-        remote.core.model.lock().unwrap().sessions.push(listed("session:new"));
-        let _ = host.snapshot();
-        assert!(matches!(sent.try_recv(), Ok(HostCommand::Select(id)) if id == "session:new"));
-        let _ = host.snapshot();
-        assert!(sent.try_recv().is_err(), "opened once");
+        let asked = ask(&mut typed);
+        let options = &asked.payload["initial_windows"][0]["layout"]["block"]["options"];
+        assert_eq!((asked.method, &asked.payload["label"]), ("session.create", &json!("deploy")));
+        assert_eq!((&options["cwd"], &options["shell"]), (&json!("/srv/app"), &json!("zsh")));
+        assert_eq!(options["theme"]["background"], "#102030", "in the colors every other terminal gets");
+        assert!(remote.core.model.lock().unwrap().theme_declared);
+        assert!(sent.try_recv().is_err(), "nothing to open before the answer");
+        asked.reply.expect("answered").send(Ok(json!({"session_id": "session:new"}))).unwrap();
+        let opened = sent.recv_timeout(Duration::from_secs(5));
+        assert!(matches!(opened, Ok(HostCommand::Select(id)) if id == "session:new"), "the one it made, not a guess");
+
+        remote.core.model.lock().unwrap().themes_unsupported = true;
+        host.new_session(None);
+        let asked = ask(&mut typed);
+        assert!(asked.payload["initial_windows"][0]["layout"]["block"]["options"]["theme"].is_null(), "refused colors");
+        asked.reply.unwrap().send(Err("no room".into())).unwrap();
+        remote.input.wake.recv_timeout(Duration::from_secs(5)).expect("woken");
+        assert_eq!(host.snapshot().notice.as_deref(), Some("No session was created: no room"));
+        assert!(sent.try_recv().is_err(), "nothing opened");
         host.set_folder(None);
         host.new_session(None);
         assert!(matches!(sent.try_recv(), Ok(HostCommand::CreateSession { .. })), "the core's own way without a folder");
+    }
+
+    #[test]
+    fn only_a_session_whose_last_programs_exited_has_ended() {
+        let (remote, _sent, _typed) = intercepted(None, true);
+        let empty = |m: &mut HostModel| m.views.get_mut("session:a").unwrap().windows.clear();
+        let event = |kind: &str, payload: Value| {
+            json!({"type": "session_event", "payload": {"session_id": "session:a", "event": {"type": kind, "payload": payload}}})
+        };
+        let exited = |creator: &str| {
+            let payload = json!({"block_id": "block:1", "creator_name": creator, "name": "child_exited", "payload": {"exit_code": 0}});
+            event("block_event", payload)
+        };
+        remote.input.state.heard(&event("block_closed", json!({"block_id": "block:1"})));
+        remote.input.state.heard(&exited("com.example.other"));
+        empty(&mut remote.core.model.lock().unwrap());
+        let s = remote.snapshot();
+        assert!(s.no_tabs && !s.ended, "another device closed it: Undo close may bring it back");
+
+        let (remote, _sent, _typed) = intercepted(None, true);
+        empty(&mut remote.core.model.lock().unwrap());
+        assert!(!remote.snapshot().ended, "held for Undo close: its program still runs");
+        remote.input.state.heard(&exited(rex_rune::connection::activity::TERMINAL));
+        assert!(remote.snapshot().ended, "its program exited, whichever connection heard first");
+        remote.core.model.lock().unwrap().selected = Some("session:b".into());
+        assert!(!remote.snapshot().ended, "another session");
     }
 
     #[test]
@@ -1332,6 +1419,10 @@ mod tests {
         assert_eq!((method.as_str(), payload), ("session.destroy", json!({"session_id": "session:a"})), "no undo flag");
         host.undo_close();
         assert!(matches!(sent.try_recv(), Ok(HostCommand::UndoClose { epoch: 7 })), "only on the connection asked on");
+        assert!(!host.can_undo_close(), "the core refuses it until the server says its API revision");
+        if let Kind::Rex(h) = &host.0 {
+            h.core.model.lock().unwrap().protocol.api_revision = Some(UNDO_CLOSE_MIN_API_REVISION);
+        }
         assert!(host.can_undo_close());
         host.end_empty_session("session:b");
         assert!(matches!(sent.try_recv(), Ok(HostCommand::Request { method, .. }) if method == "session.destroy"));

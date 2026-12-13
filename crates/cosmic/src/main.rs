@@ -208,15 +208,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug)]
-enum WindowCommand {
-    Drag,
-    Close,
-    Maximize,
-    Minimize,
-    Menu,
-}
-
 #[derive(Clone, Debug)]
 enum Message {
     /// Something changed on this box: take a new snapshot of it.
@@ -264,11 +255,10 @@ enum Message {
     Panes(look::PaneLook),
     TermLook(look::TermLook),
     TabLook(look::TabLook),
-    UndoClose,
     Pointer(Option<f32>),
     Pressed,
     RevealTick,
-    Window(WindowCommand),
+    Window(cosmic::app::Action),
     Theme(bool, String),
     ThemesRead(Arc<[rex_backend::Theme]>),
     ThemeQuery(String),
@@ -1056,16 +1046,14 @@ impl App {
             _ => {}
         }
         let Some((config, now)) = self.here() else { return Task::none() };
-        // Allow opening a tab in a session that was kept open with no tabs.
-        if let (Shortcut::NewTab, Some(host), Some(session), true) = (shortcut, self.host(), now.session.as_deref(), now.no_tabs) {
-            host.new_tab(session, "");
+        let (Some(host), Some(session)) = (self.host(), now.session.as_deref()) else { return Task::none() };
+        let block = pane.or(now.focused());
+        // New tabs inherit the focused pane's folder, or use the server's default if the session has no tabs.
+        if shortcut == Shortcut::NewTab {
+            host.new_tab(session, block);
             return Task::none();
         }
-        let (Some(host), Some(session), Some(block)) =
-            (self.host(), now.session.as_deref(), pane.or(now.focused()))
-        else {
-            return Task::none();
-        };
+        let Some(block) = block else { return Task::none() };
         match shortcut {
             Shortcut::Copy => {
                 let block = block.to_owned();
@@ -1093,7 +1081,6 @@ impl App {
                     });
                 }
             }
-            Shortcut::NewTab => host.new_tab(session, block),
             Shortcut::SplitRight => host.split(session, block, Split::Right),
             Shortcut::SplitDown => host.split(session, block, Split::Down),
             Shortcut::Tab(next) => {
@@ -1135,7 +1122,8 @@ impl App {
             | Shortcut::PaneMenu
             | Shortcut::Settings
             | Shortcut::Sidebar
-            | Shortcut::RevealToolbar => {}
+            | Shortcut::RevealToolbar
+            | Shortcut::NewTab => {}
         }
         Task::none()
     }
@@ -1379,7 +1367,12 @@ impl App {
             C::Page(page) => self.update(Message::View(ui::ViewCommand::Page(page))),
             C::AddHost => self.update(Message::AddBox),
             C::TestNotification => self.update(Message::TestNotification),
-            C::UndoClose => self.update(Message::UndoClose),
+            C::UndoClose => {
+                if let Some(host) = self.host() {
+                    host.undo_close();
+                }
+                Task::none()
+            }
             C::Key(shortcut) => self.shortcut(shortcut),
             C::Server(name) => {
                 if let Some(host) = self.host() {
@@ -1496,6 +1489,18 @@ impl App {
             eprintln!("could not save the last session: {error}");
         }
         self.last = Some(now);
+    }
+}
+
+fn edit_sheet(c: &BoxConfig, address: String) -> Dialog {
+    Dialog::Add {
+        label: c.label.clone(),
+        address,
+        shell: c.shell.clone().unwrap_or_default(),
+        folder: c.folder.clone().unwrap_or_default(),
+        error: None,
+        editing: Some(c.id.clone()),
+        tailnet: None,
     }
 }
 
@@ -2218,15 +2223,24 @@ impl Application for App {
                 _ => None,
             }
         }));
-        if self.tabs.toolbar != look::ToolbarBehavior::Always {
-            all.push(cosmic::iced::event::listen_with(|event, _, _| {
-                use cosmic::iced::{Event, mouse};
-                match event {
-                    Event::Mouse(mouse::Event::CursorMoved { position }) => Some(Message::Pointer(Some(position.y))),
-                    Event::Mouse(mouse::Event::CursorLeft) => Some(Message::Pointer(None)),
-                    Event::Mouse(mouse::Event::ButtonPressed(_)) => Some(Message::Pressed),
+        if self.tabs.toolbar != look::ToolbarBehavior::Always
+            && let Some(main) = self.core.main_window_id()
+        {
+            use cosmic::iced::{Event, mouse};
+            // Filter to main-window zone changes so ordinary cursor moves do not rebuild the view.
+            all.push(
+                cosmic::iced::event::listen_with(|event, _, window| match event {
+                    Event::Mouse(mouse::Event::CursorMoved { position }) => Some((window, Some(position.y))),
+                    Event::Mouse(mouse::Event::CursorLeft) => Some((window, None)),
                     _ => None,
-                }
+                })
+                .with((main, self.reveal.heard()))
+                .filter_map(|((main, heard), (window, y))| {
+                    (window == main && heard != Some(toolbar::Zone::of(y))).then_some(Message::Pointer(y))
+                }),
+            );
+            all.push(cosmic::iced::event::listen_with(|event, _, _| {
+                matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))).then_some(Message::Pressed)
             }));
         }
         if self.switcher.is_some() {
@@ -2264,17 +2278,16 @@ impl Application for App {
                     return self.refresh();
                 };
                 let before = &self.now[at].1;
-                // Apply Close session when the last program exits in the active session.
+                // Close the active session once its last program exits, leaving client-initiated
+                // closes alone so Undo close still works.
                 let emptied = self.tabs.last_tab == look::LastTab::CloseSession
                     && !self.focus.is_empty()
                     && self.current.as_ref() == Some(&id)
-                    && new.no_tabs
-                    && new.session.is_some()
-                    && before.session == new.session
-                    && !before.tabs.iter().all(|t| self.closing(&t.id));
+                    && new.ended
+                    && !(before.ended && before.session == new.session);
                 self.now[at].1 = new;
-                if emptied && let (Some(host), Some(session)) = (self.boxes.host(&id), self.now[at].1.session.clone()) {
-                    host.end_empty_session(&session);
+                if emptied && let (Some(host), Some(session)) = (self.boxes.host(&id), self.now[at].1.session.as_deref()) {
+                    host.end_empty_session(session);
                 }
                 self.track(&id);
                 let requests = self.requests(&id);
@@ -2329,7 +2342,7 @@ impl Application for App {
             Message::Grid(Action::PastePrimary(_)) if self.copy.is_some() => {}
             Message::Grid(Action::OpenLink(uri)) => {
                 return Task::perform(rex_backend::open_link(uri.clone()), move |r| {
-                    cosmic::Action::App(Message::LinkOpened(uri.clone(), r))
+                    cosmic::Action::App(Message::LinkOpened(uri, r))
                 });
             }
             Message::LinkOpened(uri, opened) => self.pane_problem = opened.err().map(|e| format!("Couldn't open {uri}: {e}")),
@@ -2700,14 +2713,10 @@ impl Application for App {
                     self.save("the tab settings", |s| s.set(TABS_KEY, tabs));
                 }
             }
-            Message::UndoClose => {
-                if let Some(host) = self.host() {
-                    host.undo_close();
-                }
-            }
             Message::Pointer(y) => {
                 if let Some(at) = self.reveal.pointer(y, Instant::now()) {
-                    return self.reveal_tick(at);
+                    let wait = at.saturating_duration_since(Instant::now());
+                    return Task::perform(rex_backend::pause(wait), |()| cosmic::Action::App(Message::RevealTick));
                 }
             }
             Message::Pressed => {
@@ -2717,17 +2726,7 @@ impl Application for App {
             Message::RevealTick => {
                 self.reveal.poll(Instant::now());
             }
-            Message::Window(command) => {
-                use cosmic::app::Action as A;
-                let action = match command {
-                    WindowCommand::Drag => A::Drag,
-                    WindowCommand::Close => A::Close,
-                    WindowCommand::Maximize => A::Maximize,
-                    WindowCommand::Minimize => A::Minimize,
-                    WindowCommand::Menu => A::ShowWindowMenu,
-                };
-                return Task::done(cosmic::Action::Cosmic(action));
-            }
+            Message::Window(action) => return Task::done(cosmic::Action::Cosmic(action)),
             Message::Theme(dark, id) => {
                 self.themes.pair.set(dark, id);
                 let (key, id) = if dark { (THEME_DARK_KEY, &self.themes.pair.dark) } else { (THEME_LIGHT_KEY, &self.themes.pair.light) };
@@ -2973,17 +2972,7 @@ impl Application for App {
                     }
                 }
             }
-            Message::UseEndpoint(id, endpoint) => {
-                self.dialog = self.boxes.config(&id).map(|c| Dialog::Add {
-                    label: c.label.clone(),
-                    address: endpoint,
-                    shell: c.shell.clone().unwrap_or_default(),
-                    folder: c.folder.clone().unwrap_or_default(),
-                    error: None,
-                    editing: Some(c.id.clone()),
-                    tailnet: None,
-                });
-            }
+            Message::UseEndpoint(id, endpoint) => self.dialog = self.boxes.config(&id).map(|c| edit_sheet(c, endpoint)),
             Message::LocalServer(Ok(started)) => {
                 // Connect now rather than at the link's next retry.
                 if started
@@ -3136,15 +3125,7 @@ impl Application for App {
             Message::Key(_) => {}
             Message::EditBox(id) => {
                 self.switcher = None;
-                self.dialog = self.boxes.config(&id).map(|c| Dialog::Add {
-                    label: c.label.clone(),
-                    address: c.endpoint.clone(),
-                    shell: c.shell.clone().unwrap_or_default(),
-                    folder: c.folder.clone().unwrap_or_default(),
-                    error: None,
-                    editing: Some(c.id.clone()),
-                    tailnet: None,
-                });
+                self.dialog = self.boxes.config(&id).map(|c| edit_sheet(c, c.endpoint.clone()));
             }
             Message::Draft(field, value) => {
                 if let Some(Dialog::Add { label, address, shell, folder, error, .. }) = &mut self.dialog {
@@ -3162,16 +3143,15 @@ impl Application for App {
                     return Task::none();
                 };
                 let all = self.boxes.configs();
-                let saved = match editing.as_deref().and_then(|id| all.iter().find(|c| c.id == id)) {
-                    Some(old) => old.edited(label, address, &all).and_then(|new| new.with_shell(shell)?.with_folder(folder)).and_then(|new| {
-                        let id = new.id.clone();
-                        self.boxes.replace(new).map(|()| id)
-                    }),
-                    None => BoxConfig::new(label, address, &all).and_then(|new| new.with_shell(shell)?.with_folder(folder)).and_then(|new| {
-                        let id = new.id.clone();
-                        self.boxes.add(new).map(|()| id)
-                    }),
+                let old = editing.as_deref().and_then(|id| all.iter().find(|c| c.id == id));
+                let made = match old {
+                    Some(old) => old.edited(label, address, &all),
+                    None => BoxConfig::new(label, address, &all),
                 };
+                let saved = made.and_then(|new| new.with_shell(shell)?.with_folder(folder)).and_then(|new| {
+                    let id = new.id.clone();
+                    if old.is_some() { self.boxes.replace(new) } else { self.boxes.add(new) }.map(|()| id)
+                });
                 match saved {
                     Ok(id) => {
                         self.dialog = None;
@@ -3341,12 +3321,16 @@ impl Application for App {
             strip = strip.popup(ui::palette(view));
         }
         let page = widget::column::with_capacity(2).push(strip).push(self.screen());
-        if !self.toolbar_floats() {
+        if self.tabs.toolbar == look::ToolbarBehavior::Always {
             return page.into();
         }
-        // Stack over the panes without shifting them so terminals are never resized.
-        let bar = widget::column::with_capacity(2).push(self.floating_toolbar()).push(widget::space::vertical());
-        cosmic::iced::widget::stack![page, bar].into()
+        // Keep `page` as the first stack layer whether or not the bar floats so panes keep their
+        // widget state without resizing terminals.
+        let mut layers = cosmic::iced::widget::Stack::with_capacity(2).push(page);
+        if self.toolbar_floats() {
+            layers = layers.push(widget::column::with_capacity(2).push(self.floating_toolbar()).push(widget::space::vertical()));
+        }
+        layers.into()
     }
 }
 
@@ -3363,37 +3347,33 @@ impl App {
         toolbar::floats(self.tabs.toolbar, &self.reveal, self.switcher.is_some())
     }
 
-    fn reveal_tick(&self, at: Instant) -> Task<Message> {
-        let wait = at.saturating_duration_since(Instant::now());
-        Task::perform(rex_backend::pause(wait), |()| cosmic::Action::App(Message::RevealTick))
-    }
-
     /// Floating equivalent of libcosmic's header bar with window controls.
     fn floating_toolbar(&self) -> Element<'_, Message> {
         // Match libcosmic's focused state and corner radius.
         let focused = self.core.focus_chain().iter().any(|w| Some(*w) == self.core.main_window_id());
         let sharp = self.core.window.sharp_corners;
+        use cosmic::app::Action as A;
         let mut header = widget::header_bar()
             .focused(focused)
             .maximized(self.core.window.is_maximized)
             .sharp_corners(sharp)
-            .on_drag(Message::Window(WindowCommand::Drag))
-            .on_right_click(Message::Window(WindowCommand::Menu))
-            .on_double_click(Message::Window(WindowCommand::Maximize));
+            .on_drag(Message::Window(A::Drag))
+            .on_right_click(Message::Window(A::ShowWindowMenu))
+            .on_double_click(Message::Window(A::Maximize));
         if self.core.window.show_close {
-            header = header.on_close(Message::Window(WindowCommand::Close));
+            header = header.on_close(Message::Window(A::Close));
         }
         if self.core.window.show_maximize && cosmic::config::show_maximize() {
-            header = header.on_maximize(Message::Window(WindowCommand::Maximize));
+            header = header.on_maximize(Message::Window(A::Maximize));
         }
         if self.core.window.show_minimize && cosmic::config::show_minimize() {
-            header = header.on_minimize(Message::Window(WindowCommand::Minimize));
+            header = header.on_minimize(Message::Window(A::Minimize));
         }
         if self.toolbar == ui::Toolbar::Left {
             let toggle = widget::nav_bar_toggle()
                 .active(self.core.nav_bar_active())
                 .selected(focused)
-                .on_toggle(Message::Key(Shortcut::Sidebar));
+                .on_toggle(Message::Window(A::ToggleNavBar));
             header = header.start(toggle);
         }
         for element in self.header_start() {
@@ -3402,13 +3382,7 @@ impl App {
         for element in self.header_end() {
             header = header.end(element);
         }
-        let line = widget::container(widget::space::horizontal()).width(Length::Fill).height(1).class(
-            cosmic::theme::Container::custom(|theme| widget::container::Style {
-                background: Some(cosmic::iced::Background::Color(theme.cosmic().bg_divider().into())),
-                ..Default::default()
-            }),
-        );
-        widget::container(widget::column::with_capacity(2).push(header).push(line))
+        widget::container(widget::column::with_capacity(2).push(header).push(widget::divider::horizontal::default()))
             .width(Length::Fill)
             .class(cosmic::theme::Container::custom(move |theme| {
                 let c = theme.cosmic();

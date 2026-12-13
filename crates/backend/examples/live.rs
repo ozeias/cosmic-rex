@@ -340,6 +340,16 @@ impl Drop for Private {
     }
 }
 
+/// Run `check` on a fresh private server, printing its log on failure (after hosts are dropped).
+fn privately(check: impl FnOnce(&Private) -> Check) -> Check {
+    let private = Private::start()?;
+    let checked = check(&private);
+    if checked.is_err() {
+        println!("      private server log:\n{}", private.log());
+    }
+    checked
+}
+
 /// Verify that server actions load and a block action runs on the pane.
 fn acted(host: &Host, block: &str) -> Check {
     let actions = until("the server's actions", 15, || Some(host.snapshot().actions).filter(|a| !a.is_empty()))?;
@@ -437,9 +447,8 @@ fn found(host: &Host, block: &str) -> Check {
 
 /// Verify that a config action's prompt reaches the app, receives the answer, and queues `session.select`.
 fn asked() -> Check {
-    let private = Private::start()?;
-    let host = Host::connect(private.endpoint(), None);
-    let checked = (|| {
+    privately(|private| {
+        let host = Host::connect(private.endpoint(), None);
         until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
         host.new_session(Some("live-ask"));
         let session = until("its session", 20, || host.snapshot().session)?;
@@ -468,21 +477,15 @@ fn asked() -> Check {
         })?;
         pass("the answer reaches the action, the question closes, and the action's session.select arrives");
         Ok(())
-    })();
-    drop(host);
-    if checked.is_err() {
-        println!("      private server log:\n{}", private.log());
-    }
-    checked
+    })
 }
 
 /// Verify theme declaration, live theme switching, and new-tab inheritance on an isolated server.
 fn themed() -> Check {
-    let private = Private::start()?;
-    let first = Colors { background: Some(0x102030), foreground: Some(0xa0b0c0), palette: vec![(1, 0x123456)], ..Colors::default() };
-    let host = Host::connect_themed(private.endpoint(), None, Some(&first));
-    let colours = |s: &Snapshot| s.panes.first().and_then(|p| p.frame.as_ref()).map(|f| (f.bg(), f.fg()));
-    let checked = (|| {
+    privately(|private| {
+        let first = Colors { background: Some(0x102030), foreground: Some(0xa0b0c0), palette: vec![(1, 0x123456)], ..Colors::default() };
+        let host = Host::connect_themed(private.endpoint(), None, Some(&first));
+        let colours = |s: &Snapshot| s.panes.first().and_then(|p| p.frame.as_ref()).map(|f| (f.bg(), f.fg()));
         until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
         host.new_session(Some("live-theme"));
         let session = until("its session", 20, || host.snapshot().session)?;
@@ -505,7 +508,7 @@ fn themed() -> Check {
         host.set_theme(Some(&second));
         until("the new colours", 20, || (colours(&host.snapshot()) == Some((0x302010, 0xc0b0a0))).then_some(()))?;
         pass("choosing another theme recolours the pane");
-        host.new_tab(&session, &block);
+        host.new_tab(&session, Some(&block));
         until("a new tab in the new colours", 20, || {
             let s = host.snapshot();
             let fresh = s.tabs.len() == 2 && s.panes.first().is_some_and(|p| p.block != block);
@@ -513,19 +516,13 @@ fn themed() -> Check {
         })?;
         pass("a new tab starts in them");
         Ok(())
-    })();
-    drop(host);
-    if checked.is_err() {
-        println!("      private server log:\n{}", private.log());
-    }
-    checked
+    })
 }
 
 /// Verify Rex's focus-based sizing rule on an isolated server.
 fn fronted() -> Check {
-    let private = Private::start()?;
-    let host = Host::connect(private.endpoint(), None);
-    let checked = (|| {
+    privately(|private| {
+        let host = Host::connect(private.endpoint(), None);
         until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
         host.new_session(Some("live-front"));
         let session = until("its session", 20, || host.snapshot().session)?;
@@ -559,20 +556,14 @@ fn fronted() -> Check {
         pass("and this window takes it again when it next comes forward");
         drop(other);
         Ok(())
-    })();
-    drop(host);
-    if checked.is_err() {
-        println!("      private server log:\n{}", private.log());
-    }
-    checked
+    })
 }
 
 /// Verify that a box's configured default shell is used for new sessions and tabs.
 fn shelled() -> Check {
-    let private = Private::start()?;
-    let host = Host::connect(private.endpoint(), None);
-    host.set_shell(Some("/bin/sh".into()));
-    let checked = (|| {
+    privately(|private| {
+        let host = Host::connect(private.endpoint(), None);
+        host.set_shell(Some("/bin/sh".into()));
         until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
         let runs_sh = |what: &str, old: Option<&str>| -> Result<String, String> {
             let live = |s: &Snapshot| s.panes.first().filter(|p| p.live() && Some(p.block.as_str()) != old).map(|p| p.block.clone());
@@ -590,16 +581,11 @@ fn shelled() -> Check {
         let session = until("its session", 20, || host.snapshot().session)?;
         let block = runs_sh("the new session's pane", None)?;
         pass("a new session starts the box's default shell");
-        host.new_tab(&session, &block);
+        host.new_tab(&session, Some(&block));
         runs_sh("the new tab's pane", Some(&block))?;
         pass("and so does a new tab");
         Ok(())
-    })();
-    drop(host);
-    if checked.is_err() {
-        println!("      private server log:\n{}", private.log());
-    }
-    checked
+    })
 }
 
 /// Verify OSC 8 hyperlinks and plain URLs are detected at their screen cells.
@@ -620,41 +606,75 @@ fn linked(host: &Host, block: &str) -> Check {
     ensure(frame.link_at(1, row).is_none() && frame.link_at(13, row).is_none(), "the words around them are not links")
 }
 
-/// Verify a box's default folder is used for new sessions and the session is selected once listed.
+/// Verify a box's default folder and declared colors apply to new sessions, and that our session
+/// stays selected even if another client creates one at the same time.
 fn foldered() -> Check {
-    let private = Private::start()?;
-    let folder = private.dir.0.join("home").join("work dir");
-    std::fs::DirBuilder::new().mode(0o700).create(&folder).map_err(|e| format!("folder: {e}"))?;
-    let folder = folder.to_str().ok_or("the folder's path is not UTF-8")?.to_owned();
-    let host = Host::connect(private.endpoint(), None);
-    host.set_shell(Some("/bin/sh".into()));
-    host.set_folder(Some(folder.clone()));
-    let checked = (|| {
+    privately(|private| {
+        let folder = private.dir.0.join("home").join("work dir");
+        std::fs::DirBuilder::new().mode(0o700).create(&folder).map_err(|e| format!("folder: {e}"))?;
+        let folder = folder.to_str().ok_or("the folder's path is not UTF-8")?.to_owned();
+        let declared = Colors { background: Some(0x102030), foreground: Some(0xa0b0c0), ..Colors::default() };
+        let host = Host::connect_themed(private.endpoint(), None, Some(&declared));
+        host.set_shell(Some("/bin/sh".into()));
+        host.set_folder(Some(folder.clone()));
         until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
+        let theirs = NewSession { label: Some("live-other".into()), ..NewSession::default() };
+        let _other = HostConnection::spawn(private.endpoint(), None, Some(theirs), None, true, None);
         host.new_session(Some("live-folder"));
-        let block = until("the new session to be shown", 20, || {
+        let ours = || {
             let s = host.snapshot();
             let ours = s.sessions.iter().find(|x| x.label == "live-folder")?;
-            (s.session.as_deref() == Some(ours.id.as_str())).then_some(())?;
-            s.panes.first().filter(|p| p.live()).map(|p| p.block.clone())
-        })?;
+            (s.session.as_deref() == Some(ours.id.as_str())).then_some(s)
+        };
+        let block = until("the new session to be shown", 20, || ours()?.panes.first().filter(|p| p.live()).map(|p| p.block.clone()))?;
+        until("the other device's session", 20, || host.snapshot().sessions.iter().any(|x| x.label == "live-other").then_some(()))?;
+        ensure(ours().is_some(), "the session made here stays shown, not the other device's")?;
+        let colours = |s: &Snapshot| s.panes.first().and_then(|p| p.frame.as_ref()).map(|f| (f.bg(), f.fg()));
+        until("the declared colors", 20, || (colours(&host.snapshot()) == Some((0x102030, 0xa0b0c0))).then_some(()))?;
         run(&host, &block, r#"echo "DIR-$PWD""#);
         let want = format!("DIR-{folder}");
-        let found = until("the new session's folder", 15, || {
+        until("the new session's folder", 15, || {
             screen(&host.snapshot()).lines().any(|l| l.trim() == want).then_some(())
-        });
-        if found.is_err() {
-            println!("      screen:\n{}", screen(&host.snapshot()));
-        }
-        found?;
-        pass("a new session starts in the box's default folder and is shown");
+        })
+        .inspect_err(|_| println!("      screen:\n{}", screen(&host.snapshot())))?;
+        pass("a new session starts in the box's default folder with the declared colors and stays selected");
         Ok(())
-    })();
-    drop(host);
-    if checked.is_err() {
-        println!("      private server log:\n{}", private.log());
-    }
-    checked
+    })
+}
+
+/// Verify `Snapshot::ended` is set only when the last program exits, not when another device closes the tab.
+fn exited() -> Check {
+    privately(|private| {
+        let host = Host::connect(private.endpoint(), None);
+        host.set_shell(Some("/bin/sh".into()));
+        until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
+        host.new_session(Some("live-exit"));
+        let session = until("its session", 20, || host.snapshot().session)?;
+        let tab = until("its tab", 20, || {
+            let s = host.snapshot();
+            s.panes.first().filter(|p| p.live())?;
+            s.tab
+        })?;
+        let other = HostConnection::spawn(private.endpoint(), Some(session.clone()), None, None, true, None);
+        until("the other client to open the session", 20, || {
+            let m = other.model.lock().unwrap();
+            (m.connected && m.selected.as_ref() == Some(&session)).then_some(())
+        })?;
+        let close = serde_json::json!({"session_id": session, "window_id": tab});
+        other.commands.send(HostCommand::Request { method: HumanClose::Tab.method().into(), payload: close }).map_err(|e| e.to_string())?;
+        until("the tab to close", 20, || host.snapshot().no_tabs.then_some(()))?;
+        std::thread::sleep(Duration::from_secs(2));
+        ensure(!host.snapshot().ended, "a tab another device closed does not end the session")?;
+        host.new_tab(&session, None);
+        let block = until("a new tab", 20, || host.snapshot().panes.first().filter(|p| p.live()).map(|p| p.block.clone()))?;
+        run(&host, &block, "exit");
+        until("the session to end", 20, || host.snapshot().ended.then_some(()))?;
+        pass("a session ends when its last program exits, not when another device closes its tab");
+        host.end_empty_session(&session);
+        until("the session to go", 20, || (!host.snapshot().sessions.iter().any(|s| s.id == session)).then_some(()))?;
+        pass("Close session then removes it");
+        Ok(())
+    })
 }
 
 /// Verify that an unnamed tab and its pane display the program's terminal title.
@@ -867,7 +887,7 @@ fn tabs(host: &Host, block: &str, session: &str) -> Check {
     pass("closing a pane closes only that pane");
     let first = host.snapshot().tabs;
     ensure(first.len() == 1, "the throwaway session starts with one tab")?;
-    host.new_tab(session, block);
+    host.new_tab(session, Some(block));
     let new = until("the new tab", 15, || {
         host.snapshot().tabs.into_iter().find(|t| first.iter().all(|f| f.id != t.id))
     })?;
@@ -883,11 +903,8 @@ fn tabs(host: &Host, block: &str, session: &str) -> Check {
     host.undo_close();
     let back = until("the closed tab to come back", 15, || {
         host.snapshot().tabs.into_iter().find(|t| t.label == "live-renamed")
-    });
-    if back.is_err() {
-        println!("      notice: {:?}", host.snapshot().notice);
-    }
-    let back = back?;
+    })
+    .inspect_err(|_| println!("      notice: {:?}", host.snapshot().notice))?;
     pass("Undo close brings the closed tab back");
     host.close_tab(session, &back.id);
     until("the tab to close again", 15, || (host.snapshot().tabs == first).then_some(()))?;
@@ -1021,7 +1038,7 @@ fn main() {
     let cleaned = until("cleanup", 20, || (!ids().contains(&session)).then_some(()))
         .and_then(|()| ensure(others.is_subset(&ids()), "throwaway session removed, every other session still there"));
     if result.is_ok() {
-        result = cleaned.and_then(|()| asked()).and_then(|()| themed()).and_then(|()| fronted()).and_then(|()| shelled()).and_then(|()| foldered());
+        result = cleaned.and_then(|()| [asked, themed, fronted, shelled, foldered, exited].into_iter().try_for_each(|check| check()));
     } else if let Err(e) = cleaned {
         println!("FAIL  {e}");
     }

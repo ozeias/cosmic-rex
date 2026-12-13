@@ -112,21 +112,23 @@ pub fn default_shell(given: &str) -> Result<Option<String>, String> {
     Ok((!given.is_empty()).then(|| given.to_owned()))
 }
 
-const FOLDER_MAX: usize = 4096;
-
-/// Validate a default folder (an absolute path on that machine, or empty for the server's default).
+/// Validate a default folder using the core's path rules (`recent_paths::valid`), or empty for the server's default.
 pub fn default_folder(given: &str) -> Result<Option<String>, String> {
+    use rex_rune::settings::recent_paths::{PATH_MAX, refused};
     let given = given.trim();
-    if given.chars().count() > FOLDER_MAX {
-        return Err(format!("Keep the folder under {FOLDER_MAX} characters"));
+    if given.is_empty() {
+        return Ok(None);
     }
-    if crate::plain(given, FOLDER_MAX) != given {
+    if given.len() > PATH_MAX {
+        return Err(format!("Keep the folder path under {PATH_MAX} bytes"));
+    }
+    if given.chars().any(refused) {
         return Err("Enter a folder path without control characters".into());
     }
-    if !given.is_empty() && !given.starts_with('/') {
+    if !given.starts_with('/') {
         return Err("Enter a full path, starting with /".into());
     }
-    Ok((!given.is_empty()).then(|| given.to_owned()))
+    Ok(Some(given.to_owned()))
 }
 
 impl BoxConfig {
@@ -243,7 +245,7 @@ struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { cursor: crate::CursorShape::Block, undo: Some(60) }
+        Self { cursor: crate::CursorShape::Block, undo: Some(rex_rune::connection::DEFAULT_UNDO_CLOSE_SECS) }
     }
 }
 
@@ -769,8 +771,9 @@ mod tests {
         for bad in ["~/src", "src", "./x", "/tmp/a\nb", "/tmp/\u{202e}x", "/\u{7}"] {
             assert!(default_folder(bad).is_err(), "{bad:?}");
         }
-        assert!(default_folder(&format!("/{}", "x".repeat(FOLDER_MAX - 1))).is_ok());
-        assert!(default_folder(&format!("/{}", "x".repeat(FOLDER_MAX))).is_err());
+        use rex_rune::settings::recent_paths::PATH_MAX;
+        assert!(default_folder(&format!("/{}", "x".repeat(PATH_MAX - 1))).is_ok());
+        assert!(default_folder(&format!("/{}", "x".repeat(PATH_MAX))).is_err());
         let new = BoxConfig::new("forge", "ssh://forge", &[]).unwrap().with_folder("/srv/app").unwrap();
         let renamed = new.edited("anvil", "ssh://forge", std::slice::from_ref(&new)).unwrap();
         assert_eq!(renamed.folder.as_deref(), Some("/srv/app"), "a new name keeps the folder");

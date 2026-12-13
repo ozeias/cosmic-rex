@@ -182,6 +182,8 @@ pub struct Snapshot {
     pub tabs: Vec<Tab>,
     /// Active session is loaded with no tabs (its last tab closed and the session was kept).
     pub no_tabs: bool,
+    /// Active session has no tabs because its last programs exited, not because a client closed them.
+    pub ended: bool,
     pub tab: Option<String>,
     pub panes: Vec<PaneView>,
     /// Most urgent first.
@@ -345,6 +347,7 @@ impl Snapshot {
                 })
                 .collect(),
             no_tabs: m.view().is_some_and(|v| v.windows.is_empty()),
+            ended: false,
             tab: window.and_then(|w| w.window_id.clone()),
             panes: panes
                 .into_iter()

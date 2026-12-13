@@ -131,11 +131,14 @@ pub fn terminal(p: TerminalPage<'_>) -> Element<'_, Message> {
                 .control(widget::spin_button(size, p.size, 1.0, p.sizes.0, p.sizes.1, Message::FontSize)),
         )
         .add(match p.weights {
-            Some((least, most)) => settings::item::builder("Font weight")
-                .description("Stroke weight for this variable font.")
-                .control(widget::spin_button(t.weight.0.clamp(least, most).to_string(), t.weight.0.clamp(least, most), Weight::RANGE.2, least, most, move |w| {
-                    Message::TermLook(TermLook { weight: Weight(w), ..t })
-                })),
+            Some((least, most)) => {
+                let weight = t.weight.0.clamp(least, most);
+                settings::item::builder("Font weight")
+                    .description("Stroke weight for this variable font.")
+                    .control(widget::spin_button(weight.to_string(), weight, Weight::RANGE.2, least, most, move |w| {
+                        Message::TermLook(TermLook { weight: Weight(w), ..t })
+                    }))
+            }
             None => settings::item::builder("Font weight")
                 .description("Only available for variable fonts. This font uses fixed weights.")
                 .control(widget::text::body(t.weight.0.to_string())),

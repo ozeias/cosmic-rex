@@ -8,8 +8,13 @@
 //!
 //! All input uses this one path, so order never depends on which connection was faster. Nothing
 //! is kept for later: input while the link is down or not answering is refused.
+//!
+//! It also tracks terminal `child_exited` events across sessions, which the core does not retain.
 use futures_util::{SinkExt as _, StreamExt as _};
-use rex_rune::{connection::HostModel, ssh, transport};
+use rex_rune::{
+    connection::{HostModel, activity::TERMINAL},
+    ssh, transport,
+};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
@@ -27,8 +32,12 @@ const STALL: Duration = Duration::from_secs(3);
 /// And this old, that the connection is worth replacing.
 const GIVE_UP: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_millis(250);
+/// How long a terminal's `child_exited` event is retained so its session can detect an exit.
+const EXITS_KEPT: Duration = Duration::from_secs(60);
 
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) type Reply = flume::Receiver<Result<Value, String>>;
 
 pub(crate) struct Outgoing {
     pub method: &'static str,
@@ -37,7 +46,6 @@ pub(crate) struct Outgoing {
     pub reply: Option<flume::Sender<Result<Value, String>>>,
 }
 
-#[derive(Default)]
 pub(crate) struct State {
     up: AtomicBool,
     /// Requests still waiting for an answer, oldest first. Not every method answers in order.
@@ -46,9 +54,50 @@ pub(crate) struct State {
     /// Smoothed time to an answer, in microseconds; 0 until one arrives.
     round_trip: AtomicU64,
     notice: Mutex<Option<String>>,
+    /// Terminals whose program exited and when (client-initiated closes do not emit `child_exited`).
+    exited: Mutex<HashMap<String, Instant>>,
+    signal: flume::Sender<()>,
 }
 
 impl State {
+    fn new(signal: flume::Sender<()>) -> Self {
+        Self {
+            up: AtomicBool::default(),
+            waiting: Mutex::default(),
+            limit: AtomicUsize::default(),
+            round_trip: AtomicU64::default(),
+            notice: Mutex::default(),
+            exited: Mutex::default(),
+            signal,
+        }
+    }
+    fn wake(&self) {
+        let _ = self.signal.try_send(());
+    }
+    pub fn tell(&self, notice: String) {
+        *self.notice.lock().expect("notice") = Some(notice);
+        self.wake();
+    }
+    pub fn exited(&self, block: &str) -> bool {
+        self.exited.lock().expect("exited").get(block).is_some_and(|at| at.elapsed() < EXITS_KEPT)
+    }
+    /// Record a terminal's `child_exited` event so exits can be distinguished from client closes
+    /// across all server API revisions.
+    pub fn heard(&self, event: &Value) {
+        let event = if event["type"] == "session_event" { &event["payload"]["event"] } else { event };
+        let payload = &event["payload"];
+        if event["type"] == "block_event"
+            && payload["creator_name"] == TERMINAL
+            && payload["name"] == "child_exited"
+            && let Some(block) = payload["block_id"].as_str()
+        {
+            let mut exited = self.exited.lock().expect("exited");
+            exited.retain(|_, at| at.elapsed() < EXITS_KEPT);
+            exited.insert(block.to_owned(), Instant::now());
+            drop(exited);
+            self.wake();
+        }
+    }
     fn age(&self) -> Option<Duration> {
         self.waiting.lock().expect("waiting").front().map(|(_, at)| at.elapsed())
     }
@@ -78,24 +127,22 @@ pub struct Sender {
 }
 
 impl Sender {
-    /// Refused, not queued, while the link is not carrying requests.
-    pub(crate) async fn call(
-        &self,
-        method: &'static str,
-        payload: Value,
-    ) -> Result<Value, String> {
+    /// Send a request and return its reply channel, or fail immediately if the link is down.
+    /// Unanswered requests are dropped when the connection stalls (`GIVE_UP`).
+    pub(crate) fn ask(&self, method: &'static str, payload: Value) -> Result<Reply, String> {
         let down = || "The box is not connected".to_owned();
         let (reply, answer) = flume::bounded(1);
-        {
-            let queue = self.queue.upgrade().filter(|_| self.state.live()).ok_or_else(down)?;
-            let next = Outgoing { method, payload, reply: Some(reply) };
-            queue.send(next).map_err(|_| down())?;
-        }
-        // Ends by itself: a connection that leaves a request unanswered is dropped (GIVE_UP),
-        // and its waiting replies with it.
-        answer.recv_async().await.unwrap_or_else(|_| Err("The box did not answer".into()))
+        let queue = self.queue.upgrade().filter(|_| self.state.live()).ok_or_else(down)?;
+        queue.send(Outgoing { method, payload, reply: Some(reply) }).map_err(|_| down())?;
+        Ok(answer)
+    }
+
+    pub(crate) async fn call(&self, method: &'static str, payload: Value) -> Result<Value, String> {
+        self.ask(method, payload)?.recv_async().await.unwrap_or_else(|_| Err(UNANSWERED.into()))
     }
 }
+
+pub(crate) const UNANSWERED: &str = "The box did not answer";
 
 pub(crate) struct Input {
     queue: mpsc::UnboundedSender<Outgoing>,
@@ -107,7 +154,7 @@ impl Input {
     pub fn spawn(endpoint: String, core: Arc<Mutex<HostModel>>) -> Self {
         let (queue, outgoing) = mpsc::unbounded_channel();
         let (signal, wake) = flume::bounded(1);
-        let state = Arc::new(State::default());
+        let state = Arc::new(State::new(signal));
         let shared = state.clone();
         RUNNING.fetch_add(1, Ordering::AcqRel);
         let worker = move || {
@@ -119,8 +166,8 @@ impl Input {
             }
             let _done = Done;
             match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(runtime) => runtime.block_on(run(endpoint, core, outgoing, shared, signal)),
-                Err(e) => *shared.notice.lock().expect("notice") = Some(e.to_string()),
+                Ok(runtime) => runtime.block_on(run(endpoint, core, outgoing, shared)),
+                Err(e) => shared.tell(e.to_string()),
             }
         };
         if std::thread::Builder::new().name("rex-input".into()).spawn(worker).is_err() {
@@ -133,9 +180,10 @@ impl Input {
     #[cfg(test)]
     pub fn intercepted(up: bool) -> (Self, mpsc::UnboundedReceiver<Outgoing>) {
         let (queue, sent) = mpsc::unbounded_channel();
-        let state = Arc::new(State::default());
+        let (signal, wake) = flume::bounded(1);
+        let state = Arc::new(State::new(signal));
         state.up.store(up, Ordering::Release);
-        (Self { queue, state, wake: flume::bounded(1).1 }, sent)
+        (Self { queue, state, wake }, sent)
     }
 
     /// False when refused: nothing is kept to send later.
@@ -170,7 +218,6 @@ async fn run(
     core: Arc<Mutex<HostModel>>,
     mut outgoing: mpsc::UnboundedReceiver<Outgoing>,
     state: Arc<State>,
-    wake: flume::Sender<()>,
 ) {
     let connected = || core.lock().expect("host model").connected;
     let mut wait = TICK;
@@ -193,21 +240,18 @@ async fn run(
                 // Anything refused meanwhile was never queued; drop a straggler all the same.
                 while outgoing.try_recv().is_ok() {}
                 state.up.store(true, Ordering::Release);
-                let _ = wake.try_send(());
-                let result = carry(socket, &mut outgoing, &state, &wake, &connected).await;
+                state.wake();
+                let result = carry(socket, &mut outgoing, &state, &connected).await;
                 state.up.store(false, Ordering::Release);
                 state.waiting.lock().expect("waiting").clear();
-                let _ = wake.try_send(());
+                state.wake();
                 result
             }
             Err(error) => Err(error),
         };
         match result {
             Ok(()) => return,
-            Err(error) => {
-                *state.notice.lock().expect("notice") = Some(format!("Typing is paused: {error}"));
-                let _ = wake.try_send(());
-            }
+            Err(error) => state.tell(format!("Typing is paused: {error}")),
         }
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
@@ -243,9 +287,10 @@ async fn open(endpoint: &str) -> Result<(transport::Socket, usize), String> {
             "version": env!("CARGO_PKG_VERSION"),
         },
     });
+    // "all" includes block events such as terminal `child_exited`.
     let attach = json!({
         "type": "request", "id": "attach", "method": "session.attach_all",
-        "payload": {"event_scope": "session"},
+        "payload": {"event_scope": "all"},
     });
     let setup = async {
         socket.send(Message::text(hello.to_string())).await.map_err(|e| text(&e))?;
@@ -293,7 +338,6 @@ async fn carry(
     mut socket: transport::Socket,
     outgoing: &mut mpsc::UnboundedReceiver<Outgoing>,
     state: &State,
-    wake: &flume::Sender<()>,
     connected: &impl Fn() -> bool,
 ) -> Result<(), String> {
     let mut id = 0u64;
@@ -314,9 +358,7 @@ async fn carry(
                 })
                 .to_string();
                 if message.len() > state.limit.load(Ordering::Acquire) {
-                    *state.notice.lock().expect("notice") =
-                        Some("Too large to send; nothing was typed".into());
-                    let _ = wake.try_send(());
+                    state.tell("Too large to send, nothing was typed".into());
                     continue;
                 }
                 state.waiting.lock().expect("waiting").push_back((id, Instant::now()));
@@ -330,7 +372,9 @@ async fn carry(
             }
             answer = next_json(&mut socket) => {
                 let answer = answer?;
-                if answer["type"] == "response"
+                if answer["type"] == "event" {
+                    state.heard(&answer["payload"]);
+                } else if answer["type"] == "response"
                     && let Some(id) = answer["id"].as_str().and_then(|id| id.parse::<u64>().ok())
                 {
                     state.answered(id);
@@ -341,9 +385,7 @@ async fn carry(
                             None => Ok(answer["payload"].clone()),
                         });
                     } else if let Some(message) = error {
-                        *state.notice.lock().expect("notice") =
-                            Some(format!("Not typed: {}", crate::plain(message, 200)));
-                        let _ = wake.try_send(());
+                        state.tell(format!("Not typed: {}", crate::plain(message, 200)));
                     }
                 }
             }
@@ -359,7 +401,7 @@ async fn carry(
         let live = state.live();
         if live != was_live {
             was_live = live;
-            let _ = wake.try_send(());
+            state.wake();
         }
     }
 }

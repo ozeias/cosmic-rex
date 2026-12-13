@@ -422,6 +422,7 @@ impl Local {
                 .collect(),
             // Local sessions close automatically with their last tab.
             no_tabs: false,
+            ended: false,
             tab: window.map(|w| w.id.clone()),
             panes: placed
                 .into_iter()
@@ -622,10 +623,10 @@ impl Local {
         self.changed();
     }
     /// A new tab after the current one, starting in `block`'s folder.
-    pub(crate) fn new_tab(&self, session: &str, block: &str) {
+    pub(crate) fn new_tab(&self, session: &str, block: Option<&str>) {
         let mut st = self.lock();
         let (window, new) = (st.id("window"), st.id("block"));
-        let (cwd, size) = (st.cwd(block), st.size(block));
+        let (cwd, size) = block.map_or((None, FIRST_SIZE), |b| (st.cwd(b), st.size(b)));
         let Some(s) = st.session_mut(session) else { return };
         let at = (s.active + 1).min(s.windows.len());
         s.windows.insert(at, Window {
@@ -1492,7 +1493,7 @@ mod tests {
         assert!(local.snapshot().panes[1].focused, "it wraps");
 
         // Reordering a tab keeps it active.
-        local.new_tab(&session, &block);
+        local.new_tab(&session, Some(&block));
         let tabs = |s: &Snapshot| s.tabs.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
         let before = tabs(&local.snapshot());
         local.move_tab(&session, &before[1], Some(&before[0]));

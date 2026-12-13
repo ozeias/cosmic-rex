@@ -844,8 +844,7 @@ impl<'a, M> Grid<'a, M> {
         metrics: Metrics,
         on: impl Fn(Action) -> M + 'a,
     ) -> Self {
-        let (finds, copy, shine, held_link) = (Vec::new(), None, None, None);
-        Self { panes, identity, tab, cache, metrics, finds, copy, shine, held_link, on: Box::new(on) }
+        Self { panes, identity, tab, cache, metrics, finds: Vec::new(), copy: None, shine: None, held_link: None, on: Box::new(on) }
     }
 
     pub fn held_link(mut self, at: Option<(String, (u16, u16))>) -> Self {
@@ -970,8 +969,10 @@ impl<'a, M> Grid<'a, M> {
         let at = self.pointer(pane, rect, p)?;
         let frame = pane.frame.as_ref()?;
         let (x, y) = at.position;
-        let inside = x >= 0.0 && y >= 0.0 && y < at.height && x < f32::from(frame.cols()) * at.cell_width;
-        inside.then(|| frame.link_at(at.cell.0, at.cell.1).map(|link| (at.cell, link))).flatten()
+        if !(x >= 0.0 && y >= 0.0 && y < at.height && x < f32::from(frame.cols()) * at.cell_width) {
+            return None;
+        }
+        frame.link_at(at.cell.0, at.cell.1).map(|link| (at.cell, link))
     }
 
     /// Track the link under the pointer while Ctrl is held, resetting the tooltip delay on change.
@@ -982,13 +983,10 @@ impl<'a, M> Grid<'a, M> {
             let (cell, link) = self.link_cell(state, pane, self.rect(pane, bounds), p, now)?;
             Some(Hovered { block: pane.block.clone(), cell, link, since: now })
         });
-        let same = |a: &Hovered, b: &Hovered| a.block == b.block && a.link == b.link;
         match (&mut state.link, found) {
-            (Some(was), Some(new)) if same(was, &new) => was.cell = new.cell,
+            (None, None) => {}
+            (Some(was), Some(new)) if was.block == new.block && was.link == new.link => was.cell = new.cell,
             (was, found) => {
-                if was.is_none() && found.is_none() {
-                    return;
-                }
                 if let Some(h) = &found {
                     shell.request_redraw_at(h.since + LINK_TIP_AFTER);
                 }
@@ -1058,7 +1056,7 @@ struct State {
     pressed_link: Option<(String, String)>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone)]
 struct Hovered {
     block: String,
     cell: (u16, u16),
@@ -1555,6 +1553,12 @@ fn text_width(text: &str, size: f32) -> f32 {
     <Renderer as text::Renderer>::Paragraph::with_text(text).min_width()
 }
 
+/// Max width for a link tooltip's text inside a pane of `room` width (accounting for 8 px margins
+/// and 8 px padding on each side), or `None` if too narrow.
+fn tip_text_width(text: f32, room: f32, size: f32) -> Option<f32> {
+    Some(text.min(room - 32.0)).filter(|w| *w >= size)
+}
+
 /// Draw the white sweep animation across copied `spans` over [`SHINE`].
 fn draw_shine(r: &mut Renderer, spans: &[Rectangle], elapsed: Duration, clip: Rectangle, cell: f32) {
     const STRIPS: usize = 12;
@@ -1859,23 +1863,22 @@ impl<M> Grid<'_, M> {
     fn draw_link_tip(&self, r: &mut Renderer, theme: &Theme, h: &Hovered, bounds: Rectangle) {
         let Some(pane) = self.panes.iter().find(|p| p.block == h.block) else { return };
         let Some(frame) = &pane.frame else { return };
-        let rect = self.rect(pane, bounds);
-        let m = self.pane_metrics(pane, rect);
-        let origin = self.origin(rect);
-        let visible = (self.inset().inner(rect).height / m.cell.height).floor().max(1.0) as usize;
-        let first = frame.first_row(visible);
-        let spans = link_spans(&h.link, frame.cols(), first, visible);
+        let at = area(self.cache, self.metrics, pane, bounds);
+        let (origin, cell) = (at.rect.position(), at.cell);
+        let visible = (at.rect.height / cell.height).floor().max(1.0) as usize;
+        let spans = link_spans(&h.link, frame.cols(), at.first, visible);
         let (Some(top), Some(bottom)) = (spans.first(), spans.last()) else { return };
         let c = theme.cosmic();
         let (size, height) = (12.0, 24.0);
         let text = format!("Ctrl+click to open {}", h.link.uri);
-        let width = (text_width(&text, size) + 16.0).min(bounds.width - 16.0).max(0.0);
-        let x = (origin.x + f32::from(top.1) * m.cell.width).min(bounds.x + bounds.width - width - 8.0).max(bounds.x + 8.0);
-        let below = origin.y + (bottom.0 + 1) as f32 * m.cell.height + 4.0;
+        let Some(inner) = tip_text_width(text_width(&text, size), bounds.width, size) else { return };
+        let width = inner + 16.0;
+        let x = (origin.x + f32::from(top.1) * cell.width).min(bounds.x + bounds.width - width - 8.0).max(bounds.x + 8.0);
+        let below = origin.y + (bottom.0 + 1) as f32 * cell.height + 4.0;
         let y = if below + height <= bounds.y + bounds.height {
             below
         } else {
-            origin.y + top.0 as f32 * m.cell.height - height - 4.0
+            origin.y + top.0 as f32 * cell.height - height - 4.0
         };
         let tip = Rectangle { x, y, width, height };
         r.with_layer(bounds, |r| {
@@ -1884,7 +1887,7 @@ impl<M> Grid<'_, M> {
             // Measure width so the full target URL is shown whenever it fits.
             let content = text::Text {
                 content: text,
-                bounds: Size::new(width - 16.0, height),
+                bounds: Size::new(inner, height),
                 size: size.into(),
                 line_height: text::LineHeight::default(),
                 font: cosmic::font::default(),
@@ -2603,6 +2606,14 @@ mod tests {
         assert_eq!(link_spans(&link, 80, 4, 24), [(0, 0, 79), (1, 0, 5)], "rows above the screen are left out");
         assert_eq!(link_spans(&link, 80, 0, 4), [(3, 70, 79)], "and rows below it");
         assert!(link_spans(&link, 80, 6, 10).is_empty());
+    }
+
+    #[test]
+    fn a_link_tip_and_its_text_stay_inside_a_narrow_pane() {
+        assert_eq!(tip_text_width(200.0, 800.0, 12.0), Some(200.0), "the whole address when it fits");
+        assert_eq!(tip_text_width(200.0, 100.0, 12.0), Some(68.0), "cut to the pane, margins kept");
+        assert_eq!(tip_text_width(200.0, 40.0, 12.0), None, "no tip where nothing readable fits");
+        assert_eq!(tip_text_width(200.0, 4.0, 12.0), None, "never a negative width");
     }
 
     #[test]
