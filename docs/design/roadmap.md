@@ -28,20 +28,18 @@ Usability check: show a screenshot for 2 s to one person (or yourself after a br
 
 Backend: G1, G3. This removes the two silent hazards (H5, H6).
 
-- Size policy `Polite` as default: typing does not take size from a connected device.
-- Size chip in the pane header; owner's grid drawn scaled or letterboxed; "Fit to this window" and "Keep their size" popover; Ctrl+Shift+S.
+- Sizes as Rex (changed 2026-12-12, replacing the `Polite` policy, its size chip and "Fit here"): the window with focus takes the panes on screen once per focus, typing takes a pane once, and a pane sized elsewhere is drawn whole at a smaller font.
 - Paused treatment: hatch overlay, plate with time, hidden cursor, input off with the "not sent" note; "screen reloaded" on return.
 - Typed `Link` and `PaneLink` replace status prose in the view code.
 - Re-check all boxes after resume from suspend.
 
 Accept when:
-- With a second client owning a pane, typing 100 characters here causes zero `own_block` calls (asserted on a fake server or the core's test fixtures).
+- With a second client owning a pane, typing 100 characters here takes it once, and a window without focus takes nothing (asserted on the core's fixtures and live on a private server).
 - Pulling the network shows the paused state within 2 s of the first unanswered request, and keys pressed meanwhile never arrive after reconnect.
-- "Fit" re-wraps once, after the popover, and the chip then reads "Fits here".
 
 Usability check: greyscale screenshot of four panes (live mine, live theirs, paused, loading). A viewer labels all four correctly without colour. Then the lid test: suspend for two minutes, open, and note whether anything looked live before it was.
 
-If the core change for G1 is refused upstream and a carried patch is unwanted, ship the chip and overlay anyway and put a one-time warning on first key press into a pane owned by another device.
+Superseded on 2026-12-12: sizing follows Rex's own rule, so G1 no longer gates this slice.
 
 ## Slice 3. Inbox across boxes
 
@@ -165,10 +163,9 @@ Usability check: with the phone app, switch tabs while typing a long command her
 
 ## Later, unordered
 
-Theme editor (Rex's "New" theme) and "Use extended theme palette", removing an imported theme, selection colour overrides (Rex's Terminal page Foreground/Background), per-box "careful" mode and multi-line paste confirmation, copy mode `f`/`t` character motions (not in the core yet, while find and copy mode are built), rebinding UI, mute and mark-unread per tab, port forwarding, file drop, floating layers.
+Theme editor (Rex's "New" theme) and "Use extended theme palette", removing an imported theme, Undo Close and its time limit (API 33 lets a client choose it), autobalancing splits or a Balance splits command (needs draggable dividers first), Rex's highlight animation, per-box "careful" mode and multi-line paste confirmation, copy mode `f`/`t` character motions (not in the core yet, while find and copy mode are built), rebinding UI, mute and mark-unread per tab, port forwarding, file drop, floating layers.
 
 ## Checks that can end or reshape the plan
 
 - The vendor ships its Linux client or the unified inbox it has announced (`brainstorm.md`): compare before building slices 5, 7 and 11.
-- G1 cannot be solved: the client stays a hazard to the Mac view and should say so on every launch until it is.
 - Draw time with three boxes observing and one session open exceeds a frame on the target laptop: reduce background work before adding surface.

@@ -28,6 +28,9 @@ pub struct BoxConfig {
     pub endpoint: String,
     #[serde(default = "yes")]
     pub connect_on_start: bool,
+    /// Default shell for new sessions, tabs, and splits (`None` uses the remote login shell).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
 }
 fn yes() -> bool {
     true
@@ -55,13 +58,13 @@ impl BoxConfig {
             .find(|id| others.iter().all(|o| &o.id != id))
             .expect("unbounded");
         let tint = (0..TINTS).find(|t| others.iter().all(|o| o.tint != *t)).unwrap_or(0);
-        let new = Self { id, monogram: monogram(&label, others), label, tint, endpoint, connect_on_start: true };
+        let new = Self { id, monogram: monogram(&label, others), label, tint, endpoint, connect_on_start: true, shell: None };
         check(&new, others)?;
         Ok(new)
     }
 
     /// This box with a new name or address, checked as a new one would be. It keeps its id,
-    /// tint and start-up choice, and its monogram unless the name changed.
+    /// tint, start-up choice and shell, and its monogram unless the name changed.
     pub fn edited(&self, label: &str, endpoint: &str, others: &[BoxConfig]) -> Result<Self, String> {
         let rest: Vec<BoxConfig> = others.iter().filter(|o| o.id != self.id).cloned().collect();
         let fresh = Self::new(label, endpoint, &rest)?;
@@ -77,9 +80,28 @@ impl BoxConfig {
             monogram,
             tint: self.tint,
             connect_on_start: self.connect_on_start,
+            shell: self.shell.clone(),
             ..fresh
         })
     }
+
+    pub fn with_shell(self, given: &str) -> Result<Self, String> {
+        Ok(Self { shell: default_shell(given)?, ..self })
+    }
+}
+
+const SHELL_MAX: usize = 256;
+
+/// Validate a default shell (single program name or path, no arguments, empty for login shell).
+pub fn default_shell(given: &str) -> Result<Option<String>, String> {
+    let given = given.trim();
+    if given.chars().count() > SHELL_MAX {
+        return Err(format!("Keep the shell under {SHELL_MAX} characters"));
+    }
+    if given.chars().any(char::is_whitespace) || crate::plain(given, SHELL_MAX) != given {
+        return Err("Enter one shell name or path, without arguments".into());
+    }
+    Ok((!given.is_empty()).then(|| given.to_owned()))
 }
 
 impl BoxConfig {
@@ -184,6 +206,14 @@ pub struct Boxes {
     /// Boxes whose connection stopped retrying, as last seen, by id.
     paused: HashMap<String, Snapshot>,
     theme: Option<crate::Colors>,
+    cursor: crate::CursorShape,
+}
+
+fn open(config: &BoxConfig, session: Option<String>, theme: Option<&crate::Colors>, cursor: crate::CursorShape) -> Host {
+    let host = Host::connect_themed(config.endpoint.clone(), session, theme);
+    host.set_cursor_style(cursor);
+    host.set_shell(config.shell.clone());
+    host
 }
 
 /// Each retry of these is another refused login on the box, which can get this computer
@@ -202,24 +232,30 @@ impl Boxes {
     }
 
     /// A missing file is an empty list. A broken one is an error, so it is never overwritten.
+    /// A shell that would not be accepted in the form is dropped.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let configs: Vec<BoxConfig> = match std::fs::read(path) {
+        let mut configs: Vec<BoxConfig> = match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|e| format!("{} could not be read: {e}", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(format!("{} could not be read: {e}", path.display())),
         };
+        for c in &mut configs {
+            c.shell = c.shell.take().and_then(|s| default_shell(&s).ok().flatten());
+        }
         Ok(Self {
             path: Some(path.to_owned()),
             boxes: with_this_computer(configs).into_iter().map(|c| (c, None)).collect(),
             paused: HashMap::new(),
             theme: None,
+            cursor: crate::CursorShape::Block,
         })
     }
 
     /// Boxes for this run only; nothing is written.
     pub fn temporary(configs: Vec<BoxConfig>) -> Self {
-        Self { path: None, boxes: configs.into_iter().map(|c| (c, None)).collect(), paused: HashMap::new(), theme: None }
+        let boxes = configs.into_iter().map(|c| (c, None)).collect();
+        Self { path: None, boxes, paused: HashMap::new(), theme: None, cursor: crate::CursorShape::Block }
     }
 
     /// Fallback containing only the local Rex server when the saved config cannot be read.
@@ -267,7 +303,10 @@ impl Boxes {
             self.paused.remove(&config.id);
         }
         if config.endpoint != old.endpoint && host.take().is_some() {
-            *host = Some(Host::connect_themed(config.endpoint.clone(), None, self.theme.as_ref()));
+            *host = Some(open(config, None, self.theme.as_ref(), self.cursor));
+        }
+        if let Some(host) = host.as_ref().filter(|_| config.shell != old.shell) {
+            host.set_shell(config.shell.clone());
         }
         Ok(())
     }
@@ -312,13 +351,13 @@ impl Boxes {
         if let Some((config, host)) = self.boxes.iter_mut().find(|(c, _)| c.id == id)
             && host.is_none()
         {
-            *host = Some(Host::connect_themed(config.endpoint.clone(), session, self.theme.as_ref()));
+            *host = Some(open(config, session, self.theme.as_ref(), self.cursor));
         }
     }
     pub fn connect_on_start(&mut self) {
         for (config, host) in &mut self.boxes {
             if config.connect_on_start && host.is_none() {
-                *host = Some(Host::connect_themed(config.endpoint.clone(), None, self.theme.as_ref()));
+                *host = Some(open(config, None, self.theme.as_ref(), self.cursor));
             }
         }
     }
@@ -330,6 +369,16 @@ impl Boxes {
         self.theme = theme;
         for host in self.boxes.iter().filter_map(|(_, h)| h.as_ref()) {
             host.set_theme(self.theme.as_ref());
+        }
+    }
+    /// The cursor every box's terminals show until their program asks for a shape.
+    pub fn set_cursor_style(&mut self, shape: crate::CursorShape) {
+        if self.cursor == shape {
+            return;
+        }
+        self.cursor = shape;
+        for host in self.boxes.iter().filter_map(|(_, h)| h.as_ref()) {
+            host.set_cursor_style(shape);
         }
     }
     /// Close cleanly, so the server drops this client at once.
@@ -426,6 +475,7 @@ mod tests {
             tint: 0,
             endpoint: LOCAL.into(),
             connect_on_start: true,
+            shell: None,
         };
         let replaced = with_this_computer(vec![shells, far.clone()]);
         assert_eq!(replaced.len(), 2);
@@ -633,6 +683,34 @@ mod tests {
     }
 
     #[test]
+    fn a_default_shell_is_one_program_kept_through_edits_and_saved() {
+        assert_eq!(default_shell("  "), Ok(None), "empty is the server's login shell");
+        assert_eq!(default_shell(" /usr/bin/fish "), Ok(Some("/usr/bin/fish".into())));
+        assert_eq!(default_shell("zsh"), Ok(Some("zsh".into())));
+        for bad in ["zsh -l", "bash\t-i", "fi\nsh", "sh\u{7}", "zsh\u{202e}", "a\u{200b}b"] {
+            assert!(default_shell(bad).is_err(), "{bad:?}");
+        }
+        assert!(default_shell(&"x".repeat(SHELL_MAX)).is_ok());
+        assert!(default_shell(&"x".repeat(SHELL_MAX + 1)).is_err());
+        let dir = std::env::temp_dir().join(format!("cosmic-rex-shell-{}", std::process::id()));
+        let path = dir.join("boxes.json");
+        let mut boxes = Boxes::load(&path).unwrap();
+        let new = BoxConfig::new("forge", "ssh://forge", &boxes.configs()).unwrap().with_shell("fish").unwrap();
+        boxes.add(new.clone()).unwrap();
+        let renamed = new.edited("anvil", "ssh://forge", &boxes.configs()).unwrap();
+        assert_eq!(renamed.shell.as_deref(), Some("fish"), "a new name keeps the shell");
+        boxes.replace(renamed.with_shell("").unwrap()).unwrap();
+        boxes.replace(boxes.config(&new.id).unwrap().clone().with_shell("/bin/zsh").unwrap()).unwrap();
+        let loaded = Boxes::load(&path).unwrap();
+        assert_eq!(loaded.config(&new.id).unwrap().shell.as_deref(), Some("/bin/zsh"));
+        // One written by hand that the form would refuse is dropped.
+        let written = std::fs::read_to_string(&path).unwrap().replace("/bin/zsh", "zsh -c evil");
+        std::fs::write(&path, written).unwrap();
+        assert_eq!(Boxes::load(&path).unwrap().config(&new.id).unwrap().shell, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn only_refused_logins_stop_retrying() {
         assert!(stuck(&Problem::Auth) && stuck(&Problem::UnknownHostKey) && stuck(&Problem::ChangedHostKey));
         assert!(!stuck(&Problem::NoServer { start: true, install: false }), "a server may start");
@@ -647,6 +725,7 @@ mod tests {
             tint: n,
             endpoint: format!("unix:///nonexistent/{n}.sock"),
             connect_on_start: n == 1,
+            shell: None,
         };
         let mut boxes = Boxes::temporary(vec![make(1), make(2)]);
         boxes.connect_on_start();
@@ -666,6 +745,7 @@ mod tests {
             tint: 0,
             endpoint: endpoint.into(),
             connect_on_start: true,
+            shell: None,
         };
         let mut boxes =
             Boxes::temporary(vec![make("here", LOCAL), make("far", "unix:///nonexistent/far.sock")]);

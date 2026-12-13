@@ -173,6 +173,11 @@ impl Demo {
         ])
     }
 
+    /// One pane showing `text` as a program wrote it, for tests.
+    pub fn text(text: &str) -> Self {
+        Self::of(vec![source("demo:text", [0.0, 0.0, 1.0, 1.0], text, LIVE_MINE)])
+    }
+
     /// Demo layout showing one pane for each link and size state.
     pub fn links() -> Self {
         let quiet = |title, link| Look { title, size: Size::Unclaimed, state: AgentState::Idle, link };
@@ -184,6 +189,13 @@ impl Demo {
             source("demo:loading", [0.4, 0.5, 0.3, 0.5], "", quiet("Shell", PaneLink::Loading)),
             source("demo:other", [0.7, 0.5, 0.3, 0.5], "", quiet("Browser", PaneLink::NotTerminal)),
         ])
+    }
+
+    pub fn set_cursor_style(&mut self, shape: crate::CursorShape) {
+        for source in &mut self.sources {
+            let _ = rex_rune::terminal::set_default_cursor(&mut source.terminal, shape.core());
+            source.render();
+        }
     }
 
     pub fn set_theme(&mut self, theme: Option<&crate::Colors>) {
@@ -266,7 +278,6 @@ impl Demo {
                 focused: i == 0,
                 title: s.look.title.into(),
                 size: s.look.size,
-                owner: (s.look.size == Size::Elsewhere).then(|| "MacBook Pro".to_owned()),
                 link: s.look.link,
                 guess: String::new(),
                 zoomed: false,
@@ -300,6 +311,7 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
         tint: n - 1,
         endpoint: format!("ssh://demo@{label}"),
         connect_on_start: false,
+        shell: None,
     };
     let session = |id: &str, state| Session {
         id: id.into(),

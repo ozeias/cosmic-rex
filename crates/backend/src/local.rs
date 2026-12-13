@@ -174,6 +174,7 @@ struct State {
     started: bool,
     next: u64,
     theme: Option<crate::Colors>,
+    cursor: crate::CursorShape,
 }
 
 impl State {
@@ -291,6 +292,7 @@ enum Op {
     Resize(String, (u16, u16), (u16, u16)),
     Kill(String),
     Theme(Option<crate::Colors>),
+    Cursor(crate::CursorShape),
     /// Shown again: draw what changed meanwhile.
     Render,
     Stop,
@@ -429,7 +431,6 @@ impl Local {
                         focused: w.focused == block,
                         title: st.title(&block),
                         size: Size::Here,
-                        owner: None,
                         link: if frame.is_some() { PaneLink::Live } else { PaneLink::Loading },
                         state: AgentState::Idle,
                         guess: String::new(),
@@ -597,6 +598,9 @@ impl Local {
     }
     pub(crate) fn set_theme(&self, theme: Option<&crate::Colors>) {
         self.send(Op::Theme(theme.cloned()));
+    }
+    pub(crate) fn set_cursor_style(&self, shape: crate::CursorShape) {
+        self.send(Op::Cursor(shape));
     }
     /// Create a new local shell session in the home directory, using `label` if unused.
     pub(crate) fn new_session(&self, label: Option<&str>) {
@@ -911,6 +915,7 @@ fn command(op: Op, panes: &mut HashMap<String, Pane>, state: &Mutex<State>, outp
                         info.pid = pid;
                     }
                     crate::theme::paint(&mut pane.terminal, st.theme.as_ref());
+                    let _ = rex_rune::terminal::set_default_cursor(&mut pane.terminal, st.cursor.core());
                     drop(st);
                     panes.insert(block, pane);
                 }
@@ -934,6 +939,13 @@ fn command(op: Op, panes: &mut HashMap<String, Pane>, state: &Mutex<State>, outp
                 pane.dirty = true;
             }
             state.lock().expect("local state").theme = theme;
+        }
+        Op::Cursor(shape) => {
+            for pane in panes.values_mut() {
+                let _ = rex_rune::terminal::set_default_cursor(&mut pane.terminal, shape.core());
+                pane.dirty = true;
+            }
+            state.lock().expect("local state").cursor = shape;
         }
         Op::Stop => {}
         Op::Key(block, k) => {

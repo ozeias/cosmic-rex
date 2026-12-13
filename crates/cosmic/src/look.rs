@@ -1,0 +1,337 @@
+//! Pane and terminal appearance settings (adapted from rex-rune's settings defaults).
+//! Saved as one config key per page, clamping loaded values to safe ranges.
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Headers {
+    /// Follow pane style (shown in Comfortable, hidden in Compact).
+    #[default]
+    Auto,
+    Always,
+    /// Float over the pane top on pointer hover without resizing the terminal.
+    OnHover,
+    Hidden,
+}
+
+impl Headers {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Always, Self::OnHover, Self::Hidden];
+    pub const LABELS: [&'static str; 4] = ["Automatic", "Always", "On hover", "Hidden"];
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Fill {
+    #[default]
+    Off,
+    /// Extend nearest cell backgrounds, skipping rows where Ghostty avoids extending.
+    Automatic,
+    Always,
+}
+
+impl Fill {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Automatic, Self::Always];
+    pub const LABELS: [&'static str; 3] = ["Off", "Automatic", "Always"];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PaneLook {
+    /// Edge-to-edge panes with hairlines (`true`) or rounded cards (`false`).
+    pub compact: bool,
+    pub headers: Headers,
+    pub padding: [f32; 2],
+    pub fill: Fill,
+    /// Override active-pane outline (`None` follows pane style).
+    pub outline: Option<bool>,
+    pub outline_opacity: f32,
+    pub inactive_text: f32,
+    pub inactive_surface: f32,
+    pub follow_mouse: bool,
+}
+
+impl Default for PaneLook {
+    fn default() -> Self {
+        Self {
+            compact: false,
+            headers: Headers::Auto,
+            padding: [8.0, 8.0],
+            fill: Fill::Off,
+            outline: None,
+            outline_opacity: 0.5,
+            inactive_text: 1.0,
+            inactive_surface: 1.0,
+            follow_mouse: false,
+        }
+    }
+}
+
+impl PaneLook {
+    pub const PADDING: (f32, f32) = (0.0, 32.0);
+    pub const FAINTEST: f32 = 0.2;
+
+    pub fn normalize(mut self) -> Self {
+        let d = Self::default();
+        let clamp = |v: f32, least: f32, most: f32, or: f32| if v.is_finite() { v.clamp(least, most) } else { or };
+        for (v, or) in self.padding.iter_mut().zip(d.padding) {
+            *v = clamp(*v, Self::PADDING.0, Self::PADDING.1, or).round();
+        }
+        self.outline_opacity = clamp(self.outline_opacity, 0.1, 1.0, d.outline_opacity);
+        self.inactive_text = clamp(self.inactive_text, Self::FAINTEST, 1.0, d.inactive_text);
+        self.inactive_surface = clamp(self.inactive_surface, Self::FAINTEST, 1.0, d.inactive_surface);
+        self
+    }
+
+    /// True when a fixed header row reserves height above each pane.
+    pub fn header(&self) -> bool {
+        match self.headers {
+            Headers::Always => true,
+            Headers::Auto => !self.compact,
+            Headers::OnHover | Headers::Hidden => false,
+        }
+    }
+
+    pub fn outlined(&self) -> bool {
+        self.outline.unwrap_or(!self.compact)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CursorStyle {
+    #[default]
+    Block,
+    Bar,
+    Underline,
+}
+
+impl CursorStyle {
+    pub const ALL: [Self; 3] = [Self::Block, Self::Bar, Self::Underline];
+    pub const LABELS: [&'static str; 3] = ["Block", "Bar", "Underline"];
+
+    pub fn shape(self) -> rex_backend::CursorShape {
+        match self {
+            Self::Block => rex_backend::CursorShape::Block,
+            Self::Bar => rex_backend::CursorShape::Bar,
+            Self::Underline => rex_backend::CursorShape::Underline,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Blink {
+    #[default]
+    Off,
+    Slow,
+    Normal,
+    Fast,
+}
+
+impl Blink {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Slow, Self::Normal, Self::Fast];
+    pub const LABELS: [&'static str; 4] = ["Off", "Slow", "Normal", "Fast"];
+
+    pub fn interval(self) -> Option<Duration> {
+        match self {
+            Self::Off => None,
+            Self::Slow => Some(Duration::from_millis(1000)),
+            Self::Normal => Some(Duration::from_millis(600)),
+            Self::Fast => Some(Duration::from_millis(300)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SelectionColor {
+    /// Use theme selection colors (falling back to accent fill and cell text).
+    #[default]
+    Theme,
+    CellForeground,
+    CellBackground,
+}
+
+impl SelectionColor {
+    pub const ALL: [Self; 3] = [Self::Theme, Self::CellForeground, Self::CellBackground];
+    pub const LABELS: [&'static str; 3] = ["Theme", "Cell foreground", "Cell background"];
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FontStyle {
+    #[default]
+    Regular,
+    Italic,
+    Bold,
+    BoldItalic,
+}
+
+impl FontStyle {
+    pub const ALL: [Self; 4] = [Self::Regular, Self::Italic, Self::Bold, Self::BoldItalic];
+    pub const LABELS: [&'static str; 4] = ["Regular", "Italic", "Bold", "Bold Italic"];
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SpacingUnit {
+    #[default]
+    Points,
+    Percent,
+}
+
+impl SpacingUnit {
+    pub const ALL: [Self; 2] = [Self::Points, Self::Percent];
+    pub const LABELS: [&'static str; 2] = ["Points", "Percent"];
+
+    pub fn range(self) -> (i16, i16, i16) {
+        match self {
+            Self::Points => (-3, 12, 1),
+            Self::Percent => (-30, 100, 5),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum BoldItalic {
+    #[default]
+    Both,
+    BoldOnly,
+    ItalicOnly,
+    Neither,
+}
+
+impl BoldItalic {
+    pub const ALL: [Self; 4] = [Self::Both, Self::BoldOnly, Self::ItalicOnly, Self::Neither];
+    pub const LABELS: [&'static str; 4] = ["Both", "Bold only", "Italic only", "Neither"];
+}
+
+pub const LINE_HEIGHT: (i16, i16, i16) = (-20, 100, 5);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TermLook {
+    /// Default cursor shape when a program doesn't set one.
+    pub cursor: CursorStyle,
+    /// Always draw `cursor`, ignoring program shape changes.
+    pub cursor_force: bool,
+    pub blink: Blink,
+    pub selection_text: SelectionColor,
+    pub selection_fill: SelectionColor,
+    pub selection_rounded: bool,
+    pub style: FontStyle,
+    pub line_height: i16,
+    pub spacing: i16,
+    pub spacing_unit: SpacingUnit,
+    /// Only active when character spacing is 0.
+    pub ligatures: bool,
+    pub bold_italic: BoldItalic,
+}
+
+impl TermLook {
+    pub fn normalize(mut self) -> Self {
+        self.line_height = self.line_height.clamp(LINE_HEIGHT.0, LINE_HEIGHT.1);
+        let (least, most, _) = self.spacing_unit.range();
+        self.spacing = self.spacing.clamp(least, most);
+        self
+    }
+
+    pub fn ligatures_on(&self) -> bool {
+        self.ligatures && self.spacing == 0
+    }
+
+    pub fn spacing_px(&self, advance: f32) -> f32 {
+        match self.spacing_unit {
+            SpacingUnit::Points => f32::from(self.spacing),
+            SpacingUnit::Percent => advance * f32::from(self.spacing) / 100.0,
+        }
+    }
+}
+
+/// Resolve selected cell `(fill, text)` colors (matching rex-rune `selected_colors`).
+/// `None` fill uses the app accent, and `None` text keeps the cell's foreground.
+pub fn selected(
+    fill_from: SelectionColor,
+    text_from: SelectionColor,
+    theme: (Option<u32>, Option<u32>),
+    text: u32,
+    ground: u32,
+) -> (Option<u32>, Option<u32>) {
+    let fill = match fill_from {
+        SelectionColor::Theme => theme.0,
+        SelectionColor::CellForeground => Some(text),
+        SelectionColor::CellBackground => Some(ground),
+    };
+    let ink = match text_from {
+        SelectionColor::Theme => theme.1,
+        SelectionColor::CellForeground => Some(text),
+        SelectionColor::CellBackground => Some(ground),
+    };
+    // Swap to the cell's opposite color if a cell-based choice would hide text against its fill.
+    let cells = fill_from != SelectionColor::Theme || text_from != SelectionColor::Theme;
+    match (fill, ink) {
+        (Some(f), Some(i)) if cells && f == i && text != ground => (fill, Some(if f == ground { text } else { ground })),
+        (Some(f), None) if cells && f == text && text != ground => (fill, Some(ground)),
+        _ => (fill, ink),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_from_a_file_land_in_their_ranges() {
+        let wild = PaneLook {
+            padding: [-4.0, f32::NAN],
+            outline_opacity: 9.0,
+            inactive_text: 0.0,
+            inactive_surface: f32::INFINITY,
+            ..PaneLook::default()
+        }
+        .normalize();
+        assert_eq!(wild.padding, [0.0, 8.0]);
+        assert_eq!((wild.outline_opacity, wild.inactive_text, wild.inactive_surface), (1.0, 0.2, 1.0));
+        let text = TermLook { line_height: 900, spacing: -40, spacing_unit: SpacingUnit::Percent, ..TermLook::default() };
+        assert_eq!((text.normalize().line_height, text.normalize().spacing), (100, -30));
+        let points = TermLook { spacing: -40, ..TermLook::default() }.normalize();
+        assert_eq!(points.spacing, -3);
+    }
+
+    #[test]
+    fn headers_and_the_outline_follow_the_pane_style_until_set() {
+        let comfortable = PaneLook::default();
+        let compact = PaneLook { compact: true, ..comfortable };
+        assert!(comfortable.header() && comfortable.outlined());
+        assert!(!compact.header() && !compact.outlined());
+        assert!(PaneLook { headers: Headers::Always, ..compact }.header());
+        for headers in [Headers::OnHover, Headers::Hidden] {
+            assert!(!PaneLook { headers, ..comfortable }.header(), "{headers:?} takes no room");
+        }
+        assert!(PaneLook { outline: Some(true), ..compact }.outlined());
+        assert!(!PaneLook { outline: Some(false), ..comfortable }.outlined());
+    }
+
+    #[test]
+    fn ligatures_need_no_spacing_and_spacing_counts_in_its_unit() {
+        let on = TermLook { ligatures: true, ..TermLook::default() };
+        assert!(on.ligatures_on());
+        assert!(!TermLook { spacing: 1, ..on }.ligatures_on());
+        assert_eq!(TermLook { spacing: 2, ..on }.spacing_px(8.0), 2.0);
+        let percent = TermLook { spacing: 25, spacing_unit: SpacingUnit::Percent, ..on };
+        assert_eq!(percent.spacing_px(8.0), 2.0);
+    }
+
+    #[test]
+    fn a_selection_takes_the_theme_or_the_cells_own_colours() {
+        use SelectionColor::{CellBackground as Bg, CellForeground as Fg, Theme};
+        let (text, ground) = (0xeeeeee, 0x101010);
+        assert_eq!(selected(Theme, Theme, (None, None), text, ground), (None, None), "accent, own text");
+        assert_eq!(selected(Theme, Theme, (Some(0x334455), Some(0xffffff)), text, ground), (Some(0x334455), Some(0xffffff)));
+        assert_eq!(selected(Fg, Bg, (None, None), text, ground), (Some(text), Some(ground)), "inverse");
+        assert_eq!(selected(Fg, Theme, (None, None), text, ground), (Some(text), Some(ground)), "text would vanish");
+        assert_eq!(selected(Fg, Fg, (None, None), text, ground), (Some(text), Some(ground)));
+        assert_eq!(selected(Bg, Bg, (None, None), text, ground), (Some(ground), Some(text)));
+        assert_eq!(selected(Bg, Fg, (None, None), 0x202020, 0x202020), (Some(0x202020), Some(0x202020)), "nothing to swap");
+    }
+
+    #[test]
+    fn a_blink_shows_then_hides_for_its_interval() {
+        assert_eq!(Blink::Off.interval(), None);
+        assert!(Blink::Fast.interval() < Blink::Normal.interval() && Blink::Normal.interval() < Blink::Slow.interval());
+    }
+}

@@ -39,7 +39,7 @@ Frequency: H many times an hour, M daily, L rare. Criticality: consequence of an
 | T6 | Glance at progress of working agents | M | Low | Sidebar shapes; "Working (n)" line in the inbox |
 | T7 | Recover from a dropped link | M | High | States in 9; nothing replayed |
 | T8 | Start a tab, split or session | M | Medium (visible to other devices) | Explicit commands only; target box named |
-| T9 | Fit a pane to this window | M | Medium (re-wraps the Mac's view) | Size chip and a choice (11) |
+| T9 | Use a pane at this window's size | M | Medium (re-wraps the Mac's view) | Automatic while the window has focus, as Rex (11) |
 | T10 | Close a pane, tab or session | L | High (ends programs) | Destructive policy (15) |
 | T11 | Add or remove a box | L | High (grants full account control; list is shared) | Add-box flow (13) |
 
@@ -50,11 +50,11 @@ T3 and T4 dominate risk; T1, T2 and T5 dominate frequency. The layout spends its
 | Level | The operator must know | Carried by |
 | --- | --- | --- |
 | Perceive | Which box, session, tab and pane has the keyboard | Header breadcrumb, pane header chip, focus ring, window title |
-| Perceive | Is this pane live, and whose size is it | Pane header: link state, size chip; offline treatment |
+| Perceive | Is this pane live, and whose size is it | Pane header: link state; a pane sized elsewhere drawn whole at a smaller font; offline treatment |
 | Perceive | How many agents need me, where | Attention chip, sidebar shapes, applet |
 | Comprehend | What a blocked agent is asking, and that the text is the program's claim, not the app's | Inbox row and answer sheet with "the program says" framing and a screen excerpt |
 | Comprehend | Why a box is not connected and whether it is retrying | Box row state word, reason, countdown |
-| Comprehend | Who else is looking at this session | Size chip names the owning device; session tooltip lists devices |
+| Comprehend | Who else is looking at this session | Session tooltip lists devices |
 | Project | What happens if I type now | Input paused states say so before the keystroke, not after |
 | Project | What other devices will see if I fit, close or switch | Consequence sentence in the popover or dialog |
 | Project | What I will find when a box returns | "As of 14:02" on stale rows; "screen reloaded, nothing you typed was sent" on return |
@@ -67,7 +67,7 @@ T3 and T4 dominate risk; T1, T2 and T5 dominate frequency. The layout spends its
 | H2 | Stale approval: the answer lands on a different prompt | Reply bound to box, pane, record id and record revision; any change disarms the sheet. 300 ms inert after open or change. Repeated Enter ignored (10.1). | Programs that change prompt without reporting status |
 | H3 | Blocked agent not noticed | Persistent chip with count, sidebar shape on box and session even when collapsed, applet, one notification per transition, waited time shown. Nothing auto-dismisses a blocked item. | Agents that never report (OpenCode without hooks [V docs]) |
 | H4 | Accidental close | No single key ends a program. Dialog names box and what ends, default is Keep; undo where the server offers it (15). Closing the window ends nothing and never asks. | |
-| H5 | Resizing the Mac unintentionally | Panes show their owner's grid; typing never takes size from a connected device; "Fit to this window" is explicit and says who is affected (11). | **Today the pinned core takes size on the first key press [V]**; see `backend-gaps.md` G1 |
+| H5 | Resizing the Mac unintentionally | Rex's own rule (11): only the window with focus takes the panes on screen, and typing takes a pane once. A pane in a window without focus is never taken. | Two windows in front on two devices take turns, as Rex does |
 | H6 | Disconnected pane mistaken for live | Pattern overlay plus plate plus hidden cursor plus paused input; state shown before typing; all boxes re-checked on resume from suspend (9). | Half-open links until the first unanswered request |
 | H7 | Program text spoofing the app | Status text is plain, bounded, stripped [V backend `plain`], always inside a quoted frame with its source. Client words and program words never share a line. Program text never picks an icon, colour, sound or button. | |
 | H8 | Believing a reply arrived when it did not | Three outcomes shown: confirmed by a status change, sent but unconfirmed, not sent. No retry button; nothing replayed. | |
@@ -85,7 +85,7 @@ Three concepts carry the whole design:
 
 1. **A box is a place with a face.** Each box has a label, a two-letter monogram and one of six identity tints. The monogram is on every surface that can receive input or cause an effect on that box.
 2. **Attention is one queue.** Agents are not a fifth level of the tree. They are an index into it, sorted by who has waited longest.
-3. **Shown means true, and effects are chosen.** A pane says whether it is live and whose size it has. Anything other devices will notice (fit, switch tab, split, close) happens only on a direct command.
+3. **Shown means true, and effects are chosen.** A pane says whether it is live and whose size it has. Anything other devices will notice (switch tab, split, close) happens only on a direct command, while sizes follow Rex's rule (11).
 
 The word "box" is the operator's; "host" stays an internal term.
 
@@ -101,7 +101,7 @@ Built as Toolbar layout on the Interface page (View → Interface…), saved in 
 
 ### 6.2 Tabs and panes
 - Tabs: `widget::tab_bar::horizontal` [V], one per Rex window, each with a status shape for unfocused tabs. Tab order and the active tab are the server's.
-- Panes: the existing custom `Grid` widget, with a 28 px header per pane added (custom drawing inside `Grid`): monogram chip, title, size chip, status shape. Headers are shown even for a single pane, because the header is where identity touches the typing.
+- Panes: the existing custom `Grid` widget, with a header per pane (custom drawing inside `Grid`): monogram chip, title, status shape, and split, zoom and close buttons. Comfortable panes show it even for a single pane, and Settings → Interface can hide it, show it on hover, or switch to Compact panes without it (7.8).
 
 ### 6.3 The shared active tab
 The active tab belongs to the session, not to this window. Rule: **follow when idle, hold when typing.** If another device switches tab within 1.5 s of the operator's last key press, this window stays put and shows "iPhone switched this session to ‹logs›. Show". Otherwise it follows and says "Switched by iPhone" for 4 s with "Go back". Whether the core can keep rendering a tab that is not the server's active one is [U]; fallback if not: follow, and discard key presses for 400 ms after a switch this window did not ask for, with a visible "key not sent" note.
@@ -186,6 +186,15 @@ COSMIC uses COSMIC Terminal's dark and light palettes on the desktop theme's `pr
 
 Drawn glyphs: box drawing (U+2500 to U+257F), block elements (U+2580 to U+259F), Braille (U+2800 to U+28FF), Powerline (U+E0B0 to U+E0BF), and kitty branch-drawing characters (U+F5D0 to U+F60D, used by lazygit) are rendered as per-cell shapes in the cell's foreground color after the cursor. Line thickness matches the font's underline in whole pixels (Ghostty's rule) so edges join seamlessly across cells, corners use arcs, and Braille dots sit on an even 2x4 grid. Nerd Font icons are centered and fitted inside one cell up to `(2 * cap_height + line_height) / 3` tall.
 
+### 7.8 Panes and terminal settings
+
+Built from Rex's settings and the core's rules (rex-rune `settings/interface.rs`, `settings/terminal.rs`, `settings/typography.rs`, `app/pane_header.rs`), with Rex's defaults. Saved as `pane_look` and `terminal_look`.
+
+- **Interface → Panes.** Pane style Comfortable (cards with a 12 px gap and window margin) or Compact (edge to edge, 1 px dividers, no margin). Pane headers Automatic (Comfortable only), Always, On hover, or Hidden. On hover reveals the header over the pane's top 36 px after 90 ms and hides it 220 ms after the pointer leaves without resizing the terminal. Padding X and Y range from 0 to 32 px (default 8). Fill with program colors supports Off, Automatic, or Always: Automatic follows Ghostty's `window-padding-color = extend` and skips top/bottom extension on the primary screen where the edge row has the default background or a powerline glyph.
+- **Active and inactive panes.** Highlight active pane edges (on in Comfortable, off in Compact until set) with configurable opacity, inactive pane content and surface opacity down to 20%, and focus follows mouse.
+- **Terminal.** Font style, line height (-20% to +100%), character spacing in points or percent (widening cells while keeping font size), ligatures (off by default, matching Rex, and only active with zero spacing), and bold/italic rendering. Cursor style Block, Bar, or Underline when programs don't set one, Force style, and blink Off, Slow, Normal, or Fast. Selection foreground and background from theme or cell colors (with inverse fallback when both match), plus rounded corners.
+- **Default shell per machine** (Edit box): single program name or path without arguments, used for new sessions, tabs, and splits on that machine without affecting running terminals.
+
 ## 8. Box identity
 
 | Where | What | Why there |
@@ -264,24 +273,18 @@ Opened only by the operator, from an inbox row. `Application::dialog()` with `wi
 
 ## 11. Ownership and size
 
-A pane has one size, the owner's. The size chip in every pane header states it:
+A pane has one size, set by one device at a time. Built as Rex does it (rex-rune `app/workspace.rs` `claim_visible`, `connection.rs`), with no button:
 
-| Chip | Meaning | Presentation |
-| --- | --- | --- |
-| `⤢ Fits here` | This window owns the size | Fills the pane |
-| `⊡ Sized by MacBook · 142×38` | Another connected device owns it (built: resolved from `client.list` at most every 15 s while unnamed, falling back to "Sized elsewhere") | Owner's grid, scaled down to a 9 px font floor, then letterboxed or panned, with margins in the container colour |
-| `⊡ Unclaimed · 120×40` | No owner | As above until the first key press, which claims it in `request` mode (takes only what nobody owns [V docs]) |
-
-- Chip press opens a `popover` [V]: "This pane is sized for MacBook. Fitting it here re-wraps it on MacBook and iPhone." with **Fit to this window** and **Keep their size**. Ctrl+Shift+S does the same for the focused pane. "Give size back" appears when this window owns a pane another device is waiting for.
-- Typing never takes size from a connected device. Selection, scrolling and wheel never claim (already so in the core [V]).
-- The choice is remembered per session until the owner changes; a setting offers "Always ask / Fit when I type / Never fit".
-- Window or tile resizes on a pane this window owns are sent after a 150 ms settle, so dragging a tile edge does not spray resizes at other devices.
+- While the window has focus it takes every pane on screen, once each time it comes forward, and again on switching tab or session. Another device can take a pane back and keeps it until this window next comes forward. A window without focus takes nothing.
+- Typing, pasting or a mouse press into a pane sized elsewhere or by nobody takes it once. Scrolling, the wheel, pointer motion and selection never do.
+- A pane sized elsewhere is drawn whole at a smaller font (never under 70%), then cut off around the cursor.
+- Not built: sending window resizes only after a 150 ms settle.
 
 ## 12. Session menu and quick switcher
 
 Built: the title-bar session menu. Clicking the session button (or pressing Ctrl+Shift+K) opens a non-modal `popover` (`Position::Bottom`, 380 px wide) containing a `search_input` ("Filter or create…"), each box in sidebar order with a "+" button (or "Not connected"), its sessions (✓ on the active one, Ctrl+Shift+1…9 on the first nine), a "Create \"name\" on box" action when the typed name is unused, "New Session" (Ctrl+Shift+N), and "Add Remote Host…". Filtering matches session or box names while preserving slot numbers. Enter opens the first online match or creates a session with the typed name on the active box. Escape or clicking outside closes the menu, and no keystrokes reach a terminal while it is open. Selection starts on the first match or Create row while filtering (otherwise the active session), and ↑/↓ or Ctrl+J/Ctrl+K step through openable sessions and action rows, clamping at the ends. Each box heading shows its monogram and link badge, opens the box's page on click, and has a new session button (SSH keys and editing live on the Remote Hosts page). The last active box and session are persisted in cosmic-config and reopened on launch (`--session` takes precedence).
 
-Built: the command palette (Ctrl+Shift+P), a separate non-modal `popover` centered under the title bar (460 px wide). It lists currently applicable commands with their shortcuts from the Keyboard shortcuts table: sessions (new, change, rename, close), tabs and panes (new tab, rename, close, split, zoom, fit, give size back, copy, paste, select all, clear, find, find next, find previous), text size, inbox, settings pages, the alternate toolbar layout, Add Remote Host…, and test notification. Every typed word must match the label, ranked by prefix match then word-prefix match. ↑/↓ or Ctrl+J/Ctrl+K move the selection (scrolling to keep it visible), Enter runs it, and Escape or clicking outside closes it. Opening it closes the session menu, and Ctrl+Shift+K switches back. No keystrokes reach a terminal while it is open.
+Built: the command palette (Ctrl+Shift+P), a separate non-modal `popover` centered under the title bar (460 px wide). It lists currently applicable commands with their shortcuts from the Keyboard shortcuts table: sessions (new, change, rename, close), tabs and panes (new tab, rename, close, split, zoom, copy, paste, select all, clear, find, find next, find previous), text size, inbox, settings pages, the alternate toolbar layout, Add Remote Host…, and test notification. Every typed word must match the label, ranked by prefix match then word-prefix match. ↑/↓ or Ctrl+J/Ctrl+K move the selection (scrolling to keep it visible), Enter runs it, and Escape or clicking outside closes it. Opening it closes the session menu, and Ctrl+Shift+K switches back. No keystrokes reach a terminal while it is open.
 
 Built: server actions from the box's Rex config and block kinds follow the built-in commands, showing their category as the hint and matching on keywords too. Actions with required arguments, pane actions without a focused pane, and actions colliding with a built-in title are omitted. Running one sends it with origin `palette` and the focused session and pane. When an action opens a prompt (`rex.ui.pick` or `rex.ui.input`), the palette switches to it with the title and "Asked by {action}" above the input field. Pick lists show items with optional icon, subtitle, and detail filtered by typed words, a "Use “text”" row when custom input is allowed, and a Done row with the selected count for multi-select. Input prompts show a single submit row. Escape or clicking outside cancels the prompt, and prompts answered elsewhere or past their deadline close automatically. After an action, `session.select` opens that session, `pane.zoom` zooms the pane, and `client.palette.toggle` toggles the palette, while other queued requests are ignored.
 
@@ -339,7 +342,7 @@ After Add the box appears connected, observing only: sessions and statuses are l
 | Class | Examples | Policy |
 | --- | --- | --- |
 | Local only | Close window, collapse, disconnect a box, local one-pane view | Immediate, no question. Closing the app ends nothing on any box |
-| Seen by other devices, reversible | Switch tab, split, new tab, zoom, fit size, rename | Immediate on explicit command; a toast names the box; Undo where it exists |
+| Seen by other devices, reversible | Switch tab, split, new tab, zoom, rename | Immediate on explicit command; a toast names the box; Undo where it exists |
 | Ends a program | Close pane or tab with a running program, close session | Dialog titled with the box: "Close tab 'tests' on studio?", lists what will end, default **Keep running**, destructive button is `button::destructive`, never the Enter default, inert 300 ms. A pane at an idle shell prompt closes at once with an "Undo" toast when the server supports undo (API 20 [V protocol]) |
 | Server level | Stop or install a server | Not offered |
 
@@ -369,7 +372,6 @@ Principles: a focused terminal receives every key except chords with **Ctrl+Shif
 | Shift+PageUp / PageDown | Scroll 20 lines | Built, matching the core |
 | Ctrl+Shift+Space | Pane commands: opens the palette, since libcosmic's pane menu opens only on a click | Built (deviates from the core's pane menu) |
 | Ctrl+Shift+Enter | Zoom pane (shared; toast says so) | Existing [V] |
-| Ctrl+Shift+S | Fit pane here / give size back | |
 | Ctrl+Shift+W | Close pane (policy in 15) | |
 | Ctrl+Shift+C / V / F | Copy / paste / find | Convention |
 | Ctrl+Shift+R | Reconnect the focused pane's terminal stream | Built, matching the core |
@@ -401,7 +403,7 @@ Programs using the kitty keyboard protocol can see Ctrl+Shift chords; all bindin
 - **Paused panes** use a hatch pattern and a text plate, not a colour shift alone.
 - **Reduced motion**: no reduced-motion token was found in libcosmic at this revision [V by search]; provide an app setting and honour the desktop portal value if one exists [U]. When on: all durations zero, no pulse.
 - **Screen reader**: enable libcosmic's `a11y` feature (off in `crates/cosmic/Cargo.toml` today because default features are disabled [V]). Buttons take `.name()` and `.description()` [V]. Names are composed by the client: "studio, api-refactor, tests: approval request, waiting 4 minutes". Program text is read after the word "says". New blocked items should be announced once; whether libcosmic exposes a live region is [U]. The terminal grid has no accessible text yet; this is a known gap, stated in Settings.
-- **Targets**: at least 32 px high for pointer targets, 40 px in the sidebar and inbox; the size chip and close buttons included.
+- **Targets**: at least 32 px high for pointer targets, 40 px in the sidebar and inbox; close buttons included.
 - **Text**: chrome follows the desktop font and scale. The terminal font and size are their own settings on the Terminal page (View → Terminal…): the font starts as COSMIC's monospace font, and Ctrl+= / Ctrl+- zoom for one run, as cosmic-term [V].
 
 ## 18. Notifications and applet

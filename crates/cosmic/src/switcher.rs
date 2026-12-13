@@ -133,6 +133,7 @@ mod tests {
             tint: 0,
             endpoint: format!("ssh://{id}"),
             connect_on_start: true,
+            shell: None,
         }
     }
 

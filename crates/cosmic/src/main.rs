@@ -7,6 +7,7 @@ mod copy;
 mod find;
 mod grid;
 mod keys;
+mod look;
 mod nav;
 mod notify;
 mod pages;
@@ -64,6 +65,8 @@ const COPY_ON_SELECT_KEY: &str = "copy_on_selection";
 const COPY_SHINE_KEY: &str = "copy_animation";
 const THEME_LIGHT_KEY: &str = "theme_light";
 const THEME_DARK_KEY: &str = "theme_dark";
+const PANES_KEY: &str = "pane_look";
+const TERM_KEY: &str = "terminal_look";
 /// Sanity bound for persisted font family names.
 const FAMILY_MAX: usize = 200;
 /// Sanity bound for persisted theme IDs.
@@ -141,9 +144,15 @@ struct Args {
     /// With --demo: apply a theme by ID (for example rex/rose-pine)
     #[arg(long, requires = "demo")]
     theme: Option<String>,
-    /// With --demo: open the Themes page
+    /// With --demo: open a Settings page
+    #[arg(long, requires = "demo", value_parser = ["interface", "themes", "terminal"])]
+    page: Option<String>,
+    /// With --demo: Compact panes, edge to edge
     #[arg(long, requires = "demo")]
-    themes: bool,
+    compact: bool,
+    /// With --demo: pane headers auto, always, hover or hidden
+    #[arg(long, requires = "demo", value_parser = ["auto", "always", "hover", "hidden"])]
+    headers: Option<String>,
     /// Start with the inbox open
     #[arg(long)]
     inbox: bool,
@@ -231,6 +240,8 @@ enum Message {
     Vim(bool),
     CopyOnSelect(bool),
     CopyShine(bool),
+    Panes(look::PaneLook),
+    TermLook(look::TermLook),
     Theme(bool, String),
     ThemesRead(Arc<[rex_backend::Theme]>),
     ThemeQuery(String),
@@ -313,7 +324,6 @@ enum Message {
     AskRemove(String),
     EditBox(String),
     Remove(String),
-    Fit(String, String, String),
     Ask(String, Box<Agent>),
     Asked(u64, Result<Question, String>),
     AnswerArmed(u64),
@@ -339,6 +349,7 @@ enum Message {
 enum Field {
     Label,
     Address,
+    Shell,
 }
 
 /// What has the keyboard instead of the terminals.
@@ -347,13 +358,13 @@ enum Dialog {
     Add {
         label: String,
         address: String,
+        shell: String,
         error: Option<String>,
         editing: Option<String>,
         /// The tailnet's machines, once Tailscale answers; only when adding.
         tailnet: Option<Result<Vec<TailnetMachine>, String>>,
     },
     Remove(BoxConfig),
-    Fit { config: BoxConfig, session: String, block: String, owner: Option<String> },
     Answer(Box<Answer>),
     /// Ends programs, so it asks, and Close stays inert until `armed`.
     CloseTab { config: BoxConfig, session: String, window: String, label: String, number: u64, armed: bool },
@@ -481,6 +492,8 @@ struct App {
     shine: Option<(String, grid::Shine)>,
     copy_on_select: bool,
     copy_shine: bool,
+    /// Interface -> Panes settings (Terminal settings live in `metrics.term`).
+    panes: look::PaneLook,
     themes: themes::Themes,
     started: Instant,
 }
@@ -920,6 +933,12 @@ impl App {
     }
 
     fn track_all(&mut self) {
+        // Only the active box in a focused window claims pane sizes.
+        for c in self.boxes.iter() {
+            if let Some(host) = self.boxes.host(&c.id) {
+                host.set_in_front(!self.focus.is_empty() && self.current.as_ref() == Some(&c.id));
+            }
+        }
         let now = &self.now;
         self.tracker.retain(|b| now.iter().any(|(id, _)| id == b));
         let ids: Vec<String> = self.now.iter().map(|(id, _)| id.clone()).collect();
@@ -938,15 +957,6 @@ impl App {
             .collect();
         all.sort_by(|a, b| Agent::by_urgency(a.2, b.2));
         all
-    }
-
-    fn ask_fit(&mut self, block: String) {
-        if let Some((config, now)) = self.here()
-            && let Some(session) = now.session.clone()
-        {
-            let owner = now.panes.iter().find(|p| p.block == block).and_then(|p| p.owner.clone());
-            self.dialog = Some(Dialog::Fit { config: config.clone(), session, block, owner });
-        }
     }
 
     fn shortcut(&mut self, shortcut: Shortcut) -> Task<Message> {
@@ -1026,10 +1036,6 @@ impl App {
                 return clipboard::read().map(move |t| {
                     cosmic::Action::App(Message::Pasted(id.clone(), block.clone(), t))
                 });
-            }
-            Shortcut::Fit => {
-                let block = block.to_owned();
-                self.ask_fit(block);
             }
             Shortcut::Zoom => host.zoom(session, block),
             Shortcut::ClosePane => {
@@ -1314,8 +1320,6 @@ impl App {
             C::SplitDown => pane(self, ui::PaneCommand::SplitDown),
             C::Zoom => pane(self, ui::PaneCommand::Zoom),
             C::ClosePane => pane(self, ui::PaneCommand::ClosePane),
-            C::Fit => self.shortcut(Shortcut::Fit),
-            C::GiveSizeBack => pane(self, ui::PaneCommand::GiveSizeBack),
             C::Copy => pane(self, ui::PaneCommand::Copy),
             C::Paste => pane(self, ui::PaneCommand::Paste),
             C::SelectAll => pane(self, ui::PaneCommand::SelectAll),
@@ -1363,7 +1367,7 @@ impl App {
         self.font_missing = !self.font.is_empty() && !chosen;
         grid::use_font(if chosen { &self.font } else { &self.default_font });
         self.cache.reset();
-        self.metrics = Metrics::measure(self.font_size, self.metrics.scale);
+        self.metrics = Metrics::measure(self.font_size, self.metrics.scale, self.metrics.term);
     }
 
     /// Refresh available font families (re-read when opening the Terminal page).
@@ -1525,6 +1529,13 @@ impl Application for App {
         let themes = themes::Themes::new(pair, Arc::new(cosmic::theme::active().cosmic().clone()));
         // Set initial theme before connecting so hosts declare it on their first pane.
         boxes.set_theme(Some(themes.look.colors.clone()));
+        let term = settings.as_ref().and_then(|s| s.get::<look::TermLook>(TERM_KEY).ok()).unwrap_or_default().normalize();
+        boxes.set_cursor_style(term.cursor.shape());
+        let mut panes = settings.as_ref().and_then(|s| s.get::<look::PaneLook>(PANES_KEY).ok()).unwrap_or_default().normalize();
+        panes.compact |= args.compact;
+        if let Some(i) = ["auto", "always", "hover", "hidden"].iter().position(|h| Some(*h) == args.headers.as_deref()) {
+            panes.headers = look::Headers::ALL[i];
+        }
         let first = boxes.configs().first().map(|c| c.id.clone());
         let left_off = last.as_ref().and_then(|(endpoint, session)| {
             Some((boxes.iter().find(|c| &c.endpoint == endpoint)?.id.clone(), session.clone()))
@@ -1570,10 +1581,12 @@ impl Application for App {
             if args.demo { engine } else { cosmic_monospace().filter(|f| grid::installed(f)).unwrap_or(engine) };
         let cache = Cache::default();
         cache.set_contrast(contrast.ratio());
+        cache.set_look(panes);
         let mut app = Self {
             contrast,
             settings,
-            metrics: Metrics::measure(base_size, 1.0),
+            metrics: Metrics::measure(base_size, 1.0, term),
+            panes,
             font_size: base_size,
             base_size,
             font,
@@ -1632,6 +1645,7 @@ impl Application for App {
         app.cache.set_marks(app.themes.look.marks());
         if let Some(demo) = &mut app.demo {
             demo.set_theme(Some(&app.themes.look.colors));
+            demo.set_cursor_style(term.cursor.shape());
         }
         app.core.window.context_is_overlay = false;
         app.core.window.show_context = app.args.inbox;
@@ -1642,8 +1656,9 @@ impl Application for App {
         if app.themes.look.theme.is_some() {
             task = Task::batch([task, cosmic::command::set_theme(app.themes.look.app_theme(&app.themes.system))]);
         }
-        if app.args.themes {
-            task = Task::batch([task, app.show_page(pages::Page::Themes)]);
+        let named = |p: &pages::Page| app.args.page.as_deref().is_some_and(|name| p.title().eq_ignore_ascii_case(name));
+        if let Some(page) = pages::Page::SETTINGS.into_iter().find(named) {
+            task = Task::batch([task, app.show_page(page)]);
         }
         if let Some(id) = app.core.main_window_id() {
             task = Task::batch([task, cosmic::iced::window::scale_factor(id).map(|f| cosmic::Action::App(Message::Scale(f)))]);
@@ -1793,7 +1808,7 @@ impl Application for App {
                 pages::server(here, here.and_then(|c| self.snapshot(&c.id)), unix_now())
             }
             Page::Hosts => pages::hosts(self.rows()),
-            Page::Interface => pages::interface(self.toolbar, self.vim),
+            Page::Interface => pages::interface(self.toolbar, self.vim, self.panes),
             Page::Themes => pages::themes(&self.themes),
             Page::Notifications => pages::notifications(self.notifications, self.tested.as_ref()),
             Page::Terminal => pages::terminal(pages::TerminalPage {
@@ -1806,6 +1821,7 @@ impl Application for App {
                 contrast: self.contrast,
                 copy_on_select: self.copy_on_select,
                 copy_shine: self.copy_shine,
+                look: self.metrics.term,
             }),
             Page::Shortcuts => pages::shortcuts(),
         };
@@ -1815,8 +1831,9 @@ impl Application for App {
     fn dialog(&self) -> Option<Element<'_, Message>> {
         let cancel = || widget::button::standard("Cancel").on_press(Message::CancelDialog);
         Some(match self.dialog.as_ref()? {
-            Dialog::Add { label, address, error, editing, tailnet } => {
-                let mut form = widget::column::with_capacity(4)
+            Dialog::Add { label, address, shell, error, editing, tailnet } => {
+                let local = address.trim().eq_ignore_ascii_case(rex_backend::LOCAL);
+                let mut form = widget::column::with_capacity(5)
                     .spacing(12)
                     .push(
                         widget::text_input("user@host, https://… or unix:///…", address.as_str())
@@ -1830,6 +1847,15 @@ impl Application for App {
                             .on_input(|v| Message::Draft(Field::Label, v))
                             .on_submit(|_| Message::SaveBox),
                     );
+                if !local {
+                    form = form.push(
+                        widget::text_input("Server default, e.g. zsh or /bin/zsh", shell.as_str())
+                            .label("Default shell")
+                            .helper_text("Used for new sessions, tabs and splits on this machine. Running terminals are unchanged.")
+                            .on_input(|v| Message::Draft(Field::Shell, v))
+                            .on_submit(|_| Message::SaveBox),
+                    );
+                }
                 if editing.is_none() {
                     let taken: Vec<&str> = self.boxes.iter().map(|c| c.endpoint.as_str()).collect();
                     form = form.push(ui::tailnet(tailnet.as_ref(), address, &taken));
@@ -1839,7 +1865,7 @@ impl Application for App {
                 }
                 let (title, action) =
                     if editing.is_some() { ("Edit box", "Save") } else { ("Add Remote Host", "Add") };
-                let body = if address.trim().eq_ignore_ascii_case(rex_backend::LOCAL) {
+                let body = if local {
                     "Shells run in this app, with no Rex server. They end when the app closes."
                 } else {
                     "Connecting gives this app everything your account can do on that machine. It starts, stops and resizes nothing by itself."
@@ -1958,25 +1984,6 @@ impl Application for App {
                     widget::button::destructive("Remove")
                         .on_press(Message::Remove(config.id.clone())),
                 )
-                .secondary_action(cancel())
-                .into(),
-            Dialog::Fit { config, session, block, owner } => widget::dialog()
-                .title("Fit this pane here?")
-                .body(match owner {
-                    Some(owner) => format!(
-                        "{owner} sizes it now. It re-wraps for every device viewing this pane on {}, including {owner}.",
-                        config.label
-                    ),
-                    None => format!(
-                        "It re-wraps for every device viewing this pane on {}, including a Mac or phone.",
-                        config.label
-                    ),
-                })
-                .primary_action(widget::button::suggested("Fit here").on_press(Message::Fit(
-                    config.id.clone(),
-                    session.clone(),
-                    block.clone(),
-                )))
                 .secondary_action(cancel())
                 .into(),
             Dialog::Key { config, checking, check, state } => {
@@ -2191,7 +2198,6 @@ impl Application for App {
                 return requests;
             }
             Message::Grid(Action::Shortcut(s)) => return self.shortcut(s),
-            Message::Grid(Action::Fit(block)) => self.ask_fit(block),
             Message::Grid(Action::Pane(block, s)) => return self.shortcut_on(s, Some(&block)),
             Message::Grid(Action::Resize(block, cols, rows)) => {
                 let cell = self.metrics.cell;
@@ -2271,7 +2277,6 @@ impl Application for App {
                     }
                     Action::Resize(..)
                     | Action::Shortcut(_)
-                    | Action::Fit(_)
                     | Action::Pane(..)
                     | Action::FindCorner(..)
                     | Action::CopyKey(..) => {}
@@ -2352,7 +2357,7 @@ impl Application for App {
                 .clamp(FONT_MIN, FONT_MAX);
                 if size != self.font_size {
                     self.font_size = size;
-                    self.metrics = Metrics::measure(size, self.metrics.scale);
+                    self.metrics = Metrics::measure(size, self.metrics.scale, self.metrics.term);
                 }
             }
             Message::PaneCommand(command) => {
@@ -2366,7 +2371,6 @@ impl Application for App {
                     return Task::none();
                 };
                 let tab = now.tab.clone();
-                let session = now.session.clone();
                 let on = |app: &mut Self, s| app.shortcut_on(s, Some(&block));
                 match command {
                     ui::PaneCommand::Copy => return self.copy(&block),
@@ -2387,11 +2391,6 @@ impl Application for App {
                     ui::PaneCommand::SplitRight => return on(self, Shortcut::SplitRight),
                     ui::PaneCommand::SplitDown => return on(self, Shortcut::SplitDown),
                     ui::PaneCommand::Zoom => return on(self, Shortcut::Zoom),
-                    ui::PaneCommand::GiveSizeBack => {
-                        if let (Some(host), Some(session)) = (self.host(), session) {
-                            host.give_size_back(&session, &block);
-                        }
-                    }
                     ui::PaneCommand::ClosePane => return on(self, Shortcut::ClosePane),
                     ui::PaneCommand::CloseTab => {
                         if let Some(window) = tab {
@@ -2541,7 +2540,7 @@ impl Application for App {
                 }
                 self.base_size = size;
                 self.font_size = size;
-                self.metrics = Metrics::measure(size, self.metrics.scale);
+                self.metrics = Metrics::measure(size, self.metrics.scale, self.metrics.term);
                 self.save("the font size", |s| s.set(FONT_SIZE_KEY, size));
             }
             Message::Vim(on) => {
@@ -2558,6 +2557,29 @@ impl Application for App {
                     self.shine = None;
                 }
                 self.save("the copy animation setting", |s| s.set(COPY_SHINE_KEY, on));
+            }
+            Message::Panes(look) => {
+                let look = look.normalize();
+                if look != self.panes {
+                    self.panes = look;
+                    self.cache.set_look(look);
+                    self.save("the pane settings", |s| s.set(PANES_KEY, look));
+                }
+            }
+            Message::TermLook(look) => {
+                let look = look.normalize();
+                let old = self.metrics.term;
+                if look != old {
+                    if look.cursor != old.cursor {
+                        self.boxes.set_cursor_style(look.cursor.shape());
+                        if let Some(demo) = &mut self.demo {
+                            demo.set_cursor_style(look.cursor.shape());
+                        }
+                    }
+                    self.cache.reset();
+                    self.metrics = Metrics::measure(self.font_size, self.metrics.scale, look);
+                    self.save("the terminal settings", |s| s.set(TERM_KEY, look));
+                }
             }
             Message::Theme(dark, id) => {
                 self.themes.pair.set(dark, id);
@@ -2619,6 +2641,7 @@ impl Application for App {
                 self.dialog = Some(Dialog::Add {
                     label: String::new(),
                     address: String::new(),
+                    shell: String::new(),
                     error: None,
                     editing: None,
                     tailnet: None,
@@ -2806,6 +2829,7 @@ impl Application for App {
                 self.dialog = self.boxes.config(&id).map(|c| Dialog::Add {
                     label: c.label.clone(),
                     address: endpoint,
+                    shell: c.shell.clone().unwrap_or_default(),
                     error: None,
                     editing: Some(c.id.clone()),
                     tailnet: None,
@@ -2965,31 +2989,33 @@ impl Application for App {
                 self.dialog = self.boxes.config(&id).map(|c| Dialog::Add {
                     label: c.label.clone(),
                     address: c.endpoint.clone(),
+                    shell: c.shell.clone().unwrap_or_default(),
                     error: None,
                     editing: Some(c.id.clone()),
                     tailnet: None,
                 });
             }
             Message::Draft(field, value) => {
-                if let Some(Dialog::Add { label, address, error, .. }) = &mut self.dialog {
+                if let Some(Dialog::Add { label, address, shell, error, .. }) = &mut self.dialog {
                     *error = None;
                     *(match field {
                         Field::Label => label,
                         Field::Address => address,
+                        Field::Shell => shell,
                     }) = value;
                 }
             }
             Message::SaveBox => {
-                let Some(Dialog::Add { label, address, error, editing, .. }) = &mut self.dialog else {
+                let Some(Dialog::Add { label, address, shell, error, editing, .. }) = &mut self.dialog else {
                     return Task::none();
                 };
                 let all = self.boxes.configs();
                 let saved = match editing.as_deref().and_then(|id| all.iter().find(|c| c.id == id)) {
-                    Some(old) => old.edited(label, address, &all).and_then(|new| {
+                    Some(old) => old.edited(label, address, &all).and_then(|new| new.with_shell(shell)).and_then(|new| {
                         let id = new.id.clone();
                         self.boxes.replace(new).map(|()| id)
                     }),
-                    None => BoxConfig::new(label, address, &all).and_then(|new| {
+                    None => BoxConfig::new(label, address, &all).and_then(|new| new.with_shell(shell)).and_then(|new| {
                         let id = new.id.clone();
                         self.boxes.add(new).map(|()| id)
                     }),
@@ -3024,12 +3050,6 @@ impl Application for App {
                     Err(error) => self.problem = Some(error),
                 }
                 return self.refresh();
-            }
-            Message::Fit(id, session, block) => {
-                self.dialog = None;
-                if let Some(host) = self.boxes.host(&id) {
-                    host.fit_here(&session, &block);
-                }
             }
             Message::Ask(id, agent) => {
                 let Some(config) = self.boxes.config(&id).cloned() else { return Task::none() };
@@ -3123,7 +3143,7 @@ impl Application for App {
                 // COSMIC's own interface scale multiplies the compositor's.
                 let scale = f * self.core.scale_factor();
                 if (scale - self.metrics.scale).abs() > 1e-3 {
-                    self.metrics = Metrics::measure(self.font_size, scale);
+                    self.metrics = Metrics::measure(self.font_size, scale, self.metrics.term);
                 }
             }
             Message::DemoTick => {
@@ -3335,6 +3355,7 @@ impl App {
             .map(|(_, block, _)| block.clone())
             .collect();
         let tab = Tab {
+            active: !self.focus.is_empty(),
             keyboard: self.dialog.is_none()
                 && self.switcher.is_none()
                 && !self.palette_shown()
@@ -3350,7 +3371,6 @@ impl App {
             live: target.is_some_and(|p| p.live()),
             zoomed: target.is_some_and(|p| p.zoomed),
             can_zoom: tab.panes > 1 || target.is_some_and(|p| p.zoomed),
-            sized_here: !config.is_local() && target.is_some_and(|p| p.size == rex_backend::Size::Here),
             can_close: !tab.last,
         });
         let id = config.id.clone();
@@ -3368,9 +3388,10 @@ impl App {
             .copy(copy)
             .shine(shine);
         let grid = widget::context_menu(grid, Some(menu)).on_surface_action(Message::Surface);
-        // A margin all round, as in Rex, so no card runs into the window's edge.
+        // Card margin around Comfortable panes (Compact panes run edge to edge).
+        let margin: [u16; 4] = if self.panes.compact { [0; 4] } else { [0, 12, 12, 0] };
         if bars.is_empty() {
-            return page.push(widget::container(grid).padding([0, 12, 12, 0])).into();
+            return page.push(widget::container(grid).padding(margin)).into();
         }
         // Overlay find bars positioned to match each pane's terminal area.
         let (cache, metrics) = (&self.cache, self.metrics);
@@ -3398,7 +3419,7 @@ impl App {
             cosmic::iced::widget::stack(layers).into()
         });
         let screen = cosmic::iced::widget::stack([grid.into(), overlay.into()]);
-        page.push(widget::container(screen).padding([0, 12, 12, 0])).into()
+        page.push(widget::container(screen).padding(margin)).into()
     }
 }
 

@@ -4,12 +4,12 @@ use crate::{
     actions::{Answer, Prompts, ServerAction},
     input::Input,
     model::size,
-    plain,
     predict::Predictor,
 };
 use rex_rune::{
     connection::{
-        ActionWindow, Command, Connection, DEFAULT_TAB_LABEL, HostCommand, HostConnection, HumanClose, OwnMode,
+        ActionWindow, Command, Connection, DEFAULT_TAB_LABEL, HostCommand, HostConnection, HostModel, HumanClose,
+        OwnMode,
         keymap,
         perform::Outcome,
         prompt::PromptAnswer,
@@ -27,41 +27,52 @@ use std::{
 /// Further down than any scrollback, so the view returns to the live screen.
 const TO_BOTTOM: isize = 1 << 30;
 const SESSION_LABEL_MAX: usize = 64;
-/// Minimum interval between `client.list` lookups for unnamed pane owners.
-const OWNERS_EVERY: Duration = Duration::from_secs(15);
 
-/// Cached client display names from `client.list`, keyed by client ID.
-struct Owners {
-    known: Mutex<Known>,
-    named: (flume::Sender<()>, flume::Receiver<()>),
+/// Default cursor shape and the terminals already notified, keyed by `(block, model_ptr)`.
+#[derive(Default)]
+struct Cursor {
+    shape: crate::CursorShape,
+    told: HashSet<(String, usize)>,
 }
 
-struct Known {
-    names: HashMap<String, String>,
-    asked: Option<Instant>,
+/// Tracks visible-pane ownership claims per window focus (matching Rex's `claim_visible`).
+#[derive(Default)]
+struct Claims {
+    in_front: bool,
+    epoch: u64,
+    /// Panes claimed or already owned since the window last came forward.
+    seen: HashSet<String>,
 }
 
-impl Owners {
-    fn new(names: HashMap<String, String>) -> Self {
-        Self { known: Mutex::new(Known { names, asked: None }), named: flume::bounded(1) }
+impl Claims {
+    fn set_in_front(&mut self, on: bool) {
+        if on && !self.in_front {
+            self.seen.clear();
+        }
+        self.in_front = on;
     }
-}
 
-/// Extract sanitized display names (device label, or "name on platform") keyed by client ID.
-fn client_names(list: &Value) -> Vec<(String, String)> {
-    let clients = list["clients"].as_array().into_iter().flatten();
-    clients
-        .filter_map(|c| {
-            let info = &c["info"];
-            let label = info["label"].as_str().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned);
-            let program = || {
-                let name = info["name"].as_str()?;
-                Some(info["platform"].as_str().map_or_else(|| name.to_owned(), |p| format!("{name} on {p}")))
-            };
-            let name = plain(&label.or_else(program)?, 32);
-            Some((c["client_id"].as_str()?.to_owned(), name)).filter(|(_, n)| !n.is_empty())
-        })
-        .collect()
+    /// The panes of the tab on screen to take now, with their session.
+    fn due(&mut self, m: &HostModel) -> Option<(String, Vec<String>)> {
+        if m.connection_epoch != self.epoch {
+            self.epoch = m.connection_epoch;
+            self.seen.clear();
+        }
+        if !self.in_front || !m.connected {
+            return None;
+        }
+        let session = m.selected.clone()?;
+        let mut due = Vec::new();
+        for block in m.window()?.layers.iter().flat_map(|l| &l.blocks) {
+            if let Some(id) = &block.block_id
+                && self.seen.insert(id.clone())
+                && block.owner.as_deref() != Some(m.client_id.as_str())
+            {
+                due.push(id.clone());
+            }
+        }
+        (!due.is_empty()).then_some((session, due))
+    }
 }
 
 /// A coalescing "something changed" signal, and an identity that changes when it is replaced.
@@ -247,7 +258,7 @@ impl Host {
     pub fn new_session(&self, label: Option<&str>) {
         let label = label.map(|l| crate::plain(l.trim(), SESSION_LABEL_MAX)).filter(|l| !l.is_empty());
         match &self.0 {
-            Kind::Rex(h) => h.send(HostCommand::CreateSession { label, shell: None }),
+            Kind::Rex(h) => h.send(HostCommand::CreateSession { label, shell: h.shell() }),
             Kind::Local(h) => h.new_session(label.as_deref()),
         }
     }
@@ -257,17 +268,16 @@ impl Host {
             h.run(label, program);
         }
     }
-    /// Take this pane's size, on the person's explicit request: every client viewing it re-wraps.
-    /// Local panes always have this window's size.
-    pub fn fit_here(&self, session: &str, block: &str) {
+    /// Set the default shell for new sessions, tabs, and splits on this box (running terminals are unchanged).
+    pub fn set_shell(&self, shell: Option<String>) {
         if let Kind::Rex(h) = &self.0 {
-            h.fit_here(session, block);
+            *h.shell.lock().expect("shell") = shell;
         }
     }
-    /// Release size ownership of a remote pane so another client can size it. No-op for local panes.
-    pub fn give_size_back(&self, session: &str, block: &str) {
+    /// Mark whether this box is active in a focused window so visible panes claim size.
+    pub fn set_in_front(&self, on: bool) {
         if let Kind::Rex(h) = &self.0 {
-            h.give_size_back(session, block);
+            h.set_in_front(on);
         }
     }
     pub fn reconnect(&self) {
@@ -298,6 +308,8 @@ impl Host {
         fn clear(&self, block: &str);
         /// Draw this box's terminals, or only keep its sessions and statuses current.
         fn set_visible(&self, visible: bool);
+        /// Default local cursor shape when a program doesn't set its own.
+        fn set_cursor_style(&self, shape: crate::CursorShape);
         /// Local viewport lines; negative is up.
         fn scroll(&self, block: &str, lines: isize);
         /// Wheel lines for a program that tracks the mouse; negative is up.
@@ -416,12 +428,15 @@ struct Remote {
     /// Live panes as of the last snapshot.
     terminals: Mutex<HashMap<String, Connection>>,
     navigation: Mutex<u64>,
-    /// Unclaimed panes this client has asked to size, once each.
-    asked: Mutex<HashSet<String>>,
+    /// Panes typing has taken, once each until they are sized here.
+    taken: Mutex<HashSet<String>>,
+    claims: Mutex<Claims>,
+    cursor: Mutex<Cursor>,
+    /// What new sessions, tabs and splits start, else the server user's login shell.
+    shell: Mutex<Option<String>>,
     predictors: Mutex<HashMap<String, Predictor>>,
     /// Each pane's last selection step and its revision, so a release or clear can follow it.
     selections: Mutex<HashMap<String, (u64, Option<selection::Input>)>>,
-    owners: Arc<Owners>,
     prompts: Mutex<Prompts>,
     actions: Mutex<Listed>,
 }
@@ -458,10 +473,12 @@ impl Remote {
             input,
             terminals: Mutex::default(),
             navigation: Mutex::new(0),
-            asked: Mutex::default(),
+            taken: Mutex::default(),
+            claims: Mutex::default(),
+            cursor: Mutex::default(),
+            shell: Mutex::default(),
             predictors: Mutex::default(),
             selections: Mutex::default(),
-            owners: Arc::new(Owners::new(HashMap::new())),
             prompts: Mutex::default(),
             actions: Mutex::default(),
         }
@@ -470,7 +487,7 @@ impl Remote {
     pub fn snapshot(&self) -> Snapshot {
         // Built under the core's lock, without copying its model: this runs on every screen
         // update, and a model holds every session, layout and status on the box.
-        let (mut snapshot, terminals, performs) = {
+        let (mut snapshot, terminals, performs, due) = {
             let mut live = self.core.model.lock().expect("host model");
             // Queues the core hands over once. Requests from other clients are refused below.
             let performs = std::mem::take(&mut live.performs);
@@ -493,11 +510,7 @@ impl Remote {
             }
             snapshot.actions = actions.actions.clone();
             drop(actions);
-            // Temporarily store raw client IDs until name_owners resolves them to display names.
-            let session = live.selected.as_deref().unwrap_or_default();
-            for pane in snapshot.panes.iter_mut().filter(|p| p.size == Size::Elsewhere) {
-                pane.owner = crate::model::owner(&live, session, &pane.block).map(str::to_owned);
-            }
+            let due = self.claims.lock().expect("claims").due(&live);
             if !live.connected {
                 snapshot.problem = live
                     .ssh_problem
@@ -505,8 +518,9 @@ impl Remote {
                     .zip(self.target.as_ref())
                     .map(|(p, t)| crate::Problem::from_core(p, t));
             }
-            (snapshot, live.terminals.clone(), performs)
+            (snapshot, live.terminals.clone(), performs, due)
         };
+        self.take(due);
         for p in performs {
             self.send(HostCommand::PerformReply {
                 epoch: p.epoch,
@@ -533,7 +547,6 @@ impl Remote {
             }
         }
         drop(predictors);
-        self.name_owners(&mut snapshot);
         if snapshot.connected && snapshot.notice.is_none() {
             snapshot.notice = self.input.take_notice();
         }
@@ -543,39 +556,37 @@ impl Remote {
                 snapshot.yanks.push(crate::Yank { block: block.clone(), epoch: yank.epoch, text: yank.text });
             }
         }
+        self.tell_cursor(&terminals);
         *self.terminals.lock().expect("terminals") = terminals;
         snapshot
     }
 
-    /// Resolve owner client IDs to cached device names, refreshing via `client.list` at most every [`OWNERS_EVERY`].
-    fn name_owners(&self, snapshot: &mut Snapshot) {
-        let mut known = self.owners.known.lock().expect("owners");
-        let mut unknown = false;
-        for pane in &mut snapshot.panes {
-            let Some(id) = pane.owner.take() else { continue };
-            pane.owner = known.names.get(&id).cloned();
-            unknown |= pane.owner.is_none();
-        }
-        if !unknown || known.asked.is_some_and(|at| at.elapsed() < OWNERS_EVERY) || !self.input.state.live() {
-            return;
-        }
-        known.asked = Some(Instant::now());
-        let (sender, owners) = (self.input.sender(), self.owners.clone());
-        let ask = move || {
-            let Ok(runtime) = tokio::runtime::Builder::new_current_thread().build() else { return };
-            if let Ok(list) = runtime.block_on(sender.call("client.list", json!({}))) {
-                let names = client_names(&list);
-                owners.known.lock().expect("owners").names.extend(names);
-                let _ = owners.named.0.try_send(());
+    /// Notify newly attached terminals of a non-default cursor shape.
+    fn tell_cursor(&self, terminals: &HashMap<String, Connection>) {
+        let mut cursor = self.cursor.lock().expect("cursor");
+        let Cursor { shape, told } = &mut *cursor;
+        let at = |c: &Connection| Arc::as_ptr(&c.model) as usize;
+        told.retain(|(block, was)| terminals.get(block).is_some_and(|c| at(c) == *was));
+        for (block, c) in terminals {
+            if told.insert((block.clone(), at(c))) && *shape != crate::CursorShape::Block {
+                let _ = c.commands.try_send(Command::CursorStyle(shape.core()));
             }
-        };
-        let _ = std::thread::Builder::new().name("rex-owners".into()).spawn(ask);
+        }
+    }
+
+    pub fn set_cursor_style(&self, shape: crate::CursorShape) {
+        let mut cursor = self.cursor.lock().expect("cursor");
+        cursor.shape = shape;
+        cursor.told.clear();
+        for (block, c) in self.terminals.lock().expect("terminals").iter() {
+            let _ = c.commands.try_send(Command::CursorStyle(shape.core()));
+            cursor.told.insert((block.clone(), Arc::as_ptr(&c.model) as usize));
+        }
     }
 
     pub fn wakes(&self) -> Vec<Wake> {
         let mut all = vec![Wake { id: format!("{}:host", self.serial), signal: self.core.wake.clone() }];
         all.push(Wake { id: format!("{}:input", self.serial), signal: self.input.wake.clone() });
-        all.push(Wake { id: format!("{}:owners", self.serial), signal: self.owners.named.1.clone() });
         all.extend(self.terminals.lock().expect("terminals").iter().map(|(block, c)| Wake {
             id: format!("{}:{block}:{:p}", self.serial, Arc::as_ptr(&c.model)),
             signal: c.wake.clone(),
@@ -588,14 +599,32 @@ impl Remote {
         let _ = self.core.commands.send(command);
     }
 
+    fn shell(&self) -> Option<String> {
+        self.shell.lock().expect("shell").clone()
+    }
+
     pub(crate) fn terminal(&self, block: &str, command: Command) {
         if let Some(c) = self.terminals.lock().expect("terminals").get(block) {
             let _ = c.commands.try_send(command);
         }
     }
 
-    /// Send input to a live pane, without ever taking its size from another client. What is
-    /// typed at a dead screen is dropped, never queued for later.
+    fn take(&self, due: Option<(String, Vec<String>)>) {
+        if let Some((session, blocks)) = due {
+            self.send(HostCommand::Claim { session, blocks, mode: OwnMode::Take });
+        }
+    }
+
+    pub fn set_in_front(&self, on: bool) {
+        let due = {
+            let mut claims = self.claims.lock().expect("claims");
+            claims.set_in_front(on);
+            claims.due(&self.core.model.lock().expect("host model"))
+        };
+        self.take(due);
+    }
+
+    /// Send input to a live pane, claiming ownership on presses (`claims`) and dropping input when offline.
     fn type_into(&self, block: &str, method: &'static str, mut payload: Value, claims: bool) -> bool {
         let (session, size) = {
             let m = self.core.model.lock().expect("host model");
@@ -620,16 +649,12 @@ impl Remote {
             return true;
         }
         self.scroll(block, TO_BOTTOM);
-        // Using a pane nobody has sized gives it this window's size. `request` cannot take one
-        // that another client claims first.
-        let mut asked = self.asked.lock().expect("asked");
-        if size != Size::Unclaimed {
-            asked.remove(block);
-        } else if asked.insert(block.to_owned()) {
-            self.send(HostCommand::Request {
-                method: "session.own_block".into(),
-                payload: json!({"session_id": session, "block_ids": [block], "mode": "request"}),
-            });
+        // Once until the server says it is sized here, not on every key on the way.
+        let mut taken = self.taken.lock().expect("taken");
+        if size == Size::Here {
+            taken.remove(block);
+        } else if taken.insert(block.to_owned()) {
+            self.take(Some((session, vec![block.to_owned()])));
         }
         true
     }
@@ -650,8 +675,8 @@ impl Remote {
             self.predict(block, Predictor::reset);
         }
     }
-    /// Report the pointer to a program that tracks the mouse. Only a press asks for an
-    /// unclaimed pane's size, as typing does; nothing takes one another client sized.
+    /// Report the pointer to a program that tracks the mouse. Only a press takes the pane's
+    /// size, as typing does.
     pub fn mouse(&self, block: &str, mouse: Mouse, cell: (u16, u16), mods: &str) {
         let (action, button, claims) = match mouse {
             Mouse::Press(b) => ("press", b, true),
@@ -703,22 +728,6 @@ impl Remote {
         crate::Asker(self.input.sender())
     }
 
-    /// Take this pane's size, on the person's explicit request: every client viewing it re-wraps.
-    pub fn fit_here(&self, session: &str, block: &str) {
-        self.send(HostCommand::Claim {
-            session: session.to_owned(),
-            blocks: vec![block.to_owned()],
-            mode: OwnMode::Take,
-        });
-    }
-    /// Uses the core's attached connection because the server rejects disown on observe-only
-    /// connections. Always passes a block ID since an empty list disowns the whole session.
-    pub fn give_size_back(&self, session: &str, block: &str) {
-        self.send(HostCommand::Request {
-            method: "session.disown_block".into(),
-            payload: json!({"session_id": session, "block_ids": [block]}),
-        });
-    }
     /// Draw this box's terminals, or only keep its sessions and statuses current.
     pub fn set_visible(&self, visible: bool) {
         self.send(HostCommand::Visibility(visible));
@@ -840,7 +849,7 @@ impl Remote {
             payload: json!({
                 "session_id": session,
                 "window_label": DEFAULT_TAB_LABEL,
-                "layout": layout::shell_layout(None, None),
+                "layout": layout::shell_layout(self.shell().as_deref(), None),
                 "focus": true,
             }),
             cwd_from: block.to_owned(),
@@ -897,7 +906,7 @@ impl Remote {
                 "anchor_id": block,
                 "direction": match split { Split::Right => "horizontal", Split::Down => "vertical" },
                 "side": "after",
-                "layout": layout::shell_layout(None, None),
+                "layout": layout::shell_layout(self.shell().as_deref(), None),
                 "focus": true,
             }),
             cwd_from: block.to_owned(),
@@ -1007,11 +1016,12 @@ mod tests {
             input,
             terminals: Mutex::default(),
             navigation: Mutex::new(0),
-            asked: Mutex::default(),
+            taken: Mutex::default(),
+            claims: Mutex::default(),
+            cursor: Mutex::default(),
+            shell: Mutex::default(),
             predictors: Mutex::default(),
             selections: Mutex::default(),
-            // Pre-populate so unrelated tests don't trigger client.list requests.
-            owners: Arc::new(Owners::new(HashMap::from([("client:mac".to_owned(), "MacBook".to_owned())]))),
             prompts: Mutex::default(),
             actions: Mutex::default(),
         };
@@ -1030,51 +1040,114 @@ mod tests {
         }
     }
 
-    #[test]
-    fn typing_never_takes_a_pane_another_client_owns() {
-        let (host, sent, mut typed) = intercepted(Some("client:mac"), true);
-        for _ in 0..100 {
-            host.key("block:1", &press());
-        }
-        host.paste("block:1", "text".into());
-        host.wheel("block:1", 1, 1, -3);
-        // The core, which claims before it types, is asked only to scroll its own view.
-        for command in sent.try_iter() {
-            assert!(matches!(command, HostCommand::Terminal { command: Command::Scroll(_), .. }));
-        }
-        let mut methods = Vec::new();
-        while let Ok(Outgoing { method, payload, .. }) = typed.try_recv() {
-            assert_eq!(payload["session_id"], "session:a");
-            assert_eq!(payload["block_id"], "block:1");
-            methods.push(method);
-        }
-        assert_eq!(methods.len(), 104);
-        assert!(methods[..100].iter().all(|m| *m == "client.key"));
-        assert!(methods[100..].iter().all(|m| *m == "block.event"));
+    /// Panes claimed by each `HostCommand::Claim` sent to the core, skipping scrolls.
+    fn takes(sent: &flume::Receiver<HostCommand>) -> Vec<Vec<String>> {
+        sent.try_iter()
+            .filter_map(|c| match c {
+                HostCommand::Claim { session, blocks, mode: OwnMode::Take } if session == "session:a" => Some(blocks),
+                HostCommand::Terminal { command: Command::Scroll(_), .. } => None,
+                _ => panic!("unexpected command"),
+            })
+            .collect()
     }
 
     #[test]
-    fn another_devices_size_is_named_once_the_box_lists_its_client() {
-        let (host, _sent, mut typed) = intercepted(Some("client:phone"), true);
-        assert_eq!(host.snapshot().panes[0].owner, None, "no name yet");
-        let asked = typed.blocking_recv().expect("a request for names");
-        assert_eq!((asked.method, &asked.payload), ("client.list", &json!({})));
-        let list = json!({"clients": [
-            {"client_id": "client:phone", "info": {"label": " Ozeias\u{2019}s iPhone\u{202e} ", "platform": "ios"}},
-            {"client_id": "client:cli", "info": {"name": "rex", "platform": "linux"}},
-            {"client_id": "client:quiet"},
-        ]});
-        asked.reply.expect("waits for the answer").send(Ok(list)).unwrap();
-        let named = host.wakes().into_iter().find(|w| w.id.ends_with(":owners")).unwrap();
-        named.signal.recv_timeout(Duration::from_secs(5)).expect("the names arrive");
-        let s = host.snapshot();
-        let shown = (s.panes[0].size, s.panes[0].owner.as_deref());
-        assert_eq!(shown, (Size::Elsewhere, Some("Ozeias\u{2019}s iPhone")), "trimmed, bidi control dropped");
-        assert!(typed.try_recv().is_err(), "known now, so not asked again");
-        let cli = json!({"clients": [{"client_id": "client:cli", "info": {"name": "rex", "platform": "linux"}}]});
-        assert_eq!(client_names(&cli), [("client:cli".to_owned(), "rex on linux".to_owned())]);
-        let (host, _sent, _typed) = intercepted(Some("client:me"), true);
-        assert_eq!(host.snapshot().panes[0].owner, None, "sized here: no owner to name");
+    fn typing_takes_a_pane_sized_elsewhere_or_by_nobody_once() {
+        for owner in [Some("client:mac"), None] {
+            let (host, sent, mut typed) = intercepted(owner, true);
+            host.wheel("block:1", 1, 1, -3);
+            assert!(takes(&sent).is_empty(), "the wheel takes nothing");
+            for _ in 0..100 {
+                host.key("block:1", &press());
+            }
+            host.paste("block:1", "text".into());
+            assert_eq!(takes(&sent), [["block:1"]], "once, not on every key");
+            let mut methods = Vec::new();
+            while let Ok(Outgoing { method, payload, .. }) = typed.try_recv() {
+                assert_eq!(payload["session_id"], "session:a");
+                assert_eq!(payload["block_id"], "block:1");
+                methods.push(method);
+            }
+            assert_eq!(methods.len(), 104, "three wheel lines, 100 keys and a paste");
+            assert!(methods[3..103].iter().all(|m| *m == "client.key"));
+            assert!(methods[..3].iter().chain(&methods[103..]).all(|m| *m == "block.event"));
+        }
+        let (host, sent, _typed) = intercepted(Some("client:me"), true);
+        host.key("block:1", &press());
+        assert!(takes(&sent).is_empty(), "already sized here");
+    }
+
+    /// Who sizes the fixture's pane, as the server would report it.
+    fn owned_by(host: &Remote, owner: Option<&str>) {
+        let mut m = host.core.model.lock().unwrap();
+        let view = m.views.get_mut("session:a").unwrap();
+        view.windows[0].layers[0].blocks[0].owner = owner.map(str::to_owned);
+    }
+
+    #[test]
+    fn the_tab_on_screen_is_taken_once_each_time_the_window_comes_forward() {
+        let (host, sent, _typed) = intercepted(Some("client:mac"), true);
+        host.snapshot();
+        assert!(takes(&sent).is_empty(), "not while the window is in the background");
+        host.set_in_front(true);
+        assert_eq!(takes(&sent), [["block:1"]]);
+        host.snapshot();
+        host.set_in_front(true);
+        assert!(takes(&sent).is_empty(), "once while the window keeps focus");
+        owned_by(&host, Some("client:mac"));
+        host.snapshot();
+        assert!(takes(&sent).is_empty(), "a device that takes it back keeps it");
+        host.set_in_front(false);
+        host.set_in_front(true);
+        assert_eq!(takes(&sent), [["block:1"]], "again when the window comes forward");
+
+        owned_by(&host, Some("client:me"));
+        host.set_in_front(false);
+        host.set_in_front(true);
+        assert!(takes(&sent).is_empty(), "nothing to take when it is sized here");
+        owned_by(&host, Some("client:mac"));
+        host.snapshot();
+        assert!(takes(&sent).is_empty(), "seen sized here since the window came forward");
+
+        let (host, sent, _typed) = intercepted(None, true);
+        host.core.model.lock().unwrap().connected = false;
+        host.set_in_front(true);
+        assert!(takes(&sent).is_empty(), "nothing while disconnected");
+        let mut m = host.core.model.lock().unwrap();
+        (m.connected, m.connection_epoch) = (true, 1);
+        drop(m);
+        host.snapshot();
+        assert_eq!(takes(&sent), [["block:1"]], "taken once connected");
+        host.core.model.lock().unwrap().connection_epoch = 2;
+        host.snapshot();
+        assert_eq!(takes(&sent), [["block:1"]], "and again after a reconnect");
+    }
+
+    #[test]
+    fn each_terminal_is_told_the_cursor_shape_once_and_again_on_a_new_connection() {
+        let (host, sent, _typed) = intercepted(None, true);
+        let styles = || -> Vec<rex_rune::terminal::CursorShape> {
+            sent.try_iter()
+                .filter_map(|c| match c {
+                    HostCommand::Terminal { command: Command::CursorStyle(shape), block, .. } if block == "block:1" => Some(shape),
+                    _ => None,
+                })
+                .collect()
+        };
+        host.snapshot();
+        assert!(styles().is_empty(), "Block is every terminal's own");
+        host.set_cursor_style(crate::CursorShape::Bar);
+        assert_eq!(styles(), [rex_rune::terminal::CursorShape::Bar]);
+        host.snapshot();
+        assert!(styles().is_empty(), "told once");
+        let mut m = host.core.model.lock().unwrap();
+        let pane = m.terminals.get_mut("block:1").unwrap();
+        pane.model = Arc::new(Mutex::new(rex_rune::connection::Model { connected: true, ..Default::default() }));
+        drop(m);
+        host.snapshot();
+        assert_eq!(styles(), [rex_rune::terminal::CursorShape::Bar], "a reconnected terminal is told again");
+        host.set_cursor_style(crate::CursorShape::Block);
+        assert_eq!(styles(), [rex_rune::terminal::CursorShape::Block], "back to Block is said too");
     }
 
     #[test]
@@ -1090,21 +1163,6 @@ mod tests {
             sent.try_recv().unwrap(),
             HostCommand::Terminal { command: Command::Resize(100, 30, 8, 18), .. }
         ));
-    }
-
-    #[test]
-    fn giving_size_back_disowns_one_pane_on_the_attached_connection() {
-        let (host, sent, mut typed) = intercepted(Some("client:me"), true);
-        host.give_size_back("session:a", "block:1");
-        let given: Vec<Value> = sent
-            .try_iter()
-            .map(|c| match c {
-                HostCommand::Request { method, payload } if method == "session.disown_block" => payload,
-                _ => panic!("unexpected command"),
-            })
-            .collect();
-        assert_eq!(given, [json!({"session_id": "session:a", "block_ids": ["block:1"]})]);
-        assert!(typed.try_recv().is_err());
     }
 
     #[test]
@@ -1127,24 +1185,30 @@ mod tests {
     }
 
     #[test]
-    fn typing_in_an_unclaimed_pane_asks_for_it_once_and_politely() {
-        let (host, sent, mut typed) = intercepted(None, true);
-        host.wheel("block:1", 1, 1, 1);
-        assert!(sent.try_recv().is_err(), "the wheel asks for nothing");
-        for _ in 0..5 {
-            host.key("block:1", &press());
-        }
-        let asked: Vec<Value> = sent
-            .try_iter()
-            .filter_map(|c| match c {
-                HostCommand::Request { method, payload } if method == "session.own_block" => Some(payload),
-                HostCommand::Terminal { command: Command::Scroll(_), .. } => None,
-                _ => panic!("unexpected command"),
-            })
-            .collect();
-        assert_eq!(asked.len(), 1);
-        assert_eq!(asked[0]["mode"], "request");
-        assert!(typed.try_recv().is_ok());
+    fn new_sessions_tabs_and_splits_start_the_boxs_default_shell() {
+        let (remote, sent, _typed) = intercepted(None, true);
+        let host = Host(Kind::Rex(Box::new(remote)));
+        let started = |sent: &flume::Receiver<HostCommand>| -> Vec<Option<String>> {
+            sent.try_iter()
+                .map(|c| match c {
+                    HostCommand::CreateSession { shell, .. } => shell,
+                    HostCommand::NewTerminal { payload, .. } => {
+                        payload["layout"]["block"]["options"]["shell"].as_str().map(str::to_owned)
+                    }
+                    _ => panic!("unexpected command"),
+                })
+                .collect()
+        };
+        let all = |host: &Host| {
+            host.new_session(None);
+            host.new_tab("session:a", "block:1");
+            host.split("session:a", "block:1", Split::Right);
+        };
+        all(&host);
+        assert_eq!(started(&sent), [None, None, None], "the server's login shell");
+        host.set_shell(Some("/usr/bin/fish".into()));
+        all(&host);
+        assert_eq!(started(&sent), vec![Some("/usr/bin/fish".to_owned()); 3]);
     }
 
     fn pointer(x: u16, y: u16) -> Pointer {
@@ -1233,7 +1297,7 @@ mod tests {
     }
 
     #[test]
-    fn mouse_reports_never_take_a_pane_and_only_a_press_asks_for_one() {
+    fn of_mouse_reports_only_a_press_takes_the_pane() {
         let (host, sent, mut typed) = intercepted(Some("client:mac"), true);
         host.mouse("block:1", Mouse::Press(Button::Left), (2, 3), "ctrl");
         host.mouse("block:1", Mouse::Drag(Button::Left), (4, 3), "");
@@ -1245,13 +1309,13 @@ mod tests {
             actions.push(payload["event"]["payload"]["action"].as_str().unwrap().to_owned());
         }
         assert_eq!(actions, ["press", "motion", "release"]);
-        assert!(sent.try_iter().all(|c| matches!(c, HostCommand::Terminal { command: Command::Scroll(_), .. })));
+        assert_eq!(takes(&sent), [["block:1"]]);
 
         let (host, sent, _typed) = intercepted(None, true);
         host.mouse("block:1", Mouse::Drag(Button::Left), (4, 3), "");
         assert!(sent.try_recv().is_err(), "motion asks for nothing");
         host.mouse("block:1", Mouse::Press(Button::Left), (4, 3), "");
-        assert!(sent.try_iter().any(|c| matches!(c, HostCommand::Request { method, .. } if method == "session.own_block")));
+        assert_eq!(takes(&sent), [["block:1"]], "a press takes it");
     }
 
     #[test]

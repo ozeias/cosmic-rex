@@ -27,11 +27,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{contrast, copy, find, keys, sprite::{Seg, Shape, Sprite}};
+use crate::{
+    contrast, copy, find, keys,
+    look::{Fill, Headers, PaneLook, SelectionColor, TermLook},
+    sprite::{Seg, Shape, Sprite},
+};
 
-pub const PAD: f32 = 10.0;
 const HEADER: f32 = 34.0;
 const GAP: f32 = 12.0;
+const COMPACT_GAP: f32 = 1.0;
+/// Top band height and show/hide delays for On hover headers (matching rex-rune `pane_header.rs`).
+const REVEAL: f32 = 36.0;
+const REVEAL_AFTER: Duration = Duration::from_millis(90);
+const HIDE_AFTER: Duration = Duration::from_millis(220);
 /// One header button, and the order they sit in.
 const BUTTON: f32 = 26.0;
 const BUTTONS: [Shortcut; 4] = [Shortcut::SplitRight, Shortcut::SplitDown, Shortcut::Zoom, Shortcut::ClosePane];
@@ -52,26 +60,34 @@ pub struct Metrics {
     pub line: f32,
     /// Target height for fitted single-cell Nerd Font icons.
     pub icon: f32,
+    /// Letter spacing in em to match configured character spacing.
+    pub letter: f32,
+    pub term: TermLook,
 }
 
 impl Metrics {
     /// The nearest size to `wanted` whose advance is a whole number of screen pixels at
     /// `scale`, so glyphs, backgrounds and underlines stay on the screen's own pixel grid
-    /// however long the row is. A half-pixel advance would blur every other glyph.
-    pub fn measure(wanted: f32, scale: f32) -> Self {
+    /// however long the row is. A half-pixel advance would blur every other glyph. With a
+    /// character spacing the size stays and letter spacing takes up what rounding leaves.
+    pub fn measure(wanted: f32, scale: f32, term: TermLook) -> Self {
         let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         let mut fonts = font_system().write().expect("font system");
         let face = face(fonts.raw(), wanted);
-        let width = (face.advance * scale).round().max(1.0) / scale;
-        let size = wanted * width / face.advance;
+        let extra = term.spacing_px(face.advance);
+        let width = ((face.advance + extra) * scale).round().max(1.0) / scale;
+        let (size, letter) = if extra == 0.0 { (wanted * width / face.advance, 0.0) } else { (wanted, (width - face.advance) / wanted) };
         let grow = size / wanted;
+        let row = 1.45 * (1.0 + f32::from(term.line_height) / 100.0);
         Self {
             size,
-            cell: Size::new(width, (wanted * 1.45 * scale).round().max(1.0) / scale),
+            cell: Size::new(width, (wanted * row * scale).round().max(1.0) / scale),
             scale,
             // Round up underline thickness (matching Ghostty, with epsilon to avoid float noise).
             line: (face.underline * grow * scale - 1e-3).ceil().max(1.0),
             icon: face.icon * grow,
+            letter,
+            term,
         }
     }
 
@@ -80,7 +96,7 @@ impl Metrics {
     /// resized. Never below 70% of the usual size, which stays readable; past that the grid is
     /// cut off as before, keeping the rows around the cursor.
     pub fn fit(&self, cols: u16, rows: u16, space: Size) -> Self {
-        let (w, h) = (space.width - 2.0 * PAD, space.height - HEADER - 2.0 * PAD);
+        let (w, h) = (space.width, space.height);
         let fits = |m: &Self| f32::from(cols) * m.cell.width <= w && f32::from(rows) * m.cell.height <= h;
         if fits(self) || cols == 0 || rows == 0 {
             return *self;
@@ -89,7 +105,7 @@ impl Metrics {
         let floor = (self.size * 0.7).max(6.0);
         let mut wanted = (self.size * ratio).max(floor);
         loop {
-            let m = Self::measure(wanted, self.scale);
+            let m = Self::measure(wanted, self.scale, self.term);
             if fits(&m) || wanted <= floor {
                 return m;
             }
@@ -102,9 +118,10 @@ impl Metrics {
         (v * self.scale).round() / self.scale
     }
 
-    pub fn grid(&self, pane: Size) -> (u16, u16) {
-        let n = |space: f32, cell: f32| ((space - 2.0 * PAD) / cell).floor().clamp(1.0, 2000.0) as u16;
-        (n(pane.width, self.cell.width), n(pane.height - HEADER, self.cell.height))
+    /// Columns and rows of a pane this size, inside `inset`.
+    fn grid(&self, pane: Size, inset: Inset) -> (u16, u16) {
+        let n = |space: f32, cell: f32| (space / cell).floor().clamp(1.0, 2000.0) as u16;
+        (n(pane.width - 2.0 * inset.x, self.cell.width), n(pane.height - inset.top - inset.bottom, self.cell.height))
     }
 }
 
@@ -228,6 +245,36 @@ fn attrs() -> ct::Attrs<'static> {
     ct::Attrs::new().family(ct::Family::Monospace)
 }
 
+/// Terminal text as Settings → Terminal sets it: its face, spacing and ligatures.
+fn text_attrs(m: &Metrics) -> ct::Attrs<'static> {
+    let mut a = attrs();
+    if m.letter != 0.0 {
+        a = a.letter_spacing(m.letter);
+    }
+    if !m.term.ligatures_on() {
+        let mut off = ct::FontFeatures::new();
+        off.disable(ct::FeatureTag::STANDARD_LIGATURES)
+            .disable(ct::FeatureTag::CONTEXTUAL_ALTERNATES)
+            .disable(ct::FeatureTag::DISCRETIONARY_LIGATURES);
+        a = a.font_features(off);
+    }
+    styled(a, m.term, false, false)
+}
+
+/// Bold and italic from the face ordinary text is drawn in, and from the cell where they are
+/// drawn at all.
+fn styled(mut a: ct::Attrs<'static>, term: TermLook, bold: bool, italic: bool) -> ct::Attrs<'static> {
+    use crate::look::{BoldItalic as B, FontStyle as F};
+    let draws = |b| matches!((term.bold_italic, b), (B::Both, _) | (B::BoldOnly, true) | (B::ItalicOnly, false));
+    if matches!(term.style, F::Bold | F::BoldItalic) || (bold && draws(true)) {
+        a = a.weight(ct::Weight::BOLD);
+    }
+    if matches!(term.style, F::Italic | F::BoldItalic) || (italic && draws(false)) {
+        a = a.style(ct::Style::Italic);
+    }
+    a
+}
+
 struct Row {
     hash: u64,
     shaped: Shaped,
@@ -263,6 +310,7 @@ pub struct Cache {
     contrast: std::cell::Cell<f32>,
     sprites: RefCell<HashMap<SpriteKey, Arc<[Shape]>>>,
     marks: std::cell::Cell<Marks>,
+    look: std::cell::Cell<PaneLook>,
 }
 
 /// Optional theme overrides for selection and solid block cursor text (`0xRRGGBB`).
@@ -282,6 +330,10 @@ impl Cache {
 
     pub fn set_marks(&self, marks: Marks) {
         self.marks.set(marks);
+    }
+
+    pub fn set_look(&self, look: PaneLook) {
+        self.look.set(look);
     }
 
     /// Clear cached shaped text and metrics (call after changing the font).
@@ -321,17 +373,23 @@ impl Cache {
         if let Some((old, buffer)) = guesses.get(block)
             && old == text
             && buffer.metrics().font_size == m.size
+            && buffer.metrics().line_height == m.cell.height
         {
             return buffer.clone();
         }
         let mut fonts = font_system().write().expect("font system");
         let mut buffer = ct::Buffer::new(fonts.raw(), ct::Metrics::new(m.size, m.cell.height));
         buffer.set_wrap(ct::Wrap::None);
-        buffer.set_text(text, &attrs(), ct::Shaping::Advanced, None);
+        buffer.set_text(text, &text_attrs(&m), ct::Shaping::Advanced, None);
         buffer.shape_until_scroll(fonts.raw(), false);
         let buffer = Arc::new(buffer);
         guesses.insert(block.to_owned(), (text.to_owned(), buffer.clone()));
         buffer
+    }
+
+    fn paint(&self, term: TermLook) -> Paint {
+        let marks = self.marks.get();
+        Paint { fill: term.selection_fill, text: term.selection_text, theme: (marks.selection, marks.selection_text) }
     }
 
     /// Shape visible rows with optional text color overrides (cursor, active search match, selection).
@@ -341,13 +399,15 @@ impl Cache {
         rows.truncate(frame.row_count());
         let mut fonts = None;
         let contrast = self.contrast.get().max(1.0);
-        let selection = self.marks.get().selection_text;
+        let paint = self.paint(m.term);
         for i in 0..frame.row_count() {
-            let ink = [
-                cursor.filter(|c| c.0 == i).map(|(_, a, b, c)| (a, b, c)),
-                frame.search_row(i).iter().find(|piece| piece.2).map(|&(a, b, _)| (a, b, on_accent)),
-                selection.and_then(|c| frame.selection(i).map(|(a, b)| (a, b, c))),
-            ];
+            let ink = Ink {
+                over: [
+                    cursor.filter(|c| c.0 == i).map(|(_, a, b, c)| (a, b, c)),
+                    frame.search_row(i).iter().find(|piece| piece.2).map(|&(a, b, _)| (a, b, on_accent)),
+                ],
+                selection: frame.selection(i).map(|span| (span, paint)),
+            };
             let hash = row_hash(frame, i, m, contrast, ink);
             if rows.get(i).is_some_and(|row| row.hash == hash) {
                 continue;
@@ -364,12 +424,37 @@ impl Cache {
     }
 }
 
-/// Priority-ordered foreground overrides `[cursor, active_search, selection]` for columns `a..=b`.
-type Ink = [Option<(usize, usize, u32)>; 3];
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Paint {
+    fill: SelectionColor,
+    text: SelectionColor,
+    theme: (Option<u32>, Option<u32>),
+}
+
+impl Paint {
+    fn cell(self, c: CellRef) -> (Option<u32>, Option<u32>) {
+        crate::look::selected(self.fill, self.text, self.theme, c.fg(), c.bg())
+    }
+}
+
+/// Foreground overrides for a row: `[cursor, active_search]` (first match wins), then per-cell selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct Ink {
+    over: [Option<(usize, usize, u32)>; 2],
+    selection: Option<((usize, usize), Paint)>,
+}
+
+impl Ink {
+    fn at(&self, x: usize, c: CellRef) -> Option<u32> {
+        let over = self.over.iter().flatten().find(|(a, b, _)| (*a..=*b).contains(&x)).map(|i| i.2);
+        over.or_else(|| self.selection.filter(|((a, b), _)| (*a..=*b).contains(&x)).and_then(|(_, p)| p.cell(c).1))
+    }
+}
 
 fn row_hash(frame: &Frame, y: usize, m: Metrics, contrast: f32, ink: Ink) -> u64 {
     let mut h = DefaultHasher::new();
-    (m.size.to_bits(), m.scale.to_bits(), m.cell.height.to_bits()).hash(&mut h);
+    (m.size.to_bits(), m.scale.to_bits(), m.cell.width.to_bits(), m.cell.height.to_bits(), m.letter.to_bits()).hash(&mut h);
+    (m.term.ligatures_on(), m.term.style, m.term.bold_italic).hash(&mut h);
     contrast.to_bits().hash(&mut h);
     ink.hash(&mut h);
     for c in frame.row(y) {
@@ -406,7 +491,7 @@ fn shape(fonts: &mut ct::FontSystem, frame: &Frame, y: usize, m: Metrics, contra
     // Neighbouring cells mostly share colours, so the last answer is usually the next one.
     let mut last: Option<((u32, u32), u32)> = None;
     for (x, c) in frame.row(y).take(end).enumerate().filter(|(_, c)| !c.is_spacer()) {
-        let inked = ink.iter().flatten().find(|(a, b, _)| (*a..=*b).contains(&x)).map(|i| i.2);
+        let inked = ink.at(x, c);
         let fg = match (inked, last) {
             (Some(fg), _) => fg,
             _ if contrast <= 1.0 => c.fg(),
@@ -456,21 +541,16 @@ fn shape(fonts: &mut ct::FontSystem, frame: &Frame, y: usize, m: Metrics, contra
             }
             let mut buffer = ct::Buffer::new(fonts, ct::Metrics::new(m.size, m.cell.height));
             buffer.set_wrap(ct::Wrap::None);
-            let styled = spans.iter().map(|((fg, bold, italic, faint, icon), text)| {
+            let base = text_attrs(&m);
+            let runs = spans.iter().map(|((fg, bold, italic, faint, icon), text)| {
                 let (r, g, b) = bytes(*fg);
-                let mut a = attrs().color(ct::Color::rgba(r, g, b, if *faint { 150 } else { 255 }));
+                let mut a = styled(base.clone(), m.term, *bold, *italic).color(ct::Color::rgba(r, g, b, if *faint { 150 } else { 255 }));
                 if *icon {
                     a = a.family(ct::Family::Name(SYMBOLS_FAMILY));
                 }
-                if *bold {
-                    a = a.weight(ct::Weight::BOLD);
-                }
-                if *italic {
-                    a = a.style(ct::Style::Italic);
-                }
                 (text.as_str(), a)
             });
-            buffer.set_rich_text(styled, &attrs(), ct::Shaping::Advanced, None);
+            buffer.set_rich_text(runs, &base, ct::Shaping::Advanced, None);
             buffer.shape_until_scroll(fonts, false);
             Piece { x, nudge: Vector::ZERO, buffer: Arc::new(buffer) }
         })
@@ -528,8 +608,6 @@ pub enum Action {
     Scroll(String, isize),
     Wheel(String, u16, u16, i32),
     Resize(String, u16, u16),
-    /// Take this pane's size, from a click on its size chip.
-    Fit(String),
     /// A header button: this pane, not whichever has the keyboard.
     Pane(String, Shortcut),
     /// A step of selecting with the pointer in this pane.
@@ -587,7 +665,6 @@ pub enum Shortcut {
     /// Asks first: it ends the pane's program.
     ClosePane,
     Agents,
-    Fit,
     FontBigger,
     FontSmaller,
     FontReset,
@@ -623,6 +700,8 @@ pub enum Shortcut {
 pub struct Tab {
     /// False while a dialog has the keyboard: no key may reach a terminal then.
     pub keyboard: bool,
+    /// A window of this app has focus: only then does a cursor blink.
+    pub active: bool,
     /// Its programs have ended, so it is not "paused".
     pub closing: bool,
     /// Panes whose close was confirmed: their program has ended, so they are not "paused".
@@ -678,22 +757,43 @@ impl Area {
 }
 
 pub(crate) fn area(cache: &Cache, metrics: Metrics, pane: &PaneView, bounds: Rectangle) -> Area {
-    let rect = pane_rect(metrics, pane, bounds);
+    let look = cache.look.get();
+    let rect = pane_rect(metrics, &look, pane, bounds);
     let m = pane_metrics(cache, metrics, pane, rect);
-    let origin = Point::new(metrics.snap(rect.x + PAD), metrics.snap(rect.y + HEADER + PAD));
-    let height = (rect.height - HEADER - 2.0 * PAD).max(0.0);
-    let visible = ((height / m.cell.height).floor().max(1.0) as usize).max(1);
+    let inset = inset(&look);
+    let origin = Point::new(metrics.snap(rect.x + inset.x), metrics.snap(rect.y + inset.top));
+    let size = inset.inner(rect);
+    let visible = ((size.height / m.cell.height).floor().max(1.0) as usize).max(1);
     let first = pane.frame.as_ref().map_or(0, |f| f.first_row(visible));
-    let rect = Rectangle { x: origin.x, y: origin.y, width: (rect.width - 2.0 * PAD).max(0.0), height };
-    Area { rect, cell: m.cell, first }
+    Area { rect: Rectangle::new(origin, size), cell: m.cell, first }
 }
 
-fn pane_rect(metrics: Metrics, pane: &PaneView, b: Rectangle) -> Rectangle {
+/// The room around a pane's grid: its padding, and the header row above when one is shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Inset {
+    x: f32,
+    top: f32,
+    bottom: f32,
+}
+
+impl Inset {
+    fn inner(&self, r: Rectangle) -> Size {
+        Size::new((r.width - 2.0 * self.x).max(0.0), (r.height - self.top - self.bottom).max(0.0))
+    }
+}
+
+fn inset(look: &PaneLook) -> Inset {
+    let [x, y] = look.padding;
+    Inset { x, top: y + if look.header() { HEADER } else { 0.0 }, bottom: y }
+}
+
+fn pane_rect(metrics: Metrics, look: &PaneLook, pane: &PaneView, b: Rectangle) -> Rectangle {
     let [x, y, w, h] = pane.rect.map(|v| v as f32);
     // Half the gap on inner edges only, so outer edges line up with the rest of the window.
-    let (l, t) = (if x > 0.001 { GAP / 2.0 } else { 0.0 }, if y > 0.001 { GAP / 2.0 } else { 0.0 });
-    let r = if x + w < 0.999 { GAP / 2.0 } else { 0.0 };
-    let bottom = if y + h < 0.999 { GAP / 2.0 } else { 0.0 };
+    let half = if look.compact { COMPACT_GAP } else { GAP } / 2.0;
+    let (l, t) = (if x > 0.001 { half } else { 0.0 }, if y > 0.001 { half } else { 0.0 });
+    let r = if x + w < 0.999 { half } else { 0.0 };
+    let bottom = if y + h < 0.999 { half } else { 0.0 };
     // Edges on screen pixels, so hairlines and text are sharp at any scale.
     let snap = |v: f32| metrics.snap(v);
     let (left, top) = (snap(b.x + x * b.width + l), snap(b.y + y * b.height + t));
@@ -708,7 +808,9 @@ fn pane_rect(metrics: Metrics, pane: &PaneView, b: Rectangle) -> Rectangle {
 /// Cell metrics for a pane (scaled down when sized by another device so the full grid fits).
 fn pane_metrics(cache: &Cache, metrics: Metrics, pane: &PaneView, rect: Rectangle) -> Metrics {
     match (&pane.frame, pane.size) {
-        (Some(f), Owner::Elsewhere | Owner::Unclaimed) => cache.fit(metrics, f.cols(), f.rows(), rect.size()),
+        (Some(f), Owner::Elsewhere | Owner::Unclaimed) => {
+            cache.fit(metrics, f.cols(), f.rows(), inset(&cache.look.get()).inner(rect))
+        }
         _ => metrics,
     }
 }
@@ -741,7 +843,25 @@ impl<'a, M> Grid<'a, M> {
     }
 
     fn rect(&self, pane: &PaneView, b: Rectangle) -> Rectangle {
-        pane_rect(self.metrics, pane, b)
+        pane_rect(self.metrics, &self.cache.look.get(), pane, b)
+    }
+
+    fn inset(&self) -> Inset {
+        inset(&self.cache.look.get())
+    }
+
+    /// The pane shows its header now: always, or floating while the pointer rests on its top.
+    fn header_shown(&self, state: &State, block: &str, now: Instant) -> bool {
+        let look = self.cache.look.get();
+        look.header()
+            || (look.headers == Headers::OnHover
+                && state.reveal.as_ref().is_some_and(|v| v.block == block && v.shown(now)))
+    }
+
+    /// How long a blinking cursor shows and hides, while one is on screen to blink.
+    fn blinking(&self) -> Option<Duration> {
+        let cursor = |p: &PaneView| p.focused && p.live() && p.frame.as_ref().is_some_and(|f| f.cursor().is_some());
+        self.metrics.term.blink.interval().filter(|_| self.tab.active && self.panes.iter().any(cursor))
     }
 
     fn pane_metrics(&self, pane: &PaneView, rect: Rectangle) -> Metrics {
@@ -750,7 +870,8 @@ impl<'a, M> Grid<'a, M> {
 
     /// The top-left corner of a pane's character grid, on a screen pixel.
     fn origin(&self, rect: Rectangle) -> Point {
-        Point::new(self.metrics.snap(rect.x + PAD), self.metrics.snap(rect.y + HEADER + PAD))
+        let inset = self.inset();
+        Point::new(self.metrics.snap(rect.x + inset.x), self.metrics.snap(rect.y + inset.top))
     }
 
     /// Split right, split down, zoom and close at the header's end, as in Rex. A narrow pane
@@ -785,16 +906,6 @@ impl<'a, M> Grid<'a, M> {
         self.buttons(rect).first().map_or(rect.x + rect.width - 8.0, |(b, _)| b.x - 4.0)
     }
 
-    fn chip(&self, pane: &PaneView, rect: Rectangle) -> Option<(Rectangle, String)> {
-        let grid = pane.frame.as_ref().map(|f| (f.cols(), f.rows()));
-        let end = self.header_end(rect) - 22.0;
-        chip_texts(pane.size, pane.owner.as_deref(), grid).into_iter().find_map(|text| {
-            let width = text.chars().count() as f32 * 5.9 + 18.0;
-            let fits = width + 100.0 < end - rect.x || text == "⊡";
-            fits.then_some((Rectangle { x: end - width, y: rect.y + 7.0, width, height: HEADER - 14.0 }, text))
-        })
-    }
-
     /// Topmost pane first: floating layers come after the tiled one.
     fn at(&self, p: Point, b: Rectangle) -> Option<&PaneView> {
         self.panes.iter().rev().find(|pane| self.rect(pane, b).contains(p))
@@ -807,7 +918,7 @@ impl<'a, M> Grid<'a, M> {
         let m = self.pane_metrics(pane, rect);
         let origin = self.origin(rect);
         let (x, y) = (p.x - origin.x, p.y - origin.y);
-        let visible = ((rect.height - HEADER - 2.0 * PAD) / m.cell.height).floor().max(1.0) as usize;
+        let visible = (self.inset().inner(rect).height / m.cell.height).floor().max(1.0) as usize;
         let first = frame.first_row(visible);
         let col = ((x / m.cell.width).floor().max(0.0) as usize).min(usize::from(frame.cols().max(1)) - 1);
         let row = ((y / m.cell.height).floor().max(0.0) as usize).min(visible - 1) + first;
@@ -823,6 +934,19 @@ impl<'a, M> Grid<'a, M> {
     /// The program asked for the mouse, and Shift is not held to select instead.
     fn reports(pane: &PaneView, m: keyboard::Modifiers) -> bool {
         pane.frame.as_ref().is_some_and(Frame::mouse_tracking) && !m.shift()
+    }
+
+    /// Bring an On hover header out, or let it go, with the pointer in `band`'s top band now.
+    fn reveal_to(&self, state: &mut State, band: Option<&str>, now: Instant, shell: &mut Shell<'_, M>) {
+        let was = state.reveal.as_ref().filter(|v| v.shown(now)).map(|v| v.block.clone());
+        state.reveal = reveal(state.reveal.take(), band, now);
+        let shown = state.reveal.as_ref().filter(|v| v.shown(now)).map(|v| v.block.clone());
+        if was != shown {
+            shell.request_redraw();
+        }
+        if let Some(at) = state.reveal.as_ref().and_then(|v| v.next(now)) {
+            shell.request_redraw_at(at);
+        }
     }
 }
 
@@ -861,6 +985,51 @@ struct State {
     hover: Option<(String, Option<Shortcut>)>,
     /// Last corner requested per pane's find bar so moves fire once.
     corners: HashMap<String, find::Corner>,
+    reveal: Option<Reveal>,
+    /// Start time of the current cursor blink cycle (reset on typing).
+    blink: Option<Instant>,
+    /// Last pane under the pointer for focus-follows-mouse.
+    under: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Reveal {
+    block: String,
+    since: Instant,
+    left: Option<Instant>,
+}
+
+impl Reveal {
+    fn shown(&self, now: Instant) -> bool {
+        now >= self.since + REVEAL_AFTER && self.left.is_none_or(|l| now < l + HIDE_AFTER)
+    }
+    fn over(&self, now: Instant) -> bool {
+        self.left.is_some_and(|l| now >= l + HIDE_AFTER)
+    }
+    fn next(&self, now: Instant) -> Option<Instant> {
+        match self.left {
+            Some(l) => Some(l + HIDE_AFTER),
+            None => Some(self.since + REVEAL_AFTER).filter(|at| *at > now),
+        }
+    }
+}
+
+fn reveal(prev: Option<Reveal>, band: Option<&str>, now: Instant) -> Option<Reveal> {
+    match (prev, band) {
+        (Some(v), Some(b)) if v.block == b && !v.over(now) => Some(Reveal { left: None, ..v }),
+        (_, Some(b)) => Some(Reveal { block: b.to_owned(), since: now, left: None }),
+        (Some(v), None) if v.shown(now) => Some(Reveal { left: v.left.or(Some(now)), ..v }),
+        (_, None) => None,
+    }
+}
+
+fn blink_on(from: Instant, now: Instant, interval: Duration) -> bool {
+    (now.saturating_duration_since(from).as_millis() / interval.as_millis().max(1)).is_multiple_of(2)
+}
+
+fn blink_next(from: Instant, now: Instant, interval: Duration) -> Instant {
+    let n = now.saturating_duration_since(from).as_millis() / interval.as_millis().max(1) + 1;
+    from + interval * u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
@@ -893,8 +1062,9 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
         // Only for panes this client owns. Forgetting the rest means a pane is sized as soon as
         // it becomes ours.
         let mut sizes = HashMap::new();
+        let inset = self.inset();
         for pane in self.panes.iter().filter(|p| p.live() && p.size == Owner::Here) {
-            let grid = self.metrics.grid(self.rect(pane, bounds).size());
+            let grid = self.metrics.grid(self.rect(pane, bounds).size(), inset);
             if state.sizes.get(&pane.block) != Some(&grid) {
                 shell.publish((self.on)(Action::Resize(pane.block.clone(), grid.0, grid.1)));
             }
@@ -915,6 +1085,13 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
         let now = Instant::now();
         if self.shine.as_ref().is_some_and(|s| s.running(now)) {
             shell.request_redraw();
+        }
+        if let Some(interval) = self.blinking() {
+            let from = *state.blink.get_or_insert(now);
+            shell.request_redraw_at(blink_next(from, now, interval));
+        }
+        if self.cache.look.get().headers != Headers::OnHover || state.reveal.as_ref().is_some_and(|v| v.over(now)) {
+            state.reveal = None;
         }
         state.down_since.retain(|b, _| self.panes.iter().any(|p| &p.block == b && !p.live()));
         for pane in self.panes.iter().filter(|p| !p.live()) {
@@ -952,6 +1129,7 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
                     keys::describe(key, physical_key, *modifiers, text.as_deref(), action)
                 {
                     state.down.insert(*physical_key);
+                    state.blink = Some(now);
                     shell.publish((self.on)(Action::Key(v)));
                     shell.capture_event();
                 }
@@ -968,14 +1146,11 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
                 let Some(p) = cursor.position_over(bounds) else { return };
                 let Some(pane) = self.at(p, bounds) else { return };
                 let rect = self.rect(pane, bounds);
-                if let Some((_, s)) = self.buttons(rect).into_iter().find(|(b, _)| b.contains(p)) {
+                let header = self.header_shown(state, &pane.block, now);
+                if let Some((_, s)) = self.buttons(rect).into_iter().find(|(b, _)| header && b.contains(p)) {
                     if self.can(pane, s) {
                         shell.publish((self.on)(Action::Pane(pane.block.clone(), s)));
                     }
-                    shell.capture_event();
-                    return;
-                } else if self.chip(pane, rect).is_some_and(|(c, _)| c.contains(p)) {
-                    shell.publish((self.on)(Action::Fit(pane.block.clone())));
                     shell.capture_event();
                     return;
                 }
@@ -983,7 +1158,7 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
                     shell.publish((self.on)(Action::Focus(pane.block.clone())));
                 }
                 shell.capture_event();
-                let Some(at) = self.pointer(pane, rect, p).filter(|_| p.y >= rect.y + HEADER) else { return };
+                let Some(at) = self.pointer(pane, rect, p).filter(|_| !header || p.y >= rect.y + HEADER) else { return };
                 let block = pane.block.clone();
                 if Self::reports(pane, state.modifiers) {
                     if self.tab.keyboard {
@@ -1002,11 +1177,26 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
                 state.press = Some(Press { block, reported: false, cell: at.cell });
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                let look = self.cache.look.get();
+                let over = cursor.position_over(bounds).and_then(|p| Some((p, self.at(p, bounds)?)));
+                if look.headers == Headers::OnHover {
+                    let band = over.filter(|(p, pane)| p.y < self.rect(pane, bounds).y + REVEAL).map(|(_, pane)| pane.block.as_str());
+                    self.reveal_to(state, band, now, shell);
+                }
+                if look.follow_mouse && state.press.is_none() && self.tab.keyboard {
+                    let under = over.map(|(_, pane)| pane.block.clone());
+                    if under != state.under {
+                        if let Some((_, pane)) = over.filter(|(_, pane)| !pane.focused) {
+                            shell.publish((self.on)(Action::Focus(pane.block.clone())));
+                        }
+                        state.under = under;
+                    }
+                }
                 // Nothing else redraws this widget as the pointer goes from button to button.
-                let hover = cursor.position_over(bounds).and_then(|p| {
-                    let pane = self.at(p, bounds)?;
-                    let button = self.buttons(self.rect(pane, bounds)).into_iter().find(|(b, _)| b.contains(p));
-                    Some((pane.block.clone(), button.map(|(_, s)| s)))
+                let hover = over.map(|(p, pane)| {
+                    let shown = self.header_shown(state, &pane.block, now);
+                    let button = self.buttons(self.rect(pane, bounds)).into_iter().find(|(b, _)| shown && b.contains(p));
+                    (pane.block.clone(), button.map(|(_, s)| s))
                 });
                 if hover != state.hover {
                     state.hover = hover;
@@ -1028,6 +1218,8 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
                 press.cell = at.cell;
             }
             Event::Mouse(mouse::Event::CursorLeft) => {
+                self.reveal_to(state, None, now, shell);
+                state.under = None;
                 if state.hover.take().is_some() {
                     shell.request_redraw();
                 }
@@ -1056,7 +1248,8 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
                 let Some(p) = cursor.position_over(bounds) else { return };
                 let Some(pane) = self.at(p, bounds) else { return };
                 let rect = self.rect(pane, bounds);
-                let Some(at) = self.pointer(pane, rect, p).filter(|_| p.y >= rect.y + HEADER) else { return };
+                let header = self.header_shown(state, &pane.block, now);
+                let Some(at) = self.pointer(pane, rect, p).filter(|_| !header || p.y >= rect.y + HEADER) else { return };
                 if !self.tab.keyboard {
                     return;
                 }
@@ -1112,11 +1305,11 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
         if let Some(p) = cursor.position_over(bounds) {
             let Some(pane) = self.at(p, bounds) else { return mouse::Interaction::None };
             let rect = self.rect(pane, bounds);
-            if self.chip(pane, rect).is_some_and(|(c, _)| c.contains(p))
-                || self.buttons(rect).iter().any(|(b, _)| b.contains(p))
-            {
+            let state = tree.state.downcast_ref::<State>();
+            let header = self.header_shown(state, &pane.block, Instant::now());
+            if header && self.buttons(rect).iter().any(|(b, _)| b.contains(p)) {
                 mouse::Interaction::Pointer
-            } else if p.y < rect.y + HEADER || Self::reports(pane, tree.state.downcast_ref::<State>().modifiers) {
+            } else if (header && p.y < rect.y + HEADER) || Self::reports(pane, state.modifiers) {
                 mouse::Interaction::None
             } else {
                 mouse::Interaction::Text
@@ -1140,14 +1333,18 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
         // What `update` last found under the pointer, the same state that asked for this frame.
         let state = tree.state.downcast_ref::<State>();
         let over = &state.hover;
+        let now = Instant::now();
+        let cursor_on = self.blinking().is_none_or(|i| blink_on(state.blink.unwrap_or(now), now, i));
+        let floats = !self.cache.look.get().header();
         for pane in &self.panes {
             let rect = self.rect(pane, bounds);
             let Some(clip) = rect.intersection(viewport) else { continue };
             let hover = over.as_ref().filter(|(b, _)| *b == pane.block).map(|(_, s)| *s);
             let down = state.down_since.get(&pane.block).map_or(Duration::ZERO, Instant::elapsed);
             let notice = notice(pane.link, down);
+            let floating = floats && self.header_shown(state, &pane.block, now);
             // A layer per pane keeps a wider server-sized grid from spilling into neighbours.
-            renderer.with_layer(clip, |r| self.draw_pane(r, pane, rect, clip, theme, hover, notice));
+            renderer.with_layer(clip, |r| self.draw_pane(r, pane, rect, clip, theme, hover, notice, floating, cursor_on));
         }
     }
 }
@@ -1261,108 +1458,53 @@ impl<M> Grid<'_, M> {
         // Over this pane, and over which of its buttons.
         hover: Option<Option<Shortcut>>,
         notice: Option<&str>,
+        // Its On hover header is out, over the top of the terminal.
+        floating: bool,
+        // A blinking cursor is in its shown half.
+        cursor_on: bool,
     ) {
+        let look = self.cache.look.get();
+        let inset = self.inset();
         let m = self.pane_metrics(pane, rect);
         let c = theme.cosmic();
         let accent: Color = c.accent_color().into();
-        let radius = c.radius_m();
-        let fill = |r: &mut Renderer, bounds: Rectangle, c: Color| {
-            r.fill_quad(renderer::Quad { bounds, ..Default::default() }, Background::Color(c));
-        };
-        let rounded = |r: &mut Renderer, bounds: Rectangle, c: Color, radius: [f32; 4]| {
-            let border = Border { radius: radius.into(), ..Default::default() };
-            r.fill_quad(renderer::Quad { bounds, border, ..Default::default() }, Background::Color(c));
-        };
-        let label = |r: &mut Renderer, text: &str, x: f32, width: f32, size: f32, color: Color| {
-            use cosmic::iced::advanced::text::{self, Renderer as _};
-            // Cut here: the renderer wraps rather than ellipsizes, whatever it is asked.
-            let fit = (width / (size * 0.56)).max(0.0) as usize;
-            r.fill_text(
-                text::Text {
-                    content: rex_backend::plain(text, fit.max(1)),
-                    bounds: Size::new(width + size * 2.0, HEADER),
-                    size: size.into(),
-                    line_height: text::LineHeight::default(),
-                    font: cosmic::font::default(),
-                    align_x: text::Alignment::Left,
-                    align_y: cosmic::iced::alignment::Vertical::Center,
-                    shaping: text::Shaping::Advanced,
-                    wrapping: text::Wrapping::None,
-                    ellipsize: text::Ellipsize::End(text::EllipsizeHeightLimit::Lines(1)),
-                },
-                Point::new(x, rect.y + HEADER / 2.0),
-                color,
-                clip,
-            );
-        };
+        let radius = if look.compact { [0.0; 4] } else { c.radius_m() };
         // One surface: the header sits on the terminal's own background.
         let (ground, ink) = pane.frame.as_ref().map_or_else(
             || (Color::from(c.primary_container_color()), Color::from(c.on_bg_color())),
             |f| (color(f.bg()), color(f.fg())),
         );
-        rounded(r, rect, ground, radius);
+        let surface = if pane.focused { ground } else { Color { a: look.inactive_surface, ..ground } };
+        rounded(r, rect, surface, radius);
         let on = Color { a: if pane.focused { 1.0 } else { 0.62 }, ..ink };
-        let chip = Rectangle { x: rect.x + 10.0, y: rect.y + 8.0, width: 22.0, height: 18.0 };
-        rounded(r, chip, self.identity.tint, c.radius_xs());
-        label(r, &self.identity.monogram, chip.x + 3.0, 20.0, 11.0, Color::WHITE);
-        let size = self.chip(pane, rect);
-        let busy = pane.state != rex_backend::AgentState::Idle;
-        let last = self.header_end(rect);
-        let end = size.as_ref().map_or(last - if busy { 22.0 } else { 0.0 }, |(c, _)| c.x);
-        let mut title = rect.x + 42.0;
-        if let Some((_, word)) = self.copy.as_ref().filter(|(b, _)| *b == pane.block) {
-            let (room, wanted) = ((end - title - 60.0).max(0.0), text_width(word, 11.0) + 16.0);
-            let width = wanted.min(room);
-            let bounds = Rectangle { x: title, y: rect.y + 8.0, width, height: HEADER - 16.0 };
-            rounded(r, bounds, accent, c.radius_xl());
-            // Avoid truncating the copy-mode badge unless the header is too narrow.
-            let cut = if wanted <= room { word.chars().count() as f32 * 11.0 } else { width - 12.0 };
-            label(r, word, bounds.x + 8.0, cut.max(0.0), 11.0, c.on_accent_color().into());
-            title += width + 8.0;
+        let header = if look.header() { HEADER } else { 0.0 };
+        if look.header() {
+            self.draw_header(r, pane, rect, clip, theme, hover, (ground, ink), None);
         }
-        label(r, &pane.title, title, (end - title - 8.0).max(0.0), 14.0, on);
-        if let Some((bounds, text)) = &size {
-            rounded(r, *bounds, Color { a: 0.1, ..ink }, c.radius_xl());
-            label(r, text, bounds.x + 8.0, bounds.width - 8.0, 11.0, on);
-        }
-        if busy {
-            let color = crate::ui::color(pane.state, theme);
-            label(r, crate::ui::shape(pane.state), last - 18.0, 18.0, 12.0, color);
-        }
-        // Quiet until wanted: the buttons show on the pane with the keyboard or under the pointer.
-        if hover.is_some() || pane.focused {
-            for (b, s) in self.buttons(rect) {
-                let can = self.can(pane, s);
-                if can && hover == Some(Some(s)) {
-                    rounded(r, b, Color { a: 0.1, ..ink }, c.radius_s());
-                }
-                glyph(r, b, s, pane.zoomed, Color { a: if can { 0.8 } else { 0.3 }, ..ink }, clip);
-            }
-        }
-        let body = Rectangle { y: rect.y + HEADER, height: (rect.height - HEADER).max(0.0), ..rect };
+        let body = Rectangle { y: rect.y + header, height: (rect.height - header).max(0.0), ..rect };
         let outline = |r: &mut Renderer| {
-            // A hairline on every card; a soft accent one only where the keyboard is.
-            let (color, width) =
-                if pane.focused { (Color { a: 0.5, ..accent }, 1.0) } else { (Color { a: 0.08, ..ink }, 1.0) };
-            {
-                r.fill_quad(
-                    renderer::Quad {
-                        bounds: rect,
-                        border: Border { color, width, radius: radius.into() },
-                        ..Default::default()
-                    },
-                    Background::Color(Color::TRANSPARENT),
-                );
+            // Accent border on focused pane when outlined, subtle hairline on unfocused cards.
+            let line = match (pane.focused && look.outlined(), look.compact) {
+                (true, _) => Some(Color { a: look.outline_opacity, ..accent }),
+                (false, false) => Some(Color { a: 0.08, ..ink }),
+                (false, true) => None,
+            };
+            if let Some(color) = line {
+                let border = Border { color, width: 1.0, radius: radius.into() };
+                r.fill_quad(renderer::Quad { bounds: rect, border, ..Default::default() }, Background::Color(Color::TRANSPARENT));
             }
         };
         let lower = [0.0, 0.0, radius[2], radius[3]];
+        let copying = self.copy.as_ref().filter(|(b, _)| *b == pane.block).map(|(_, word)| word.as_str());
         let Some(frame) = &pane.frame else {
+            if floating {
+                self.draw_header(r, pane, rect, clip, theme, hover, (ground, ink), Some(radius));
+            }
             outline(r);
             return;
         };
-        let origin = self.origin(Rectangle { y: body.y - HEADER, ..body });
-        let rect = body;
-        let visible = (((rect.height - 2.0 * PAD) / m.cell.height).floor().max(1.0) as usize).max(1);
+        let origin = self.origin(rect);
+        let visible = ((inset.inner(rect).height / m.cell.height).floor().max(1.0) as usize).max(1);
         // A pane someone else sized may be taller than our view: the core says which rows to show.
         let first = frame.first_row(visible);
         let cell = |col: usize, row: usize, cols: usize| Rectangle {
@@ -1371,23 +1513,32 @@ impl<M> Grid<'_, M> {
             width: cols as f32 * m.cell.width,
             height: m.cell.height,
         };
+        let shown = frame.row_count().saturating_sub(first).min(visible);
+        let edges = edges(frame, first, shown, look.fill);
+        paint_edges(r, &edges, rect, body.y, origin, m.cell, usize::from(frame.cols()), radius);
         let on_accent = Color::from(c.on_accent_color()).into_rgba8();
         let on_accent = u32::from_be_bytes([0, on_accent[0], on_accent[1], on_accent[2]]);
-        let copying = self.copy.as_ref().is_some_and(|(b, _)| *b == pane.block);
-        let copy_cursor = frame.copy().filter(|_| copying).map(|v| {
+        let copy_cursor = frame.copy().filter(|_| copying.is_some()).map(|v| {
             let (x, y) = (usize::from(v.cursor.0), usize::from(v.cursor.1));
             (y, x, x + usize::from(v.wide))
         });
         let marks = self.cache.marks.get();
+        let term = m.term;
+        let paint = self.cache.paint(term);
         let guessed = pane.guess.chars().count();
-        let cursor = frame.cursor().filter(|&(_, y)| !copying && pane.live() && (first..first + visible).contains(&(y as usize)));
+        // Hide focused cursor during blink-off phase (unfocused cursors never blink).
+        let cursor = frame.cursor().filter(|&(_, y)| {
+            copying.is_none() && pane.live() && (cursor_on || !pane.focused) && (first..first + visible).contains(&(y as usize))
+        });
+        let shape = if term.cursor_force { term.cursor.shape() } else { frame.cursor_shape() };
         // Theme cursor_text switches the block cursor to solid fill behind the glyph.
         let solid = cursor
-            .filter(|_| pane.focused && frame.cursor_shape() == CursorShape::Block)
+            .filter(|_| pane.focused && shape == CursorShape::Block)
             .zip(marks.cursor_text)
             .map(|((x, y), ink)| (y as usize, x as usize + guessed, ink));
         let inked = copy_cursor.map(|(y, a, b)| (y, a, b, on_accent)).or(solid.map(|(y, x, ink)| (y, x, x, ink)));
         let rows = self.cache.rows(&pane.block, frame, m, on_accent, inked);
+        let corner = (m.cell.height / 4.0).min(4.0);
         // Drawn after the cursor so sprites layer like text.
         let mut sprites = Vec::new();
         for y in (first..frame.row_count()).take(visible) {
@@ -1404,7 +1555,19 @@ impl<M> Grid<'_, M> {
                 }
             }
             if let Some((a, b)) = frame.selection(y) {
-                fill(r, cell(a, y, b.saturating_sub(a) + 1), marks.selection.map_or(Color { a: 0.35, ..accent }, color));
+                // Batch contiguous cells sharing the same selection fill color.
+                let end = b.min(row.len().saturating_sub(1));
+                let mut x = a;
+                while x <= end {
+                    let tint = paint.cell(row[x]).0;
+                    let start = x;
+                    while x <= end && paint.cell(row[x]).0 == tint {
+                        x += 1;
+                    }
+                    let tint = tint.map_or(Color { a: 0.35, ..accent }, color);
+                    let round = if term.selection_rounded { corner } else { 0.0 };
+                    rounded(r, cell(start, y, x - start), tint, [round; 4]);
+                }
             }
             // Draw search highlights (tinted outline for all matches, solid accent for selected).
             for &(a, b, selected) in frame.search_row(y) {
@@ -1478,7 +1641,7 @@ impl<M> Grid<'_, M> {
                     Background::Color(Color::TRANSPARENT),
                 );
             } else {
-                match frame.cursor_shape() {
+                match shape {
                     CursorShape::Bar => fill(r, Rectangle { width: 2.0, ..b }, c),
                     CursorShape::Underline => {
                         fill(r, Rectangle { y: b.y + b.height - 2.0, height: 2.0, ..b }, c)
@@ -1489,7 +1652,10 @@ impl<M> Grid<'_, M> {
                 }
             }
         }
-        self.draw_sprites(r, &sprites, rect, m);
+        self.draw_sprites(r, &sprites, body, m);
+        if !pane.focused && look.inactive_text < 1.0 {
+            rounded(r, body, Color { a: 1.0 - look.inactive_text, ..ground }, lower);
+        }
         // A pane being closed only dims: its program has ended, and words would flash.
         let closing = self.tab.closing || self.tab.closing_panes.contains(&pane.block);
         if closing {
@@ -1530,7 +1696,170 @@ impl<M> Grid<'_, M> {
                 clip,
             );
         }
+        if floating {
+            self.draw_header(r, pane, rect, clip, theme, hover, (ground, ink), Some(radius));
+        } else if let (Some(word), false) = (copying, look.header()) {
+            // Show copy-mode badge at top of pane when headers are hidden.
+            let width = (text_width(word, 11.0) + 16.0).min((body.width - 16.0).max(0.0));
+            let bounds = Rectangle { x: body.x + 8.0, y: body.y + 6.0, width, height: HEADER - 16.0 };
+            rounded(r, bounds, accent, c.radius_xl());
+            label(r, word, bounds.x + 8.0, bounds.center_y(), width - 12.0, 11.0, c.on_accent_color().into(), clip);
+        }
         outline(r);
+    }
+
+    /// Draw a pane header (`floating` carries the card corner radius when overlaying the terminal top).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_header(
+        &self,
+        r: &mut Renderer,
+        pane: &PaneView,
+        rect: Rectangle,
+        clip: Rectangle,
+        theme: &Theme,
+        hover: Option<Option<Shortcut>>,
+        (ground, ink): (Color, Color),
+        floating: Option<[f32; 4]>,
+    ) {
+        let c = theme.cosmic();
+        let accent: Color = c.accent_color().into();
+        let middle = rect.y + HEADER / 2.0;
+        if let Some(radius) = floating {
+            let band = Rectangle { height: HEADER.min(rect.height), ..rect };
+            rounded(r, band, ground, [radius[0], radius[1], 0.0, 0.0]);
+            fill(r, Rectangle { y: band.y + band.height - 1.0, height: 1.0, ..band }, Color { a: 0.12, ..ink });
+        }
+        let on = Color { a: if pane.focused { 1.0 } else { 0.62 }, ..ink };
+        let chip = Rectangle { x: rect.x + 10.0, y: rect.y + 8.0, width: 22.0, height: 18.0 };
+        rounded(r, chip, self.identity.tint, c.radius_xs());
+        label(r, &self.identity.monogram, chip.x + 3.0, middle, 20.0, 11.0, Color::WHITE, clip);
+        let busy = pane.state != rex_backend::AgentState::Idle;
+        let last = self.header_end(rect);
+        let end = last - if busy { 22.0 } else { 0.0 };
+        let mut title = rect.x + 42.0;
+        if let Some((_, word)) = self.copy.as_ref().filter(|(b, _)| *b == pane.block) {
+            let (room, wanted) = ((end - title - 60.0).max(0.0), text_width(word, 11.0) + 16.0);
+            let width = wanted.min(room);
+            let bounds = Rectangle { x: title, y: rect.y + 8.0, width, height: HEADER - 16.0 };
+            rounded(r, bounds, accent, c.radius_xl());
+            // Avoid truncating the copy-mode badge unless the header is too narrow.
+            let cut = if wanted <= room { word.chars().count() as f32 * 11.0 } else { width - 12.0 };
+            label(r, word, bounds.x + 8.0, middle, cut.max(0.0), 11.0, c.on_accent_color().into(), clip);
+            title += width + 8.0;
+        }
+        label(r, &pane.title, title, middle, (end - title - 8.0).max(0.0), 14.0, on, clip);
+        if busy {
+            let color = crate::ui::color(pane.state, theme);
+            label(r, crate::ui::shape(pane.state), last - 18.0, middle, 18.0, 12.0, color, clip);
+        }
+        // Quiet until wanted: the buttons show on the pane with the keyboard or under the pointer.
+        if hover.is_some() || pane.focused || floating.is_some() {
+            for (b, s) in self.buttons(rect) {
+                let can = self.can(pane, s);
+                if can && hover == Some(Some(s)) {
+                    rounded(r, b, Color { a: 0.1, ..ink }, c.radius_s());
+                }
+                glyph(r, b, s, pane.zoomed, Color { a: if can { 0.8 } else { 0.3 }, ..ink }, clip);
+            }
+        }
+    }
+}
+
+fn fill(r: &mut Renderer, bounds: Rectangle, c: Color) {
+    r.fill_quad(renderer::Quad { bounds, ..Default::default() }, Background::Color(c));
+}
+
+fn rounded(r: &mut Renderer, bounds: Rectangle, c: Color, radius: [f32; 4]) {
+    let border = Border { radius: radius.into(), ..Default::default() };
+    r.fill_quad(renderer::Quad { bounds, border, ..Default::default() }, Background::Color(c));
+}
+
+/// One line of header text, centred on `middle` and cut to `width`: the renderer wraps rather
+/// than ellipsizes, whatever it is asked.
+#[allow(clippy::too_many_arguments)]
+fn label(r: &mut Renderer, text: &str, x: f32, middle: f32, width: f32, size: f32, color: Color, clip: Rectangle) {
+    use cosmic::iced::advanced::text::{self, Renderer as _};
+    let fit = (width / (size * 0.56)).max(0.0) as usize;
+    r.fill_text(
+        text::Text {
+            content: rex_backend::plain(text, fit.max(1)),
+            bounds: Size::new(width + size * 2.0, HEADER),
+            size: size.into(),
+            line_height: text::LineHeight::default(),
+            font: cosmic::font::default(),
+            align_x: text::Alignment::Left,
+            align_y: cosmic::iced::alignment::Vertical::Center,
+            shaping: text::Shaping::Advanced,
+            wrapping: text::Wrapping::None,
+            ellipsize: text::Ellipsize::End(text::EllipsizeHeightLimit::Lines(1)),
+        },
+        Point::new(x, middle),
+        color,
+        clip,
+    );
+}
+
+/// Extend edge cell colors into pane padding (matching Ghostty's `window-padding-color = extend`).
+#[derive(Debug, Default, PartialEq)]
+struct Edges {
+    left: Vec<Option<u32>>,
+    right: Vec<Option<u32>>,
+    top: Vec<Option<u32>>,
+    bottom: Vec<Option<u32>>,
+}
+
+fn edges(frame: &Frame, first: usize, shown: usize, fill: Fill) -> Edges {
+    if fill == Fill::Off || shown == 0 {
+        return Edges::default();
+    }
+    let own = |c: CellRef| (c.bg() != frame.bg()).then_some(c.bg());
+    let rows = first..first + shown;
+    let left = rows.clone().map(|y| frame.row(y).next().and_then(own)).collect();
+    let right = rows.map(|y| frame.row(y).next_back().and_then(own)).collect();
+    // On the main screen Ghostty leaves the top and bottom alone where the nearest row has the
+    // terminal's own background anywhere, or a powerline glyph: neither looks right stretched.
+    let across = |y: usize| -> Vec<Option<u32>> {
+        let powerline = |c: CellRef| c.text().chars().next().is_some_and(|ch| ('\u{e0b0}'..='\u{e0bf}').contains(&ch));
+        let plain = frame.row(y).any(|c| c.bg() == frame.bg() || powerline(c));
+        if fill == Fill::Automatic && !frame.alt_screen() && plain {
+            return Vec::new();
+        }
+        frame.row(y).map(own).collect()
+    };
+    Edges { left, right, top: across(first), bottom: across(first + shown - 1) }
+}
+
+/// Paint extended edge colors into pane padding starting at `top`, rounding card corners.
+#[allow(clippy::too_many_arguments)]
+fn paint_edges(r: &mut Renderer, e: &Edges, card: Rectangle, top: f32, origin: Point, cell: Size, cols: usize, radius: [f32; 4]) {
+    let quad = |r: &mut Renderer, x: f32, y: f32, w: f32, h: f32, rgb: Option<u32>, radius: [f32; 4]| {
+        if let Some(rgb) = rgb
+            && w > 0.0
+            && h > 0.0
+        {
+            rounded(r, Rectangle { x, y, width: w, height: h }, color(rgb), radius);
+        }
+    };
+    let (left, right, bottom) = (card.x, card.x + card.width, card.y + card.height);
+    let end = origin.x + cols as f32 * cell.width;
+    let below = origin.y + e.left.len() as f32 * cell.height;
+    for (i, (l, rt)) in e.left.iter().zip(&e.right).enumerate() {
+        let y = origin.y + i as f32 * cell.height;
+        quad(r, left, y, origin.x - left, cell.height, *l, [0.0; 4]);
+        quad(r, end, y, right - end, cell.height, *rt, [0.0; 4]);
+    }
+    let at_top = if top <= card.y { 1.0 } else { 0.0 };
+    for (band, y, h, corners) in [
+        (&e.top, top, origin.y - top, [radius[0] * at_top, radius[1] * at_top, 0.0, 0.0]),
+        (&e.bottom, below, bottom - below, [0.0, 0.0, radius[2], radius[3]]),
+    ] {
+        for (x, rgb) in band.iter().enumerate() {
+            quad(r, origin.x + x as f32 * cell.width, y, cell.width, h, *rgb, [0.0; 4]);
+        }
+        if let (Some(first), Some(last)) = (band.first(), band.last()) {
+            quad(r, left, y, origin.x - left, h, *first, [corners[0], 0.0, 0.0, corners[3]]);
+            quad(r, end, y, right - end, h, *last, [0.0, corners[1], corners[2], 0.0]);
+        }
     }
 }
 
@@ -1596,24 +1925,6 @@ impl<'a, M: 'a> From<Grid<'a, M>> for cosmic::Element<'a, M> {
     }
 }
 
-/// Candidate labels for a pane's size chip, longest first (empty when sized by this window).
-fn chip_texts(size: Owner, owner: Option<&str>, grid: Option<(u16, u16)>) -> Vec<String> {
-    let (long, short) = match (size, owner) {
-        (Owner::Here, _) => return Vec::new(),
-        (Owner::Elsewhere, Some(name)) => (format!("Sized by {name}"), "Elsewhere"),
-        (Owner::Elsewhere, None) => ("Sized elsewhere".to_owned(), "Elsewhere"),
-        (Owner::Unclaimed, _) => ("Unclaimed".to_owned(), "Unclaimed"),
-    };
-    let grid = grid.map(|(cols, rows)| format!(" · {cols}×{rows}")).unwrap_or_default();
-    vec![
-        format!("{long}{grid} · Fit here"),
-        format!("{long} · Fit here"),
-        format!("{short} · Fit here"),
-        format!("⊡ {short}"),
-        "⊡".to_owned(),
-    ]
-}
-
 /// Match app shortcuts (Ctrl+Shift, Ctrl+Alt, Shift+PageUp/PageDown) while leaving plain Ctrl keys to programs.
 pub(crate) fn shortcut(key: &keyboard::key::Physical, m: keyboard::Modifiers) -> Option<Shortcut> {
     use keyboard::key::{Code, Physical};
@@ -1667,7 +1978,6 @@ pub(crate) fn shortcut(key: &keyboard::key::Physical, m: keyboard::Modifiers) ->
             Code::KeyW => Shortcut::ClosePane,
             Code::Enter => Shortcut::Zoom,
             Code::KeyA => Shortcut::Agents,
-            Code::KeyS => Shortcut::Fit,
             Code::KeyN => Shortcut::NewSession,
             Code::KeyK => Shortcut::Sessions,
             Code::KeyP => Shortcut::Palette,
@@ -1803,7 +2113,6 @@ pub(crate) const KEY_ROWS: &[KeyRow] = {
         row(P, "Zoom or restore pane", Shortcut::Zoom, Code::Enter, CtrlShift),
         row(P, "Pane commands", Shortcut::PaneMenu, Code::Space, CtrlShift),
         row(P, "Close pane", Shortcut::ClosePane, Code::KeyW, CtrlShift),
-        row(P, "Fit pane here", Shortcut::Fit, Code::KeyS, CtrlShift),
         row(S, "Session menu", Shortcut::Sessions, Code::KeyK, CtrlShift),
         row(S, "New session", Shortcut::NewSession, Code::KeyN, CtrlShift),
         row(S, "Inbox", Shortcut::Agents, Code::KeyA, CtrlShift),
@@ -1867,7 +2176,7 @@ mod tests {
         assert_eq!(keys_for(Shortcut::Number(1)).as_deref(), Some("Ctrl+Shift+1…9"));
         let every = [
             Shortcut::Copy, Shortcut::Paste, Shortcut::NewTab, Shortcut::SplitRight, Shortcut::SplitDown, Shortcut::Zoom,
-            Shortcut::ClosePane, Shortcut::Agents, Shortcut::Fit, Shortcut::FontBigger, Shortcut::FontSmaller,
+            Shortcut::ClosePane, Shortcut::Agents, Shortcut::FontBigger, Shortcut::FontSmaller,
             Shortcut::FontReset, Shortcut::Number(1), Shortcut::NewSession, Shortcut::Sessions, Shortcut::Palette,
             Shortcut::Find, Shortcut::Tab(true), Shortcut::Tab(false), Shortcut::TabAcross(true),
             Shortcut::TabAcross(false), Shortcut::MoveTab(true), Shortcut::MoveTab(false), Shortcut::FocusPane(Side::Left),
@@ -1878,7 +2187,7 @@ mod tests {
             // Exhaustive match ensures every Shortcut variant is checked here.
             match s {
                 Shortcut::Copy | Shortcut::Paste | Shortcut::NewTab | Shortcut::SplitRight | Shortcut::SplitDown
-                | Shortcut::Zoom | Shortcut::ClosePane | Shortcut::Agents | Shortcut::Fit | Shortcut::FontBigger
+                | Shortcut::Zoom | Shortcut::ClosePane | Shortcut::Agents | Shortcut::FontBigger
                 | Shortcut::FontSmaller | Shortcut::FontReset | Shortcut::Number(_) | Shortcut::NewSession
                 | Shortcut::Sessions | Shortcut::Palette | Shortcut::Find | Shortcut::Tab(_) | Shortcut::TabAcross(_)
                 | Shortcut::MoveTab(_) | Shortcut::FocusPane(_) | Shortcut::Page(_) | Shortcut::Prompt(_)
@@ -2009,20 +2318,13 @@ mod tests {
     }
 
     #[test]
-    fn a_pane_sized_elsewhere_names_the_device_until_there_is_no_room() {
-        let named = chip_texts(Owner::Elsewhere, Some("Ozeias’s MacBook Pro"), Some((120, 40)));
-        assert_eq!(named[0], "Sized by Ozeias’s MacBook Pro · 120×40 · Fit here");
-        assert_eq!(named[1], "Sized by Ozeias’s MacBook Pro · Fit here");
-        assert_eq!(named[2..], ["Elsewhere · Fit here", "⊡ Elsewhere", "⊡"]);
-        assert_eq!(chip_texts(Owner::Elsewhere, None, None)[0], "Sized elsewhere · Fit here", "no name yet");
-        assert_eq!(chip_texts(Owner::Unclaimed, Some("ignored"), None)[0], "Unclaimed · Fit here");
-        assert!(chip_texts(Owner::Here, Some("MacBook"), Some((80, 24))).is_empty(), "sized here: no chip");
-    }
-
-    #[test]
     fn a_long_run_stays_on_the_cell_grid() {
-        for (wanted, scale) in [(10.0, 1.0), (12.0, 1.0), (14.0, 1.5), (15.5, 1.25), (20.0, 2.0), (13.0, 1.5)] {
-            let m = Metrics::measure(wanted, scale);
+        use crate::look::SpacingUnit;
+        let spaced = |spacing, spacing_unit| TermLook { spacing, spacing_unit, ..TermLook::default() };
+        let looks = [TermLook::default(), spaced(2, SpacingUnit::Points), spaced(-1, SpacingUnit::Points), spaced(15, SpacingUnit::Percent)];
+        let sizes = [(10.0, 1.0), (12.0, 1.0), (14.0, 1.5), (15.5, 1.25), (20.0, 2.0), (13.0, 1.5)];
+        for (wanted, scale, term) in sizes.into_iter().flat_map(|(w, s)| looks.map(|t| (w, s, t))) {
+            let m = Metrics::measure(wanted, scale, term);
             for v in [m.cell.width, m.cell.height] {
                 assert!(((v * scale) - (v * scale).round()).abs() < 1e-3, "{wanted}@{scale}: {m:?}");
             }
@@ -2030,11 +2332,16 @@ mod tests {
             let fonts = fonts.raw();
             let mut buffer = ct::Buffer::new(fonts, ct::Metrics::new(m.size, m.cell.height));
             buffer.set_wrap(ct::Wrap::None);
-            buffer.set_text(&"M".repeat(200), &attrs(), ct::Shaping::Advanced, None);
+            buffer.set_text(&"M".repeat(200), &text_attrs(&m), ct::Shaping::Advanced, None);
             buffer.shape_until_scroll(fonts, false);
             let width = buffer.layout_runs().next().unwrap().line_w;
             assert!((width - 200.0 * m.cell.width).abs() < 1.0, "{wanted}: {width} vs {m:?}");
         }
+        let plain = Metrics::measure(14.0, 1.0, TermLook::default());
+        let wide = Metrics::measure(14.0, 1.0, spaced(2, SpacingUnit::Points));
+        assert!(wide.cell.width > plain.cell.width && wide.size == 14.0, "spacing widens the cell, not the text");
+        let tall = Metrics::measure(14.0, 1.0, TermLook { line_height: 50, ..TermLook::default() });
+        assert!(tall.cell.height > plain.cell.height * 1.4 && tall.cell.width == plain.cell.width);
     }
 
     #[test]
@@ -2043,12 +2350,14 @@ mod tests {
         let pane = panes[0].clone();
         let frame = pane.frame.clone().unwrap();
         let cache = Cache::default();
-        let m = Metrics { size: 14.0, cell: Size::new(8.0, 18.0), scale: 1.0, line: 1.0, icon: 12.0 };
-        let grid = Grid::new(panes, Identity { monogram: "AB".into(), tint: Color::BLACK }, Tab { keyboard: true, closing: false, closing_panes: Vec::new(), panes: 2, last: false }, &cache, m, |a| a);
+        let m = Metrics { size: 14.0, cell: Size::new(8.0, 18.0), scale: 1.0, line: 1.0, icon: 12.0, letter: 0.0, term: TermLook::default() };
+        let tab = Tab { keyboard: true, closing: false, closing_panes: Vec::new(), panes: 2, last: false, active: true };
+        let grid = Grid::new(panes, Identity { monogram: "AB".into(), tint: Color::BLACK }, tab, &cache, m, |a| a);
         let rect = Rectangle { x: 100.0, y: 50.0, width: 800.0, height: 600.0 };
-        let origin = Point::new(rect.x + PAD, rect.y + HEADER + PAD);
+        let inset = inset(&PaneLook::default());
+        let origin = Point::new(rect.x + inset.x, rect.y + inset.top);
         let at = |dx: f32, dy: f32| grid.pointer(&pane, rect, Point::new(origin.x + dx, origin.y + dy)).unwrap();
-        let visible = ((rect.height - HEADER - 2.0 * PAD) / 18.0).floor() as usize;
+        let visible = (inset.inner(rect).height / 18.0).floor() as usize;
         let first = frame.first_row(visible) as u16;
         assert_eq!(at(0.0, 0.0).cell, (0, first));
         assert_eq!(at(8.0 * 3.0 + 7.9, 18.0 * 2.0 + 1.0).cell, (3, first + 2));
@@ -2063,10 +2372,8 @@ mod tests {
 
     #[test]
     fn a_grid_sized_elsewhere_is_drawn_whole_and_never_bigger() {
-        let m = Metrics::measure(14.0, 1.5);
-        let room = |m: &Metrics, cols: u16, rows: u16| {
-            (f32::from(cols) * m.cell.width + 2.0 * PAD, f32::from(rows) * m.cell.height + HEADER + 2.0 * PAD)
-        };
+        let m = Metrics::measure(14.0, 1.5, TermLook::default());
+        let room = |m: &Metrics, cols: u16, rows: u16| (f32::from(cols) * m.cell.width, f32::from(rows) * m.cell.height);
         let space = Size::new(700.0, 500.0);
         assert_eq!(m.fit(40, 10, space), m, "a grid that fits keeps the usual size");
         for (cols, rows) in [(100, 20), (70, 28), (110, 30)] {
@@ -2089,7 +2396,7 @@ mod tests {
     #[test]
     fn nerd_font_icons_come_from_the_bundled_font_and_fit_their_cell() {
         load_fonts();
-        let m = Metrics::measure(14.0, 1.0);
+        let m = Metrics::measure(14.0, 1.0, TermLook::default());
         let mut fonts = font_system().write().unwrap();
         let fonts = fonts.raw();
         // A status line's branch, folder and clock icons.
@@ -2136,7 +2443,7 @@ mod tests {
     #[test]
     fn lines_are_whole_pixels_and_icons_shorter_than_a_line() {
         for scale in [1.0, 1.25, 1.5, 2.0] {
-            let m = Metrics::measure(14.0, scale);
+            let m = Metrics::measure(14.0, scale, TermLook::default());
             assert!(m.line >= 1.0 && m.line.fract() == 0.0, "{scale}: {}", m.line);
             assert!(m.icon > m.size * 0.5 && m.icon < m.cell.height, "{scale}: {}", m.icon);
         }
@@ -2147,11 +2454,11 @@ mod tests {
         load_fonts();
         let demo = rex_backend::demo::Demo::glyphs();
         let frame = demo.panes()[0].frame.clone().unwrap();
-        let m = Metrics::measure(14.0, 1.0);
+        let m = Metrics::measure(14.0, 1.0, TermLook::default());
         let mut fonts = font_system().write().unwrap();
         let mut drawn = Vec::new();
         for y in 0..frame.row_count() {
-            let shaped = shape(fonts.raw(), &frame, y, m, 1.0, [None; 3]);
+            let shaped = shape(fonts.raw(), &frame, y, m, 1.0, Ink::default());
             for piece in shaped.pieces.iter() {
                 let text: String = piece.buffer.lines.iter().map(|l| l.text().to_owned()).collect();
                 assert!(!text.chars().any(|c| Sprite::of(c).is_some()), "row {y} shapes {text:?} as text");
@@ -2162,33 +2469,119 @@ mod tests {
             assert!(drawn.contains(&c), "{c:?} drawn");
         }
         let frame = demo.panes()[1].frame.clone().unwrap();
-        let braille = (0..frame.row_count()).flat_map(|y| shape(fonts.raw(), &frame, y, m, 1.0, [None; 3]).sprites.to_vec());
+        let braille = (0..frame.row_count()).flat_map(|y| shape(fonts.raw(), &frame, y, m, 1.0, Ink::default()).sprites.to_vec());
         assert!(braille.into_iter().any(|s| ('\u{2800}'..='\u{28ff}').contains(&s.1)));
     }
 
     #[test]
     fn changing_the_contrast_or_the_selected_match_reshapes_rows() {
         let frame = rex_backend::demo::Demo::new().panes()[0].frame.clone().unwrap();
-        let m = Metrics { size: 14.0, cell: Size::new(8.0, 18.0), scale: 1.0, line: 1.0, icon: 12.0 };
-        let none = [None; 3];
+        let m = Metrics { size: 14.0, cell: Size::new(8.0, 18.0), scale: 1.0, line: 1.0, icon: 12.0, letter: 0.0, term: TermLook::default() };
+        let none = Ink::default();
         assert_ne!(row_hash(&frame, 0, m, 1.0, none), row_hash(&frame, 0, m, 7.0, none));
         assert_eq!(row_hash(&frame, 0, m, 4.5, none), row_hash(&frame, 0, m, 4.5, none));
-        assert_ne!(row_hash(&frame, 0, m, 1.0, none), row_hash(&frame, 0, m, 1.0, [None, Some((0, 3, 0xffffff)), None]));
+        let found = Ink { over: [None, Some((0, 3, 0xffffff))], selection: None };
+        assert_ne!(row_hash(&frame, 0, m, 1.0, none), row_hash(&frame, 0, m, 1.0, found));
+        let paint = |text| Paint { fill: SelectionColor::Theme, text, theme: (None, None) };
+        let selected = |text| Ink { over: [None; 2], selection: Some(((0, 3), paint(text))) };
+        let (theme, cell) = (selected(SelectionColor::Theme), selected(SelectionColor::CellBackground));
+        assert_ne!(row_hash(&frame, 0, m, 1.0, theme), row_hash(&frame, 0, m, 1.0, cell));
+        for term in [TermLook { ligatures: true, ..m.term }, TermLook { style: crate::look::FontStyle::Bold, ..m.term }] {
+            assert_ne!(row_hash(&frame, 0, m, 1.0, none), row_hash(&frame, 0, Metrics { term, ..m }, 1.0, none), "{term:?}");
+        }
     }
 
     #[test]
     fn a_themes_cursor_and_selection_text_colours_recolour_the_text_under_them() {
         load_fonts();
         let frame = rex_backend::demo::Demo::new().panes()[0].frame.clone().unwrap();
-        let m = Metrics::measure(14.0, 1.0);
+        let m = Metrics::measure(14.0, 1.0, TermLook::default());
         let mut fonts = font_system().write().unwrap();
         // Row 3 is "|abcdef|ascii|": one cell per glyph.
-        let shaped = shape(fonts.raw(), &frame, 3, m, 1.0, [Some((1, 1, 0x010203)), None, Some((0, 3, 0x0a0b0c))]);
+        let paint = Paint { fill: SelectionColor::Theme, text: SelectionColor::Theme, theme: (None, Some(0x0a0b0c)) };
+        let ink = Ink { over: [Some((1, 1, 0x010203)), None], selection: Some(((0, 3), paint)) };
+        let shaped = shape(fonts.raw(), &frame, 3, m, 1.0, ink);
         let run = shaped.pieces[0].buffer.layout_runs().next().unwrap();
         let rgb = |g: &ct::LayoutGlyph| g.color_opt.map(|c| u32::from_be_bytes([0, c.r(), c.g(), c.b()]));
         let colors: Vec<Option<u32>> = run.glyphs.iter().take(5).map(rgb).collect();
         assert_eq!(colors[..4], [Some(0x0a0b0c), Some(0x010203), Some(0x0a0b0c), Some(0x0a0b0c)], "the cursor's over the selection's");
         assert_ne!(colors[4], Some(0x0a0b0c), "past the selection");
+    }
+
+    #[test]
+    fn padding_takes_a_programs_edge_colours_where_ghostty_would() {
+        let blue = |text: &str| format!("\x1b[44m{text}\x1b[0m");
+        // A full blue row, a row blue only at its start, a plain row.
+        let text = format!("{}\r\n{} cd\r\nplain", blue(&" ".repeat(80)), blue("ab"));
+        let demo = rex_backend::demo::Demo::text(&text);
+        let frame = demo.panes()[0].frame.clone().unwrap();
+        let ground = frame.row(0).next().unwrap().bg();
+        assert_ne!(ground, frame.bg());
+        assert_eq!(edges(&frame, 0, 3, Fill::Off), Edges::default());
+        let auto = edges(&frame, 0, 3, Fill::Automatic);
+        assert_eq!(auto.left, [Some(ground), Some(ground), None]);
+        assert_eq!(auto.right, [Some(ground), None, None]);
+        assert_eq!(auto.top, vec![Some(ground); 80], "a row the program filled stretches up");
+        assert!(auto.bottom.is_empty(), "a row with the terminal's own background does not");
+        let always = edges(&frame, 1, 2, Fill::Always);
+        assert_eq!(always.top.len(), 80);
+        assert_eq!((always.top[0], always.top[5]), (Some(ground), None));
+        // A powerline glyph is left alone on the main screen, but not in a full-screen program.
+        let powerline = blue(&format!("\u{e0b0}{}", " ".repeat(79)));
+        let frame = rex_backend::demo::Demo::text(&powerline).panes()[0].frame.clone().unwrap();
+        assert!(edges(&frame, 0, 1, Fill::Automatic).top.is_empty());
+        let full = format!("\x1b[?1049h{} cd", blue("ab"));
+        let frame = rex_backend::demo::Demo::text(&full).panes()[0].frame.clone().unwrap();
+        assert!(frame.alt_screen());
+        assert_eq!(edges(&frame, 0, 1, Fill::Automatic).top[..3], [Some(ground), Some(ground), None]);
+    }
+
+    #[test]
+    fn padding_and_a_shown_header_set_where_the_grid_starts() {
+        let comfortable = PaneLook::default();
+        assert_eq!(inset(&comfortable), Inset { x: 8.0, top: 8.0 + HEADER, bottom: 8.0 });
+        let compact = PaneLook { compact: true, padding: [2.0, 0.0], ..comfortable };
+        assert_eq!(inset(&compact), Inset { x: 2.0, top: 0.0, bottom: 0.0 });
+        for headers in [Headers::Hidden, Headers::OnHover] {
+            assert_eq!(inset(&PaneLook { headers, ..comfortable }).top, 8.0, "{headers:?} keeps the terminal's size");
+        }
+        assert_eq!(inset(&PaneLook { headers: Headers::Always, ..compact }).top, HEADER);
+        let inner = inset(&comfortable).inner(Rectangle { x: 0.0, y: 0.0, width: 100.0, height: 100.0 });
+        assert_eq!(inner, Size::new(84.0, 100.0 - 16.0 - HEADER));
+    }
+
+    #[test]
+    fn an_on_hover_header_shows_after_a_rest_and_hides_a_moment_after_the_pointer_leaves() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let v = reveal(None, Some("a"), t0).unwrap();
+        assert!(!v.shown(ms(89)) && v.shown(ms(90)));
+        assert_eq!(v.next(t0), Some(ms(90)));
+        let v = reveal(Some(v), Some("a"), ms(120)).unwrap();
+        assert_eq!(v.since, t0, "moving along the top keeps the time it came");
+        let left = reveal(Some(v), None, ms(200)).unwrap();
+        assert!(left.shown(ms(419)) && !left.shown(ms(420)) && left.over(ms(420)));
+        assert_eq!(left.next(ms(200)), Some(ms(420)));
+        assert_eq!(reveal(Some(left.clone()), None, ms(300)).unwrap().left, Some(ms(200)), "leaving is timed once");
+        let back = reveal(Some(left.clone()), Some("a"), ms(300)).unwrap();
+        assert!(back.shown(ms(300)) && back.left.is_none(), "coming back in time keeps it");
+        assert_eq!(reveal(Some(left.clone()), None, ms(420)), None);
+        assert_eq!(reveal(Some(left), Some("a"), ms(500)).unwrap().since, ms(500), "once gone it waits again");
+        let early = reveal(None, Some("b"), t0);
+        assert_eq!(reveal(early, None, ms(50)), None, "leaving before it showed shows nothing");
+        let other = reveal(Some(back), Some("b"), ms(310)).unwrap();
+        assert_eq!((other.block.as_str(), other.since), ("b", ms(310)));
+    }
+
+    #[test]
+    fn a_blinking_cursor_shows_for_one_interval_then_hides_for_one() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let every = Duration::from_millis(600);
+        assert!(blink_on(t0, t0, every) && blink_on(t0, ms(599), every));
+        assert!(!blink_on(t0, ms(600), every) && !blink_on(t0, ms(1199), every) && blink_on(t0, ms(1200), every));
+        assert_eq!(blink_next(t0, t0, every), ms(600));
+        assert_eq!(blink_next(t0, ms(700), every), ms(1200));
     }
 
     #[test]

@@ -116,7 +116,7 @@ pub struct TabActivity {
 pub enum Size {
     /// This client's.
     Here,
-    /// Another client's: typing here must not take it.
+    /// Owned by another client until this window focuses or sends input.
     Elsewhere,
     #[default]
     Unclaimed,
@@ -145,8 +145,6 @@ pub struct PaneView {
     pub focused: bool,
     pub title: String,
     pub size: Size,
-    /// Display name of the remote client sizing this pane, if known.
-    pub owner: Option<String>,
     pub link: PaneLink,
     pub state: AgentState,
     /// Typed but not yet echoed, to draw from the cursor on. Local echo; may be wrong.
@@ -365,7 +363,6 @@ impl Snapshot {
                         focused: focused == Some(p.block.as_str()),
                         title: layer_block(window, &p.block).map_or_else(|| UNNAMED.to_owned(), |b| pane_title(m, b)),
                         size: size(m, m.selected.as_deref().unwrap_or_default(), &p.block),
-                        owner: None,
                         state: agents
                             .iter()
                             .find(|a| a.block == p.block)

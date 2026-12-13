@@ -2,7 +2,8 @@
 //!
 //! Creates one throwaway session, uses only that, and destroys it at the end whatever happens.
 //! A second client stands in for the Mac app. Prints nothing about any other session. Action
-//! prompts run against an isolated temporary server (see `Private`).
+//! prompts, themes, window focus, and default shell checks run on an isolated temporary server
+//! (see `Private`), since each affects state beyond one session.
 use rex_backend::{
     AgentState, Answer, AnswerKey, Colors, CopyOp, Host, Key, KeyAction, Outcome, Pointer, Progress, PromptKind, Queued, Reply, Select,
     Size, Snapshot, WaitingFor,
@@ -258,7 +259,14 @@ struct Scratch(PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        // Exiting shells may still flush history or caches, so retry cleanup briefly.
+        for _ in 0..20 {
+            let _ = std::fs::remove_dir_all(&self.0);
+            std::thread::sleep(Duration::from_millis(200));
+            if !self.0.exists() {
+                return;
+            }
+        }
     }
 }
 
@@ -272,7 +280,9 @@ struct Private {
 
 impl Private {
     fn start() -> Result<Self, String> {
-        let dir = std::env::temp_dir().join(format!("cosmic-rex-live-{}", std::process::id()));
+        static STARTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("cosmic-rex-live-{}-{n}", std::process::id()));
         std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| format!("scratch directory: {e}"))?;
         let dir = Scratch(dir);
         let mut command = Command::new("rex");
@@ -511,6 +521,87 @@ fn themed() -> Check {
     checked
 }
 
+/// Verify Rex's focus-based sizing rule on an isolated server.
+fn fronted() -> Check {
+    let private = Private::start()?;
+    let host = Host::connect(private.endpoint(), None);
+    let checked = (|| {
+        until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
+        host.new_session(Some("live-front"));
+        let session = until("its session", 20, || host.snapshot().session)?;
+        let block = until("the pane", 20, || host.snapshot().panes.first().filter(|p| p.live()).map(|p| p.block.clone()))?;
+        let other = HostConnection::spawn(private.endpoint(), Some(session.clone()), None, None, true, None);
+        until("the other client to open the session", 20, || {
+            let m = other.model.lock().unwrap();
+            (m.connected && m.selected.as_ref() == Some(&session)).then_some(())
+        })?;
+        let take_back = || {
+            let blocks = vec![block.clone()];
+            let _ = other.commands.send(HostCommand::Claim { session: session.clone(), blocks, mode: OwnMode::Take });
+        };
+        let sized = |what: &str, want: Size| until(what, 15, || (host.snapshot().panes.first()?.size == want).then_some(()));
+        let stays = |want: Size| {
+            std::thread::sleep(Duration::from_secs(1));
+            host.snapshot().panes.first().is_some_and(|p| p.size == want)
+        };
+        take_back();
+        sized("the other client to take the pane", Size::Elsewhere)?;
+        ensure(stays(Size::Elsewhere), "a window in the background takes nothing")?;
+        host.set_in_front(true);
+        sized("the pane after coming forward", Size::Here)?;
+        pass("coming forward takes the tab on screen");
+        take_back();
+        sized("the other client to take it back", Size::Elsewhere)?;
+        ensure(stays(Size::Elsewhere), "a device that takes it back keeps it while this window stays in front")?;
+        host.set_in_front(false);
+        host.set_in_front(true);
+        sized("the pane after coming forward again", Size::Here)?;
+        pass("and this window takes it again when it next comes forward");
+        drop(other);
+        Ok(())
+    })();
+    drop(host);
+    if checked.is_err() {
+        println!("      private server log:\n{}", private.log());
+    }
+    checked
+}
+
+/// Verify that a box's configured default shell is used for new sessions and tabs.
+fn shelled() -> Check {
+    let private = Private::start()?;
+    let host = Host::connect(private.endpoint(), None);
+    host.set_shell(Some("/bin/sh".into()));
+    let checked = (|| {
+        until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
+        let runs_sh = |what: &str, old: Option<&str>| -> Result<String, String> {
+            let live = |s: &Snapshot| s.panes.first().filter(|p| p.live() && Some(p.block.as_str()) != old).map(|p| p.block.clone());
+            let block = until(what, 20, || live(&host.snapshot()))?;
+            run(&host, &block, r#"echo "SHELL-$0""#);
+            // A login shell's name starts with a dash.
+            let named = |l: &str| matches!(l.trim(), "SHELL--sh" | "SHELL-sh" | "SHELL-/bin/sh");
+            let found = until("the shell's name", 15, || screen(&host.snapshot()).lines().any(named).then_some(()));
+            if found.is_err() {
+                println!("      screen:\n{}", screen(&host.snapshot()));
+            }
+            found.map(|()| block)
+        };
+        host.new_session(Some("live-shell"));
+        let session = until("its session", 20, || host.snapshot().session)?;
+        let block = runs_sh("the new session's pane", None)?;
+        pass("a new session starts the box's default shell");
+        host.new_tab(&session, &block);
+        runs_sh("the new tab's pane", Some(&block))?;
+        pass("and so does a new tab");
+        Ok(())
+    })();
+    drop(host);
+    if checked.is_err() {
+        println!("      private server log:\n{}", private.log());
+    }
+    checked
+}
+
 /// Verify that an unnamed tab and its pane display the program's terminal title.
 fn tab_titled(host: &Host, block: &str) -> Check {
     // Sleep so the shell prompt doesn't immediately overwrite the title.
@@ -550,9 +641,6 @@ fn checks(mac: &HostConnection, host: &Host, block: &str, session: &str) -> Chec
     })?;
     pass("connected, snapshot decoded, pane live");
     ensure(first.panes[0].size == Size::Elsewhere, "the other client owns the pane's size")?;
-    let sized_by = until("the other device's name", 20, || host.snapshot().panes.first().and_then(|p| p.owner.clone()))?;
-    println!("      sized by: {sized_by:?}");
-    pass("the device that sizes the pane is named");
     let server = until("the server's version and start time", 15, || {
         host.snapshot().server.filter(|s| s.version.is_some() && s.started.is_some() && s.sessions.is_some())
     })?;
@@ -574,27 +662,17 @@ fn checks(mac: &HostConnection, host: &Host, block: &str, session: &str) -> Chec
     };
 
     host.resize(block, 91, 27, (8, 18));
+    std::thread::sleep(Duration::from_millis(500));
+    ensure(owner() && grid(&host.snapshot()) == size, "a pane the other client sizes keeps its size until someone types")?;
     run(host, block, "echo live-$((40+2))-ok");
     until("command output", 20, || screen(&host.snapshot()).contains("live-42-ok").then_some(()))?;
-    pass("typed and pasted into a pane someone else owns; output came back");
-    std::thread::sleep(Duration::from_secs(1));
-    let s = host.snapshot();
-    ensure(owner() && s.panes[0].size == Size::Elsewhere, "typing took no ownership")?;
-    ensure(grid(&s) == size, "nothing was resized")?;
-
-    let slow = echo_times(host, block, "zqjxkvw")?;
-    println!("      echo, pane owned elsewhere: median {} ms, worst {} ms", slow[3], slow[6]);
-    host.key(block, &Key { mods: "ctrl".into(), text: String::new(), ..key("key_u", "u", KeyAction::Press) });
-
-    println!("      burst lag, owned elsewhere: {} ms ({} ms without releases)", burst(host, block, true)?, burst(host, block, false)?);
-
-    host.fit_here(session, block);
-    until("ownership after Fit", 15, || {
-        (host.snapshot().panes.first()?.size == Size::Here).then_some(())
+    pass("typed and pasted into a pane the other client sized; output came back");
+    until("the pane's size after typing", 15, || {
+        (host.snapshot().panes.first()?.size == Size::Here && !owner()).then_some(())
     })?;
     host.resize(block, 91, 27, (8, 18));
     until("the new size", 15, || (grid(&host.snapshot()) == Some((91, 27))).then_some(()))?;
-    pass("Fit here takes ownership and resizes, only when asked");
+    pass("typing took the pane's size, as Rex does, and this window's size applies");
 
     let fast = echo_times(host, block, "qzxjvkw")?;
     println!("      echo, pane owned here:      median {} ms, worst {} ms", fast[3], fast[6]);
@@ -650,13 +728,6 @@ fn checks(mac: &HostConnection, host: &Host, block: &str, session: &str) -> Chec
     }
     println!("      snapshot: {:.1} us each", t.elapsed().as_secs_f64() * 1000.0);
     println!("      burst lag, owned here:      {} ms ({} ms without releases)", burst(host, block, true)?, burst(host, block, false)?);
-
-    host.give_size_back(session, block);
-    let after = until("the size to leave this window", 15, || {
-        host.snapshot().panes.first().map(|p| p.size).filter(|s| *s != Size::Here)
-    })?;
-    pass("Give size back gives it up, only when asked");
-    println!("      given back to: {}", if after == Size::Elsewhere { "the other client" } else { "nobody, until someone types" });
 
     selecting(host, block)?;
     answers(host, block, session)?;
@@ -882,7 +953,7 @@ fn main() {
     let cleaned = until("cleanup", 20, || (!ids().contains(&session)).then_some(()))
         .and_then(|()| ensure(others.is_subset(&ids()), "throwaway session removed, every other session still there"));
     if result.is_ok() {
-        result = cleaned.and_then(|()| asked()).and_then(|()| themed());
+        result = cleaned.and_then(|()| asked()).and_then(|()| themed()).and_then(|()| fronted()).and_then(|()| shelled());
     } else if let Err(e) = cleaned {
         println!("FAIL  {e}");
     }

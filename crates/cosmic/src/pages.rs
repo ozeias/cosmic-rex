@@ -4,6 +4,7 @@ use crate::{
     activity::Settings,
     contrast::Contrast,
     grid,
+    look::{BoldItalic, Blink, CursorStyle, Fill, FontStyle, Headers, LINE_HEIGHT, PaneLook, SelectionColor, SpacingUnit, TermLook},
     themes::{self, Themes},
     ui::{self, Toolbar, ViewCommand},
 };
@@ -67,6 +68,29 @@ fn words<'a>(text: impl Into<std::borrow::Cow<'a, str>> + 'a) -> Element<'a, Mes
     widget::text::body(text).into()
 }
 
+fn choice<'a, T: PartialEq + Copy + Send + Sync + 'static>(
+    labels: &'static [&'static str],
+    all: &'static [T],
+    now: T,
+    on: impl Fn(T) -> Message + Send + Sync + 'static,
+) -> Element<'a, Message> {
+    widget::dropdown(labels, all.iter().position(|t| *t == now), move |i| on(all[i])).into()
+}
+
+fn percent<'a>(value: f32, least: u8, on: impl Fn(f32) -> Message + 'static) -> Element<'a, Message> {
+    let now = (value * 100.0).round().clamp(f32::from(least), 100.0) as u8;
+    widget::row::with_capacity(2)
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .push(widget::slider(least..=100, now, move |v| on(f32::from(v) / 100.0)).width(Length::Fixed(160.0)))
+        .push(widget::text::body(format!("{now}%")).width(Length::Fixed(40.0)))
+        .into()
+}
+
+fn signed(value: i16, suffix: &str) -> String {
+    if value > 0 { format!("+{value}{suffix}") } else { format!("{value}{suffix}") }
+}
+
 pub struct TerminalPage<'a> {
     /// `"Default (<family>)"` at index 0, followed by installed families.
     pub fonts: &'a [String],
@@ -78,9 +102,11 @@ pub struct TerminalPage<'a> {
     pub contrast: Contrast,
     pub copy_on_select: bool,
     pub copy_shine: bool,
+    pub look: TermLook,
 }
 
 pub fn terminal(p: TerminalPage<'_>) -> Element<'_, Message> {
+    let t = p.look;
     let mut font = settings::item::builder("Font");
     if let Some(name) = p.missing {
         font = font.description(format!("{name} isn't installed, so the default font is used."));
@@ -98,7 +124,62 @@ pub fn terminal(p: TerminalPage<'_>) -> Element<'_, Message> {
             settings::item::builder("Font size")
                 .description("Larger and Smaller text in the View menu change it for this run only.")
                 .control(widget::spin_button(size, p.size, 1.0, p.sizes.0, p.sizes.1, Message::FontSize)),
+        )
+        .add(settings::item::builder("Font style").control(choice(&FontStyle::LABELS, &FontStyle::ALL, t.style, move |style| {
+            Message::TermLook(TermLook { style, ..t })
+        })))
+        .add(
+            settings::item::builder("Line height")
+                .description("Added to the height of each row.")
+                .control(widget::spin_button(signed(t.line_height, "%"), t.line_height, LINE_HEIGHT.2, LINE_HEIGHT.0, LINE_HEIGHT.1, move |line_height| {
+                    Message::TermLook(TermLook { line_height, ..t })
+                })),
         );
+    let (least, most, step) = t.spacing_unit.range();
+    let unit = if t.spacing_unit == SpacingUnit::Points { " pt" } else { "%" };
+    let advanced = settings::section()
+        .title("Advanced font settings")
+        .add(
+            settings::item::builder("Character spacing")
+                .description("Added to the width of each character.")
+                .control(widget::spin_button(signed(t.spacing, unit), t.spacing, step, least, most, move |spacing| {
+                    Message::TermLook(TermLook { spacing, ..t })
+                })),
+        )
+        .add(settings::item::builder("Spacing unit").control(choice(&SpacingUnit::LABELS, &SpacingUnit::ALL, t.spacing_unit, move |spacing_unit| {
+            Message::TermLook(TermLook { spacing_unit, ..t }.normalize())
+        })))
+        .add(
+            settings::item::builder("Ligatures")
+                .description(if t.spacing == 0 {
+                    "Joins sequences such as -> into one symbol, where the font has them."
+                } else {
+                    "Only without character spacing."
+                })
+                .toggler(t.ligatures_on(), move |ligatures| Message::TermLook(TermLook { ligatures, ..t })),
+        )
+        .add(
+            settings::item::builder("Render bold and italic")
+                .description("Which of the styles programs ask for are drawn.")
+                .control(choice(&BoldItalic::LABELS, &BoldItalic::ALL, t.bold_italic, move |bold_italic| {
+                    Message::TermLook(TermLook { bold_italic, ..t })
+                })),
+        );
+    let cursor = settings::section()
+        .title("Cursor")
+        .add(
+            settings::item::builder("Cursor style")
+                .description("Until a program asks for a shape of its own.")
+                .control(choice(&CursorStyle::LABELS, &CursorStyle::ALL, t.cursor, move |cursor| Message::TermLook(TermLook { cursor, ..t }))),
+        )
+        .add(
+            settings::item::builder("Force style")
+                .description("Draw this style whatever shape a program asks for.")
+                .toggler(t.cursor_force, move |cursor_force| Message::TermLook(TermLook { cursor_force, ..t })),
+        )
+        .add(settings::item::builder("Blink").control(choice(&Blink::LABELS, &Blink::ALL, t.blink, move |blink| {
+            Message::TermLook(TermLook { blink, ..t })
+        })));
     let contrast = Contrast::ALL.iter().position(|c| *c == p.contrast);
     let colors = settings::section().title("Colors").add(
         settings::item::builder("Improve text contrast")
@@ -118,11 +199,29 @@ pub fn terminal(p: TerminalPage<'_>) -> Element<'_, Message> {
             settings::item::builder("Play animation on copy")
                 .description("Shine across the selection to confirm each copy.")
                 .toggler(p.copy_shine, Message::CopyShine),
+        )
+        .add(
+            settings::item::builder("Selection foreground")
+                .description("Theme uses the theme's selection text color, or keeps the cell's own color when omitted.")
+                .control(choice(&SelectionColor::LABELS, &SelectionColor::ALL, t.selection_text, move |selection_text| {
+                    Message::TermLook(TermLook { selection_text, ..t })
+                })),
+        )
+        .add(
+            settings::item::builder("Selection background")
+                .description("Theme uses the theme's selection color, or the accent color when omitted.")
+                .control(choice(&SelectionColor::LABELS, &SelectionColor::ALL, t.selection_fill, move |selection_fill| {
+                    Message::TermLook(TermLook { selection_fill, ..t })
+                })),
+        )
+        .add(
+            settings::item::builder("Rounded corners")
+                .toggler(t.selection_rounded, move |selection_rounded| Message::TermLook(TermLook { selection_rounded, ..t })),
         );
-    page(vec![typography.into(), colors.into(), selection.into()])
+    page(vec![typography.into(), advanced.into(), colors.into(), cursor.into(), selection.into()])
 }
 
-pub fn interface<'a>(toolbar: Toolbar, vim: bool) -> Element<'a, Message> {
+pub fn interface<'a>(toolbar: Toolbar, vim: bool, p: PaneLook) -> Element<'a, Message> {
     let layout = Toolbar::ALL.iter().position(|t| *t == toolbar);
     let toolbar = settings::section().title("Toolbar").add(
         settings::item::builder("Toolbar layout")
@@ -134,7 +233,64 @@ pub fn interface<'a>(toolbar: Toolbar, vim: bool) -> Element<'a, Message> {
             .description("Ctrl+J and Ctrl+K move the highlight in the session menu.")
             .toggler(vim, Message::Vim),
     );
-    page(vec![toolbar.into(), keyboard.into()])
+    let pad = |axis: usize| {
+        let value = p.padding[axis];
+        widget::spin_button(format!("{value:.0} px"), value, 1.0, PaneLook::PADDING.0, PaneLook::PADDING.1, move |v| {
+            let mut padding = p.padding;
+            padding[axis] = v;
+            Message::Panes(PaneLook { padding, ..p })
+        })
+    };
+    let panes = settings::section()
+        .title("Panes")
+        .add(
+            settings::item::builder("Pane style")
+                .description("Comfortable puts each pane on a card. Compact puts panes edge to edge.")
+                .control(choice(&["Comfortable", "Compact"], &[false, true], p.compact, move |compact| {
+                    Message::Panes(PaneLook { compact, ..p })
+                })),
+        )
+        .add(
+            settings::item::builder("Pane headers")
+                .description("Automatic shows headers in Comfortable only. On hover reveals them over the pane top when hovered.")
+                .control(choice(&Headers::LABELS, &Headers::ALL, p.headers, move |headers| Message::Panes(PaneLook { headers, ..p }))),
+        )
+        .add(settings::item::builder("Padding X").control(pad(0)))
+        .add(settings::item::builder("Padding Y").control(pad(1)))
+        .add(
+            settings::item::builder("Fill with program colors")
+                .description("Extends edge cell colors into the padding. Automatic skips rows where extending looks wrong, matching Ghostty.")
+                .control(choice(&Fill::LABELS, &Fill::ALL, p.fill, move |fill| Message::Panes(PaneLook { fill, ..p }))),
+        );
+    let active = settings::section()
+        .title("Active pane")
+        .add(
+            settings::item::builder("Highlight active pane edges")
+                .description("Outlines the focused pane (defaults to on in Comfortable and off in Compact).")
+                .toggler(p.outlined(), move |on| Message::Panes(PaneLook { outline: Some(on), ..p })),
+        )
+        .add(settings::item::builder("Highlight opacity").control(percent(p.outline_opacity, 10, move |outline_opacity| {
+            Message::Panes(PaneLook { outline_opacity, ..p })
+        })));
+    let least = (PaneLook::FAINTEST * 100.0) as u8;
+    let inactive = settings::section()
+        .title("Inactive panes")
+        .add(
+            settings::item::builder("Content opacity")
+                .description("Text opacity for unfocused panes.")
+                .control(percent(p.inactive_text, least, move |inactive_text| Message::Panes(PaneLook { inactive_text, ..p }))),
+        )
+        .add(
+            settings::item::builder("Surface opacity")
+                .description("Background opacity for unfocused panes.")
+                .control(percent(p.inactive_surface, least, move |inactive_surface| Message::Panes(PaneLook { inactive_surface, ..p }))),
+        );
+    let focus = settings::section().title("Splits & Focus").add(
+        settings::item::builder("Focus follows mouse")
+            .description("Focuses a pane when the pointer enters it.")
+            .toggler(p.follow_mouse, move |follow_mouse| Message::Panes(PaneLook { follow_mouse, ..p })),
+    );
+    page(vec![toolbar.into(), panes.into(), active.into(), inactive.into(), focus.into(), keyboard.into()])
 }
 
 /// Themes settings page with light/dark card rows, file import, and Ghostty theme search.

@@ -6,12 +6,24 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct Frame(pub(crate) Arc<core::Frame>);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CursorShape {
+    #[default]
     Block,
     Bar,
     Underline,
     Hollow,
+}
+
+impl CursorShape {
+    pub(crate) fn core(self) -> core::CursorShape {
+        match self {
+            Self::Block => core::CursorShape::Block,
+            Self::Bar => core::CursorShape::Bar,
+            Self::Underline => core::CursorShape::Underline,
+            Self::Hollow => core::CursorShape::Hollow,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -102,6 +114,9 @@ impl Frame {
     }
     pub fn cursor_color(&self) -> u32 {
         self.0.cursor_color
+    }
+    pub fn alt_screen(&self) -> bool {
+        self.0.alt_screen
     }
     pub fn cursor_shape(&self) -> CursorShape {
         match self.0.cursor_shape {
