@@ -326,6 +326,8 @@ pub struct Cache {
     sprites: RefCell<HashMap<SpriteKey, Arc<[Shape]>>>,
     marks: std::cell::Cell<Marks>,
     look: std::cell::Cell<PaneLook>,
+    /// Tab icon count and color mode (pane headers show an icon unless count is 0).
+    icons: std::cell::Cell<(u8, crate::look::IconColor)>,
 }
 
 /// Optional theme overrides for selection and solid block cursor text (`0xRRGGBB`).
@@ -351,6 +353,10 @@ impl Cache {
 
     pub fn set_look(&self, look: PaneLook) {
         self.look.set(look);
+    }
+
+    pub fn set_icons(&self, count: u8, color: crate::look::IconColor) {
+        self.icons.set((count, color));
     }
 
     /// Clear cached shaped text and metrics (call after changing the font).
@@ -404,9 +410,14 @@ impl Cache {
         buffer
     }
 
-    /// Resolve a pane's drawn background color via [`rex_backend::ground`].
-    fn ground(&self, bg: u32) -> u32 {
-        self.marks.get().surface.map_or(bg, |surface| rex_backend::ground(bg, surface))
+    /// Resolve a pane's drawn background color via [`rex_backend::ground`], preserving OSC 11
+    /// program backgrounds when `term.keep_program_background` is enabled.
+    fn ground(&self, frame: &Frame, term: TermLook) -> u32 {
+        let bg = frame.bg();
+        match self.marks.get().surface {
+            Some(surface) if !(term.keep_program_background && frame.bg_from_program()) => rex_backend::ground(bg, surface),
+            _ => bg,
+        }
     }
 
     fn paint(&self, term: TermLook) -> Paint {
@@ -422,7 +433,7 @@ impl Cache {
         let mut fonts = None;
         let contrast = self.contrast.get().max(1.0);
         let paint = self.paint(m.term);
-        let ground = self.ground(frame.bg());
+        let ground = self.ground(frame, m.term);
         for i in 0..frame.row_count() {
             let ink = Ink {
                 over: [
@@ -1627,7 +1638,7 @@ impl<M> Grid<'_, M> {
         // One surface: the header sits on the terminal's own background.
         let (ground, ink) = pane.frame.as_ref().map_or_else(
             || (Color::from(c.primary_container_color()), Color::from(c.on_bg_color())),
-            |f| (color(self.cache.ground(f.bg())), color(f.fg())),
+            |f| (color(self.cache.ground(f, m.term)), color(f.fg())),
         );
         let surface = if pane.focused { ground } else { Color { a: look.inactive_surface, ..ground } };
         rounded(r, rect, surface, radius);
@@ -1686,9 +1697,11 @@ impl<M> Grid<'_, M> {
             copying.is_none() && pane.live() && (cursor_on || !pane.focused) && (first..first + visible).contains(&(y as usize))
         });
         let shape = if term.cursor_force { term.cursor.shape() } else { frame.cursor_shape() };
-        // Theme cursor_text switches the block cursor to solid fill behind the glyph.
+        // Apply theme cursor_text only over the theme's own background so a program's or another
+        // owner's background does not obscure it.
+        let themed = marks.surface.is_none_or(|s| s == self.cache.ground(frame, term));
         let solid = cursor
-            .filter(|_| pane.focused && shape == CursorShape::Block)
+            .filter(|_| pane.focused && shape == CursorShape::Block && themed)
             .zip(marks.cursor_text)
             .map(|((x, y), ink)| (y as usize, x as usize + guessed, ink));
         let inked = copy_cursor.map(|(y, a, b)| (y, a, b, on_accent)).or(solid.map(|(y, x, ink)| (y, x, x, ink)));
@@ -1944,6 +1957,16 @@ impl<M> Grid<'_, M> {
         let last = self.header_end(rect);
         let end = last - if busy { 22.0 } else { 0.0 };
         let mut title = rect.x + 42.0;
+        // Show the pane's program icon before its title when there is enough room.
+        let (icons, color) = self.cache.icons.get();
+        if icons > 0 && end - title > 23.0 + 60.0 {
+            use cosmic::iced::advanced::svg::Renderer as _;
+            let icon = crate::icons::of(&pane.program);
+            let tint = if color.colors(pane.focused, true) { icon.tint(c.is_dark) } else { on };
+            let at = Rectangle { x: title, y: middle - 7.5, width: 15.0, height: 15.0 };
+            r.draw_svg(svg::Svg::new(icon.glyph_handle().clone()).color(tint), at, clip);
+            title += 23.0;
+        }
         if let Some((_, word)) = self.copy.as_ref().filter(|(b, _)| *b == pane.block) {
             let (room, wanted) = ((end - title - 60.0).max(0.0), text_width(word, 11.0) + 16.0);
             let width = wanted.min(room);
@@ -2584,6 +2607,20 @@ mod tests {
         let below = at(1e4, 1e4).cell;
         assert_eq!(below.0, frame.cols() - 1);
         assert!(below.1 < frame.rows() && usize::from(below.1 - first) < visible);
+    }
+
+    #[test]
+    fn a_background_a_program_set_is_drawn_only_when_kept() {
+        let frame = |text| rex_backend::demo::Demo::text(text).panes()[0].frame.clone().unwrap();
+        let (set, plain) = (frame("\x1b]11;#101010\x07$ "), frame("$ "));
+        assert!(set.bg_from_program() && !plain.bg_from_program());
+        assert_eq!(set.bg(), 0x101010);
+        let cache = Cache::default();
+        cache.set_marks(Marks { surface: Some(0x202020), ..Marks::default() });
+        let keep = TermLook { keep_program_background: true, ..TermLook::default() };
+        assert_eq!(cache.ground(&set, TermLook::default()), 0x202020, "blends into the dark surface by default");
+        assert_eq!(cache.ground(&set, keep), 0x101010);
+        assert_eq!(cache.ground(&plain, keep), 0x202020, "the theme's own background still blends");
     }
 
     #[test]

@@ -519,6 +519,62 @@ fn themed() -> Check {
     })
 }
 
+/// Verify the extended palette: colors 16-255 generated from a theme reach the server's panes,
+/// and a theme without them restores the server's defaults.
+fn paletted() -> Check {
+    privately(|private| {
+        let base = Colors { background: Some(0xfdf6e3), foreground: Some(0x002b36), palette: vec![(1, 0xdc322f)], ..Colors::default() };
+        let full = base.extended();
+        let host = Host::connect_themed(private.endpoint(), None, Some(&full));
+        until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
+        host.new_session(Some("live-palette"));
+        let block = until("the pane to go live", 20, || host.snapshot().panes.first().filter(|p| p.live()).map(|p| p.block.clone()))?;
+        run(&host, &block, r"printf '\033[38;5;200mP%sE\033[38;5;232mG\033[0m\n' X");
+        let inks = || {
+            let s = host.snapshot();
+            let f = s.panes.first()?.frame.clone()?;
+            let y = (0..f.row_count()).find(|&y| f.row(y).map(|c| c.text().to_owned()).collect::<String>().trim_end() == "PXEG")?;
+            let row: Vec<_> = f.row(y).map(|c| c.fg()).collect();
+            Some((row[0], row[3]))
+        };
+        let shown = until("the 256-color word", 15, inks);
+        if shown.is_err() {
+            println!("      screen:\n{}", screen(&host.snapshot()));
+        }
+        let shown = shown?;
+        ensure(shown == (full.ansi(200).unwrap_or_default(), full.ansi(232).unwrap_or_default()), "colors 200 and 232 are the generated ones")?;
+        host.set_theme(Some(&base));
+        until("the server's own color 200 again", 20, || inks().filter(|&(cube, _)| cube != shown.0).map(|_| ()))?;
+        pass("an extended palette reaches the pane, and a theme without one gives colors 16-255 back");
+        Ok(())
+    })
+}
+
+/// Verify a running program propagates to its pane, tab, and session for icon lookup.
+fn programmed() -> Check {
+    privately(|private| {
+        let host = Host::connect(private.endpoint(), None);
+        until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
+        host.new_session(Some("live-program"));
+        let block = until("the pane to go live", 20, || host.snapshot().panes.first().filter(|p| p.live()).map(|p| p.block.clone()))?;
+        run(&host, &block, "sleep 30");
+        let program = until("the pane's program", 20, || {
+            let s = host.snapshot();
+            let pane = s.panes.first()?.program.clone();
+            (pane.name.as_deref() == Some("sleep")).then_some((pane, s))
+        });
+        let (pane, s) = program?;
+        println!("      sleep runs as {:?} from {:?}", pane.name, pane.executable);
+        ensure(s.tabs.first().and_then(|t| t.programs.first()) == Some(&pane), "the tab lists it first")?;
+        let session = s.sessions.iter().find(|x| s.session.as_ref() == Some(&x.id)).map(|x| &x.program);
+        ensure(session == Some(&pane), "the session shows it")?;
+        host.key(&block, &Key { mods: "ctrl".into(), text: String::new(), ..key("key_c", "c", KeyAction::Press) });
+        until("the shell again", 20, || (host.snapshot().panes.first()?.program.name.as_deref() != Some("sleep")).then_some(()))?;
+        pass("a pane's program reaches its pane, tab and session, and leaves when it exits");
+        Ok(())
+    })
+}
+
 /// Verify Follow server: declaring nothing shows Ghostty's default colors, and an empty theme
 /// restores them after a custom theme was declared.
 fn followed() -> Check {
@@ -1073,7 +1129,7 @@ fn main() {
     let cleaned = until("cleanup", 20, || (!ids().contains(&session)).then_some(()))
         .and_then(|()| ensure(others.is_subset(&ids()), "throwaway session removed, every other session still there"));
     if result.is_ok() {
-        result = cleaned.and_then(|()| [asked, themed, followed, fronted, shelled, foldered, exited].into_iter().try_for_each(|check| check()));
+        result = cleaned.and_then(|()| [asked, themed, followed, paletted, programmed, fronted, shelled, foldered, exited].into_iter().try_for_each(|check| check()));
     } else if let Err(e) = cleaned {
         println!("FAIL  {e}");
     }

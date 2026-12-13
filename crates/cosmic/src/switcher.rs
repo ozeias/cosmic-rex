@@ -139,7 +139,7 @@ mod tests {
     }
 
     fn snapshot(connected: bool, shown: Option<&str>, labels: &[&str]) -> Snapshot {
-        let session = |l: &&str| Session { id: format!("s-{l}"), label: (*l).into(), state: AgentState::Idle, about: String::new() };
+        let session = |l: &&str| Session { id: format!("s-{l}"), label: (*l).into(), state: AgentState::Idle, about: String::new(), program: Default::default() };
         Snapshot {
             connected,
             session: shown.map(|l| format!("s-{l}")),

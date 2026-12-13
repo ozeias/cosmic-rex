@@ -113,15 +113,11 @@ Usability check: a working day with it on. Tally notifications that were useful,
 
 Built to match the official client instead of the draft above (see `ux-spec.md` 18): program text is included, each tab replaces a single notification instead of summarizing storms, and Done is enabled by default. COSMIC's daemon advertises actions, so clicks should arrive (still needs on-screen verification). Since then: a box that connected earlier in this run and then needs you is notified once, programs' own notifications (OSC 9 / 777) arrive rate-limited to five per 30 s, and bells mark their tab.
 
-## Slice 8. Narrow and tiled
+## Slice 8. Half-screen windows (done, reshaped)
 
-Frontend only.
+Frontend only, reshaped to the official client: a 640 by 480 minimum window, tabs that narrow and then scroll, an inbox chip that shows only its count below 1000 px, and a drawer that covers the panes below 1100 px. Dropped: single-pane mode, scaling and panning panes (the official client does none of them), and a resize settle (the official client sends every change and the core merges queued ones).
 
-- Under 648 px: overlay sidebar, monogram-and-session breadcrumb, tab dropdown, one pane at a time (local), inbox strip.
-- Panes not sized by this window: scale to the 9 px floor, then pan with the cursor.
-- 150 ms settle before sending a new size for panes this window owns.
-
-Accept when: at 455 px and 640 px nothing clips or overlaps, identity and the count stay visible, and dragging a tile edge for 3 s sends at most one resize after release.
+Accept when: at 640 px nothing clips or overlaps and identity and the count stay visible (checked on screen, since iced's offscreen screenshot can drop some title-bar text).
 
 Usability check: tile the window to a third beside a browser and repeat the slice 1 identity test and the slice 3 timing. Results should not get worse by more than half.
 
@@ -153,17 +149,15 @@ Accept when: the applet adds no client to any box (checked with the server's cli
 
 Usability check: a week of context A. Note each time the count was noticed late or the popup was opened only to be closed; decide whether the applet stays.
 
-## Slice 12. Shared active tab, follow when idle
+## Slice 12. Shared active tab (done by the core)
 
-Backend: G9. Last because it depends on the least certain core behaviour.
-
-Accept when: a tab switch from another device during typing never redirects a key press; when idle the window follows within one event and offers "Go back".
+Backend: G9, done. The core keeps this client's own tab, as the official client does, so another device's switch never moves this window. Nothing left to build, and the session subtitle now reads this client's tab.
 
 Usability check: with the phone app, switch tabs while typing a long command here, ten times. Count characters that reached the wrong pane. Target zero.
 
 ## Later, unordered
 
-Theme editor (Rex's "New" theme) and "Use extended theme palette", removing an imported theme, Rex's "Keep program backgrounds" switch (OSC 11 backgrounds are drawn as the app surface on the same side, its default), smooth scrolling (needs scrollback rows from the core, which sends only visible ones), key sequence hints (once there are multi-key bindings), bold as bright colors (the palette stays inside the core), Rex's Links that open apps and Trusted links, autobalancing splits or a Balance splits command (needs draggable dividers first), Rex's highlight animation, per-box "careful" mode and multi-line paste confirmation, copy mode `f`/`t` character motions (not in the core yet, while find and copy mode are built), rebinding UI, mute and mark-unread per tab, port forwarding, file drop, floating layers.
+Theme editor (Rex's "New" theme), smooth scrolling (needs scrollback rows from the core, which sends only visible ones), key sequence hints (once there are multi-key bindings), bold as bright colors (the palette stays inside the core), Rex's Links that open apps and Trusted links, autobalancing splits or a Balance splits command (needs draggable dividers first), Rex's highlight animation, per-box "careful" mode and multi-line paste confirmation, copy mode `f`/`t` character motions (not in the core yet, while find and copy mode are built), rebinding UI, mute and mark-unread per tab, port forwarding, file drop, floating layers.
 
 ## Checks that can end or reshape the plan
 

@@ -21,3 +21,7 @@ description = "Build and install the Arch/CachyOS package from the working tree"
 dir = "{{config_root}}/packaging/arch"
 env = { COSMIC_REX_DEV = "1" }
 run = "makepkg -sif"
+
+[tasks."icons:update"]
+description = "Update bundled program icons from a Simple Icons release (latest or given version)"
+run = "bash scripts/update-icons.sh"

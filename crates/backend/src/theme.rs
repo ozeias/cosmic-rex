@@ -118,6 +118,34 @@ impl Colors {
         }
     }
 
+    /// Return a copy with palette indices 16-255 generated via Ghostty's CIELAB cube and gray ramp
+    /// from this theme's colors (preserving any explicitly set indices and falling back to Ghostty defaults).
+    pub fn extended(&self) -> Self {
+        use ghostty_vt::style::{Palette, RgbColor};
+        let own = Self::ghostty();
+        let rgb = |c: u32| {
+            let [_, r, g, b] = c.to_be_bytes();
+            RgbColor { r, g, b }
+        };
+        let mut base = Palette::default();
+        for i in 0..16u8 {
+            if let Some(c) = self.ansi(i).or(own.ansi(i)) {
+                base.0[usize::from(i)] = rgb(c);
+            }
+        }
+        let background = rgb(self.background.or(own.background).unwrap_or(0x000000));
+        let foreground = rgb(self.foreground.or(own.foreground).unwrap_or(0xffffff));
+        let generated = Palette::generate(Some(&base), None, background, foreground, true);
+        let mut out = self.clone();
+        for i in 16..=255u8 {
+            if self.ansi(i).is_none() {
+                let c = generated.0[usize::from(i)];
+                out.palette.push((i, u32::from_be_bytes([0, c.r, c.g, c.b])));
+            }
+        }
+        out
+    }
+
     /// Ghostty's default foreground, background, and 16 ANSI colors read from the linked `ghostty-vt` library.
     pub fn ghostty() -> &'static Colors {
         static OWN: std::sync::OnceLock<Colors> = std::sync::OnceLock::new();
@@ -235,6 +263,18 @@ impl Library {
             Err(e) => return Err(format!("{} could not be written: {e}", target.display())),
         }
         Ok(id)
+    }
+
+    /// Delete an imported theme file (only `imported:` themes are allowed, missing files succeed).
+    pub fn remove(&self, id: &str) -> Result<(), String> {
+        let name = id.strip_prefix(IMPORTED).filter(|n| valid_name(n));
+        let name = name.ok_or_else(|| format!("“{}” is not an imported theme", crate::plain(id, 80)))?;
+        let dir = self.imported.as_ref().ok_or("There is no folder of imported themes")?;
+        let target = dir.join(name);
+        match std::fs::remove_file(&target) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{} could not be removed: {e}", target.display())),
+            _ => Ok(()),
+        }
     }
 
     /// Import a Ghostty theme by name from the first matching theme directory.
@@ -405,7 +445,35 @@ mod tests {
         assert!(library.import(&big).is_err());
         assert_eq!(library.import_ghostty("Catppuccin Mocha").unwrap(), "imported:Catppuccin Mocha");
         assert!(library.import_ghostty("Nothing").is_err() && library.import_ghostty("../imported/After Hours").is_err());
+        library.remove("imported:After Hours").unwrap();
+        assert!(library.load("imported:After Hours").is_err());
+        library.remove("imported:After Hours").expect("already gone is fine");
+        for id in ["rex/merino-light", "ghostty:Catppuccin Mocha", "imported:../ghostty/Catppuccin Mocha", "imported:"] {
+            assert!(library.remove(id).is_err(), "{id}");
+        }
+        assert!(library.load("ghostty:Catppuccin Mocha").is_ok() && library.load("imported:Catppuccin Mocha").is_ok());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_extended_palette_runs_from_the_themes_own_colors_and_keeps_what_it_sets() {
+        let theme = Colors {
+            background: Some(0xfdf6e3),
+            foreground: Some(0x002b36),
+            palette: vec![(1, 0xdc322f), (200, 0x123456)],
+            ..Colors::default()
+        };
+        let full = theme.extended();
+        let at = |i| full.ansi(i).unwrap();
+        assert_eq!(full.palette.len(), 2 + 239, "16-255 once each, beside the theme's own");
+        assert_eq!((at(1), at(200)), (0xdc322f, 0x123456), "kept");
+        assert_eq!(full.ansi(2), None, "base colors stay the theme's or the server's");
+        assert_eq!(at(16), 0xfdf6e3, "the cube starts at the background on a light theme");
+        assert_ne!(at(231), at(16));
+        let ramp = |i| rex_rune::color::luminance(at(i));
+        assert!(ramp(232) > ramp(255), "the ramp runs from the light background to the dark text");
+        assert_eq!(Colors::default().extended().palette.len(), 240, "Ghostty's own colors");
+        assert_eq!((full.background, full.foreground), (theme.background, theme.foreground));
     }
 
     #[test]

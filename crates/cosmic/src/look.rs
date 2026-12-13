@@ -254,13 +254,62 @@ impl ToolbarBehavior {
     pub const LABELS: [&'static str; 3] = ["Always show", "Show on hover", "Hidden"];
 }
 
-/// Interface settings for toolbar behavior, closing tabs, and Undo close.
+/// Which program icons are rendered in their brand color (matching rex-rune's `TabIconColor`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IconColor {
+    Always,
+    ActivePane,
+    ActiveTab,
+    #[default]
+    Never,
+}
+
+impl IconColor {
+    pub const ALL: [Self; 4] = [Self::Always, Self::ActivePane, Self::ActiveTab, Self::Never];
+    pub const LABELS: [&'static str; 4] = ["Always", "Active pane", "Active tab", "Never"];
+
+    /// Whether an icon should be colored (`on_screen` is the active tab/pane, `first` is the focused pane's icon).
+    pub fn colors(self, on_screen: bool, first: bool) -> bool {
+        match self {
+            Self::Always => true,
+            Self::ActivePane => on_screen && first,
+            Self::ActiveTab => on_screen,
+            Self::Never => false,
+        }
+    }
+}
+
+/// Interface settings for toolbar behavior, tab icons, closing tabs, and Undo close.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TabLook {
     pub last_tab: LastTab,
     pub undo_close: UndoClose,
     pub toolbar: ToolbarBehavior,
+    /// Maximum distinct program icons per tab (focused pane first).
+    pub icons: u8,
+    pub icon_color: IconColor,
+}
+
+impl TabLook {
+    pub const MAX_ICONS: u8 = 5;
+
+    pub fn normalize(mut self) -> Self {
+        self.icons = self.icons.min(Self::MAX_ICONS);
+        self
+    }
+}
+
+impl Default for TabLook {
+    fn default() -> Self {
+        Self {
+            last_tab: LastTab::default(),
+            undo_close: UndoClose::default(),
+            toolbar: ToolbarBehavior::default(),
+            icons: 1,
+            icon_color: IconColor::default(),
+        }
+    }
 }
 
 /// Variable font stroke weight (CSS scale: 400 regular, 700 bold).
@@ -298,6 +347,8 @@ pub struct TermLook {
     /// Only active when character spacing is 0.
     pub ligatures: bool,
     pub bold_italic: BoldItalic,
+    /// Keep OSC 11 backgrounds set by programs instead of blending them into the app surface.
+    pub keep_program_background: bool,
 }
 
 impl TermLook {

@@ -22,7 +22,7 @@ Rules kept from the current crate: no rex-rune type in the public API; all progr
 | G6 | Add-box: check, Tailscale list, SSH questions, shared host list | T11 | [core] |
 | G7 | Explicit create, close, undo, rename | T8, T10 | [core] |
 | G8 | Events for notifications; applet feed | T1 | [core] + [new] |
-| G9 | Local tab pinning (follow when idle) | H1 | [core?] / [patch] |
+| G9 | Local tab pinning | H1 | done in the core |
 
 ## G1. Size ownership (do this before more people-facing work)
 
@@ -298,11 +298,7 @@ impl Boxes { pub fn notices(&self) -> flume::Receiver<Notice>; }   // rate-limit
 
 ## G9. Local tab pinning
 
-Needed for "follow when idle, hold when typing" (`ux-spec.md` 6.3): render a tab that is not the server's active one, and learn which client changed the active tab.
-
-- [core?] `HostCommand::FetchView`, `PrefetchViews` and `background_views` suggest the core can hold layouts for more than the active view. Rendering a non-active window's panes is not confirmed.
-- [U] whether the server says who changed focus. Without it the notice reads "switched from another device".
-- Fallback needs nothing new: follow, and drop key presses for 400 ms after an unrequested switch.
+Done in the core. `HostModel` keeps this client's own tab per session (`local_tabs`, rex-rune `connection/active_tab.rs`): the server's active tab is only where a session starts, and only this client's requests change it afterwards, as in the macOS client. `HostModel::window_of` and `active_window_id` read it, and the session subtitle uses it. Who switched the server's tab is not needed any more.
 
 ## What does not need the backend
 

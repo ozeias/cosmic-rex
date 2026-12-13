@@ -39,8 +39,8 @@ pub use setup::{
 pub use tailnet::{TailnetMachine, tailnet};
 pub use theme::{Chrome, Colors, Library, Source as ThemeSource, Swatch, Theme, ghostty_choice, ground};
 pub use model::{
-    Agent, AgentState, Compatibility, PaneLink, PaneView, ProgramNotice, Progress, ServerView, Session, Size, Snapshot,
-    Tab, TabActivity, WaitingFor, plain,
+    Agent, AgentState, Compatibility, PaneLink, PaneView, Program, ProgramNotice, Progress, ServerView, Session, Size,
+    Snapshot, Tab, TabActivity, WaitingFor, plain,
 };
 
 /// Call once before anything else.

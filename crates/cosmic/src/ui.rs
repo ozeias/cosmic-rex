@@ -215,6 +215,7 @@ pub fn switcher<'a>(
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .push(widget::text::body(if entry.current { "✓" } else { "" }).width(Length::Fixed(16.0)))
+                .push(crate::icons::of(&session.program).tile(18.0))
                 .push(one_line(widget::text::body(session.label.as_str())).width(Length::Fill))
                 .push_maybe(entry.number.map(|n| faint(format!("Ctrl+Shift+{n}"))));
             let class = row_class(group.online && lit(&pick));
@@ -423,10 +424,15 @@ impl widget::menu::Action for TabCommand {
     }
 }
 
+/// Minimum tab width before the tab strip switches to horizontal scrolling.
+pub const NARROWEST_TAB: f32 = 96.0;
+
 pub struct TabItem<'a> {
     pub id: &'a str,
     pub label: &'a str,
     pub active: bool,
+    /// Program icons for this tab paired with whether each is rendered in color.
+    pub icons: Vec<(&'static crate::icons::Icon, bool)>,
     pub word: Option<(std::borrow::Cow<'static, str>, Tone)>,
     pub bar: Option<(Option<u8>, Tone)>,
 }
@@ -471,8 +477,13 @@ fn progress<'a>(bar: Option<(Option<u8>, Tone)>) -> Element<'a, Message> {
 /// plain, with a hairline between two that are both closed. Each tab has its own right-click menu
 /// and closes with a middle click or its ×, all asking first; none reaches the window menu behind.
 /// The × shows on the open tab and the one under the pointer; `new_tab` follows the last tab.
-pub fn tabs<'a>(tabs: Vec<TabItem<'a>>, hovered: Option<&str>, new_tab: Option<Message>) -> Element<'a, Message> {
+/// Tabs narrow proportionally to fit `room` down to [`NARROWEST_TAB`], then scroll horizontally.
+pub fn tabs<'a>(tabs: Vec<TabItem<'a>>, hovered: Option<&str>, new_tab: Option<Message>, room: f32) -> Element<'a, Message> {
     use widget::menu;
+    let natural = |tab: &TabItem| if tab.word.is_some() { 250.0 } else { 180.0 } + 23.0 * tab.icons.len().saturating_sub(1) as f32;
+    let room = room - if new_tab.is_some() { 48.0 } else { 0.0 } - 8.0;
+    let wanted: f32 = tabs.iter().map(natural).sum();
+    let squeeze = if wanted > room { (room / wanted).max(0.0) } else { 1.0 };
     let mut strip = widget::row::with_capacity(tabs.len() * 2).align_y(Alignment::Center);
     for (i, tab) in tabs.iter().enumerate() {
         let quiet_pair = i > 0 && !tab.active && !tabs[i - 1].active;
@@ -487,10 +498,11 @@ pub fn tabs<'a>(tabs: Vec<TabItem<'a>>, hovered: Option<&str>, new_tab: Option<M
         } else {
             widget::space::horizontal().into()
         };
-        let face = widget::row::with_capacity(4)
+        let glyphs = tab.icons.iter().map(|(icon, colored)| icon.glyph(15.0, *colored, tab.active));
+        let face = widget::row::with_capacity(tab.icons.len() + 3)
             .spacing(8)
             .align_y(Alignment::Center)
-            .push(tab_icon(tab.active))
+            .extend(glyphs)
             .push(
                 one_line(widget::text::body(tab.label))
                     .width(Length::Fill)
@@ -502,7 +514,7 @@ pub fn tabs<'a>(tabs: Vec<TabItem<'a>>, hovered: Option<&str>, new_tab: Option<M
             .push(widget::container(close).center_x(Length::Fixed(20.0)));
         let button = widget::button::custom(widget::column![face, progress(tab.bar)].spacing(0))
             .padding([5, 4, 3, 6])
-            .width(Length::Fixed(if tab.word.is_some() { 250.0 } else { 180.0 }))
+            .width(Length::Fixed((natural(tab) * squeeze).max(NARROWEST_TAB).floor()))
             .class(tab_class(tab.active))
             .on_press(Message::Tab(tab.id.to_owned()));
         let items = menu::items(
@@ -532,6 +544,14 @@ pub fn tabs<'a>(tabs: Vec<TabItem<'a>>, hovered: Option<&str>, new_tab: Option<M
                 .on_press(on_press),
         );
     }
+    let overflows = tabs.len() as f32 * NARROWEST_TAB > room;
+    let strip: Element<'a, Message> = if overflows {
+        use cosmic::iced::widget::scrollable::{Direction, Scrollbar};
+        let bar = Scrollbar::new().width(2).scroller_width(2);
+        widget::scrollable(strip).direction(Direction::Horizontal(bar)).width(Length::Fixed(room.max(NARROWEST_TAB))).into()
+    } else {
+        strip.into()
+    };
     widget::container(strip)
         .padding(3)
         .class(theme::Container::custom(|t: &Theme| {
@@ -540,24 +560,6 @@ pub fn tabs<'a>(tabs: Vec<TabItem<'a>>, hovered: Option<&str>, new_tab: Option<M
             widget::container::Style {
                 background: Some(Background::Color(Color { a: 0.05, ..on })),
                 border: Border { radius: c.radius_xl().into(), ..Default::default() },
-                ..Default::default()
-            }
-        }))
-        .into()
-}
-
-/// A small terminal tile: which program a tab holds is not known here, so every tab is a terminal.
-fn tab_icon<'a>(active: bool) -> Element<'a, Message> {
-    widget::container(widget::text::caption(">_").size(10))
-        .center_x(Length::Fixed(24.0))
-        .center_y(Length::Fixed(20.0))
-        .class(theme::Container::custom(move |t: &Theme| {
-            let c = t.cosmic();
-            let on: Color = c.on_bg_color().into();
-            widget::container::Style {
-                text_color: Some(Color { a: if active { 0.95 } else { 0.7 }, ..on }),
-                background: Some(Background::Color(Color { a: 0.1, ..on })),
-                border: Border { radius: c.radius_xs().into(), ..Default::default() },
                 ..Default::default()
             }
         }))
@@ -753,10 +755,11 @@ pub fn sidebar<'a>(rows: Vec<BoxRow<'a>>, current: Option<&str>) -> Element<'a, 
             let lines = widget::column::with_capacity(2)
                 .push(name)
                 .push(one_line(faint(says)).width(Length::Fill));
-            let line = widget::row::with_capacity(2)
+            let line = widget::row::with_capacity(3)
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .push(status(s.state))
+                .push(crate::icons::of(&s.program).tile(18.0))
                 .push(lines.width(Length::Fill));
             // Sessions of an unreachable box are what was last seen, and can't be opened or changed.
             let button = widget::button::custom(line.padding([2, 2, 2, 6]))
@@ -830,10 +833,11 @@ pub fn inbox<'a>(items: Vec<(&'a BoxConfig, &'a Snapshot, &'a Agent)>) -> Elemen
         shown = true;
         list = list.push(widget::text::caption_heading(title));
         for (config, now, a) in group {
-            let head = widget::row::with_capacity(3)
+            let head = widget::row::with_capacity(4)
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .push(status(a.state))
+                .push(crate::icons::of(&a.program).glyph(15.0, false, false))
                 .push(widget::text::heading(word(a)).width(Length::Fill))
                 .push(muted(if now.connected { edge(a) } else { "Last seen".to_owned() }));
             let place = widget::row::with_capacity(2)

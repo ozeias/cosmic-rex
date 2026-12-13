@@ -4,8 +4,8 @@
 //! thread, whose bounded channel pushes back on a flooding program rather than buffering it, and
 //! a writer thread, so a program that stops reading stalls only its own pane.
 use crate::{
-    AgentState, Frame, Key, KeyAction, Mouse, PaneLink, PaneView, Pointer, Select, Session, Side, Size, Snapshot,
-    Split, Tab, Wake, Yank,
+    AgentState, Frame, Key, KeyAction, Mouse, PaneLink, PaneView, Pointer, Program, Select, Session, Side, Size,
+    Snapshot, Split, Tab, Wake, Yank,
     host::{next_revision, selection_step},
     plain,
 };
@@ -412,13 +412,14 @@ impl Local {
                     label: s.label.clone(),
                     state: AgentState::Idle,
                     about: s.windows.get(s.active).map(|w| st.title(&w.focused)).unwrap_or_default(),
+                    program: Program::default(),
                 })
                 .collect(),
             session: current.map(|s| s.id.clone()),
             tabs: current
                 .into_iter()
                 .flat_map(|s| &s.windows)
-                .map(|w| Tab { id: w.id.clone(), label: tab_label(w) })
+                .map(|w| Tab { id: w.id.clone(), label: tab_label(w), programs: Vec::new() })
                 .collect(),
             // Local sessions close automatically with their last tab.
             no_tabs: false,
@@ -443,6 +444,7 @@ impl Local {
                         frame,
                         block,
                         copy_ended,
+                        program: Program::default(),
                     }
                 })
                 .collect(),

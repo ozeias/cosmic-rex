@@ -1,6 +1,6 @@
 pkgname=cosmic-rex-git
 _appid=io.github.ShaneBreazeale.cosmic_rex
-pkgver=0.1.0.r31.g096caa1.dev
+pkgver=0.1.0.r32.g3f51041.dev
 pkgrel=1
 pkgdesc='Unofficial Rex client for COSMIC: terminals and an inbox for agents on your Rex servers'
 arch=(x86_64 aarch64)
@@ -92,4 +92,5 @@ package() {
   install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname/"
   install -Dm644 docs/licenses/rex-rune.txt "$pkgdir/usr/share/licenses/$pkgname/LICENSE-rex-rune.txt"
   install -Dm644 docs/licenses/nerd-fonts.txt "$pkgdir/usr/share/licenses/$pkgname/LICENSE-nerd-fonts.txt"
+  install -Dm644 docs/licenses/simple-icons.txt "$pkgdir/usr/share/licenses/$pkgname/LICENSE-simple-icons.txt"
 }

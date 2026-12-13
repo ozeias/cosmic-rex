@@ -51,7 +51,7 @@ const BLACK: u32 = 0x000000;
 const WHITE: u32 = 0xffffff;
 
 /// Relative luminance of 0xRRGGBB, from 0 (black) to 1 (white).
-fn luminance(rgb: u32) -> f32 {
+pub fn luminance(rgb: u32) -> f32 {
     let channel = |shift: u32| {
         let c = ((rgb >> shift) & 0xff) as f32 / 255.0;
         if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }

@@ -113,18 +113,20 @@ pub struct Look {
 }
 
 impl Look {
-    /// Resolve a theme choice (`declared_before` controls whether `Choice::Server` sends a reset).
-    pub fn of(choice: Choice, system: &cosmic_theme::Theme, declared_before: bool) -> Self {
+    /// Resolve a theme choice (`declared_before` controls whether `Choice::Server` sends a reset,
+    /// `extended` generates palette indices 16-255 for COSMIC and named themes).
+    pub fn of(choice: Choice, system: &cosmic_theme::Theme, declared_before: bool, extended: bool) -> Self {
+        let full = |colors: Colors| if extended { colors.extended() } else { colors };
         let rex = || Colors::default();
         let (theme, colors, declared) = match choice {
             Choice::Server => (None, rex(), declared_before.then(rex)),
             Choice::Rex => (None, rex(), Some(rex())),
             Choice::Cosmic => {
-                let colors = cosmic_colors(system);
+                let colors = full(cosmic_colors(system));
                 (None, colors.clone(), Some(colors))
             }
             Choice::Named(theme) => {
-                let colors = theme.colors.clone();
+                let colors = full(theme.colors.clone());
                 (Some(theme), colors.clone(), Some(colors))
             }
         };
@@ -161,14 +163,16 @@ pub struct Themes {
     pub defaults: Option<[Defaults; 2]>,
     /// Whether this app has ever declared terminal colors to a Rex server.
     pub declared: bool,
+    /// "Use extended theme palette" per appearance (`[light, dark]`).
+    pub extended: [bool; 2],
     pub query: String,
     pub notice: Option<String>,
     pub ghostty: Vec<String>,
 }
 
 impl Themes {
-    pub fn new(pair: Pair, system: Arc<cosmic_theme::Theme>, declared: bool) -> Self {
-        let look = Look::of(Choice::Server, &system, declared);
+    pub fn new(pair: Pair, system: Arc<cosmic_theme::Theme>, declared: bool, extended: [bool; 2]) -> Self {
+        let look = Look::of(Choice::Server, &system, declared, false);
         let mut themes = Self {
             pair,
             look,
@@ -177,6 +181,7 @@ impl Themes {
             all: None,
             defaults: None,
             declared,
+            extended,
             query: String::new(),
             notice: None,
             ghostty: Vec::new(),
@@ -198,7 +203,8 @@ impl Themes {
             id => self.find(id).map_or_else(|| Library::from_env().load(id), Ok).map(Choice::Named),
         };
         self.problem = choice.as_ref().err().cloned();
-        self.look = Look::of(choice.unwrap_or(Choice::Server), &self.system, self.declared);
+        let extended = self.extended[usize::from(self.dark())];
+        self.look = Look::of(choice.unwrap_or(Choice::Server), &self.system, self.declared, extended);
     }
 
     pub fn find(&self, id: &str) -> Option<Theme> {
@@ -228,10 +234,10 @@ mod tests {
     #[test]
     fn follow_server_declares_nothing_until_colours_were_declared_then_resets() {
         let dark = cosmic_theme::Theme::dark_default();
-        let fresh = Look::of(Choice::Server, &dark, false);
+        let fresh = Look::of(Choice::Server, &dark, false, false);
         assert!(fresh.theme.is_none() && fresh.declared.is_none(), "nothing, as the official client");
-        assert_eq!(Look::of(Choice::Server, &dark, true).declared, Some(Colors::default()), "Rex's own colours");
-        assert_eq!(Look::of(Choice::Rex, &dark, false).declared, Some(Colors::default()), "always reset");
+        assert_eq!(Look::of(Choice::Server, &dark, true, false).declared, Some(Colors::default()), "Rex's own colours");
+        assert_eq!(Look::of(Choice::Rex, &dark, false, false).declared, Some(Colors::default()), "always reset");
         assert_eq!(fresh.surface, card(&dark), "panes sit on the desktop's card");
         assert_eq!(fresh.marks(), Marks { surface: Some(card(&dark)), ..Marks::default() }, "the app's own selection and cursor");
         assert_eq!(Pair::default().get(true), SERVER);
@@ -250,7 +256,7 @@ mod tests {
         assert_eq!((light.background, light.dark), (Some(card(&light_theme)), Some(false)));
         assert_eq!((&light.foreground, &light.palette), (&merino.foreground, &merino.palette));
         assert_eq!(light.palette.len(), 16, "every terminal colour, not the server's");
-        let look = Look::of(Choice::Cosmic, &dark, false);
+        let look = Look::of(Choice::Cosmic, &dark, false, false);
         assert_eq!(look.declared.as_ref(), Some(&look.colors));
     }
 
@@ -267,8 +273,14 @@ mod tests {
     fn a_theme_recolours_the_app_with_its_own_palette() {
         let system = cosmic_theme::Theme::dark_default();
         let rose = rex_backend::Library::from_env().load("rex/rose-pine").unwrap();
-        let look = Look::of(Choice::Named(rose.clone()), &system, false);
+        let look = Look::of(Choice::Named(rose.clone()), &system, false, false);
         assert_eq!((&look.colors, look.declared.as_ref()), (&rose.colors, Some(&rose.colors)));
+        let full = Look::of(Choice::Named(rose.clone()), &system, false, true);
+        assert_eq!((&full.colors, full.declared.as_ref()), (&rose.colors.extended(), Some(&rose.colors.extended())));
+        assert_eq!(full.colors.palette.len(), rose.colors.palette.len() + 240, "16-255 sent and painted too");
+        for choice in [Choice::Server, Choice::Rex] {
+            assert_eq!(Look::of(choice, &system, true, true).declared, Some(Colors::default()), "the server's own palette");
+        }
         assert_eq!(Some(look.surface), rose.colors.background);
         let app = look.app_theme(&system);
         let t = app.cosmic();
@@ -279,7 +291,7 @@ mod tests {
         let marks = look.marks();
         assert_eq!((marks.selection, marks.cursor_text), (rose.colors.selection_background, rose.colors.cursor_text));
         let light = rex_backend::Library::from_env().load("rex/merino-light").unwrap();
-        assert!(!Look::of(Choice::Named(light), &system, false).app_theme(&system).cosmic().is_dark);
+        assert!(!Look::of(Choice::Named(light), &system, false, false).app_theme(&system).cosmic().is_dark);
     }
 
     #[test]

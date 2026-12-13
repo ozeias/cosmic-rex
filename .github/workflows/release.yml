@@ -37,6 +37,7 @@ jobs:
           cp target/release/cosmic-rex LICENSE README.md "dist/$name/"
           cp docs/licenses/rex-rune.txt "dist/$name/LICENSE-rex-rune.txt"
           cp docs/licenses/nerd-fonts.txt "dist/$name/LICENSE-nerd-fonts.txt"
+          cp docs/licenses/simple-icons.txt "dist/$name/LICENSE-simple-icons.txt"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
       - name: Debian package

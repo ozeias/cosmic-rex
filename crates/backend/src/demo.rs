@@ -301,6 +301,7 @@ impl Demo {
                 zoomed: false,
                 state: s.look.state,
                 copy_ended: s.copy.ended_epoch(),
+                program: crate::Program { name: s.look.title.split(' ').next().map(str::to_owned), ..Default::default() },
             })
             .collect()
     }
@@ -321,7 +322,8 @@ impl Demo {
 
 /// Invented boxes, sessions and agents.
 pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
-    use crate::{Agent, AgentState as S, BoxConfig, Progress, Session, Snapshot, Tab, TabActivity, WaitingFor};
+    use crate::{Agent, AgentState as S, BoxConfig, Program, Progress, Session, Snapshot, Tab, TabActivity, WaitingFor};
+    let program = |name: &str| Program { name: Some(name.into()), ..Program::default() };
     let config = |n: u8, label: &str, monogram: &str| BoxConfig {
         id: format!("box-{n}"),
         label: label.into(),
@@ -332,11 +334,12 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
         shell: None,
         folder: None,
     };
-    let session = |id: &str, state| Session {
+    let session = |id: &str, state, runs: &str| Session {
         id: id.into(),
         label: id.into(),
         state,
         about: "zsh ~/src".into(),
+        program: program(runs),
     };
     let agent = |session: &str, tab: &str, state, waiting_for, app: &str, message: &str| Agent {
         session: session.into(),
@@ -351,8 +354,9 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
             .checked_sub(Duration::from_secs(60 * (2 + message.len() as u64 % 9))),
         progress: (state == S::Working).then_some(35),
         live: true,
+        program: program(app),
     };
-    let tab = |id: &str| Tab { id: id.into(), label: id.into() };
+    let tab = |id: &str, runs: &[&str]| Tab { id: id.into(), label: id.into(), programs: runs.iter().map(|r| program(r)).collect() };
     let activity = |window: &str, state, progress| TabActivity {
         session: "api-refactor".into(),
         window: window.into(),
@@ -368,12 +372,12 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
     let studio = Snapshot {
         connected: true,
         sessions: vec![
-            session("api-refactor", S::Blocked),
-            session("billing-migration", S::Working),
-            session("docs-site", S::Idle),
+            session("api-refactor", S::Blocked, "claude-code"),
+            session("billing-migration", S::Working, "codex"),
+            session("docs-site", S::Idle, "node"),
         ],
         session: Some("api-refactor".into()),
-        tabs: vec![tab("tests"), tab("server"), tab("shell")],
+        tabs: vec![tab("tests", &["claude-code", "cargo"]), tab("server", &["python", "redis-cli"]), tab("shell", &["zsh"])],
         tab: Some("tests".into()),
         tab_panes: 2,
         agents: vec![
@@ -396,7 +400,7 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
     };
     let forge = Snapshot {
         connected: true,
-        sessions: vec![session("infra", S::Blocked), session("nightly-evals", S::Done)],
+        sessions: vec![session("infra", S::Blocked, "terraform"), session("nightly-evals", S::Done, "uv")],
         session: Some("infra".into()),
         agents: vec![
             agent("infra", "plan", S::Blocked, Some(WaitingFor::Question), "codex", "Two modules define the same bucket. Which one should own it?"),
@@ -407,14 +411,14 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
     };
     let attic = Snapshot {
         status: "Connection refused".into(),
-        sessions: vec![session("backups", S::Idle)],
+        sessions: vec![session("backups", S::Idle, "rclone")],
         ..Default::default()
     };
     // The app's own shells: no server, no agents.
     let here = BoxConfig { endpoint: crate::LOCAL.into(), ..config(4, "Shells in this app", "SH") };
     let local = Snapshot {
         connected: true,
-        sessions: vec![Session { about: "htop".into(), ..session("Shell", S::Idle) }],
+        sessions: vec![Session { about: "htop".into(), ..session("Shell", S::Idle, "htop") }],
         ..Default::default()
     };
     (

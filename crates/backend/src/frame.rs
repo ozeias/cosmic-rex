@@ -91,6 +91,10 @@ impl Frame {
     pub fn bg(&self) -> u32 {
         self.0.bg
     }
+    /// Whether `bg` was set by a program (OSC 11) rather than the theme.
+    pub fn bg_from_program(&self) -> bool {
+        self.0.bg_from_program
+    }
     pub fn row_count(&self) -> usize {
         self.0.cells.len()
     }

@@ -46,4 +46,5 @@ assets = [
     ["../../README.md", "usr/share/doc/cosmic-rex/", "644"],
     ["../../docs/licenses/rex-rune.txt", "usr/share/doc/cosmic-rex/LICENSE-rex-rune.txt", "644"],
     ["../../docs/licenses/nerd-fonts.txt", "usr/share/doc/cosmic-rex/LICENSE-nerd-fonts.txt", "644"],
+    ["../../docs/licenses/simple-icons.txt", "usr/share/doc/cosmic-rex/LICENSE-simple-icons.txt", "644"],
 ]

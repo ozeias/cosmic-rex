@@ -5,8 +5,8 @@ use crate::{
     contrast::Contrast,
     grid,
     look::{
-        BoldItalic, Blink, CursorStyle, Fill, FontStyle, Headers, LINE_HEIGHT, LastTab, PaneLook, SelectionColor, SpacingUnit,
-        TabLook, TermLook, ToolbarBehavior, UndoClose, Weight,
+        BoldItalic, Blink, CursorStyle, Fill, FontStyle, Headers, IconColor, LINE_HEIGHT, LastTab, PaneLook, SelectionColor,
+        SpacingUnit, TabLook, TermLook, ToolbarBehavior, UndoClose, Weight,
     },
     themes::{self, Themes},
     ui::{self, Toolbar, ViewCommand},
@@ -199,13 +199,22 @@ pub fn terminal(p: TerminalPage<'_>) -> Element<'_, Message> {
             Message::TermLook(TermLook { blink, ..t })
         })));
     let contrast = Contrast::ALL.iter().position(|c| *c == p.contrast);
-    let colors = settings::section().title("Colors").add(
-        settings::item::builder("Improve text contrast")
-            .description("Text too close to its background's colour moves toward black or white until it reaches this ratio.")
-            .control(widget::dropdown(&Contrast::LABELS[..], contrast, |i| {
-                Message::View(ViewCommand::Contrast(Contrast::ALL[i]))
-            })),
-    );
+    let colors = settings::section()
+        .title("Colors")
+        .add(
+            settings::item::builder("Improve text contrast")
+                .description("Text too close to its background's color moves toward black or white until it reaches this ratio.")
+                .control(widget::dropdown(&Contrast::LABELS[..], contrast, |i| {
+                    Message::View(ViewCommand::Contrast(Contrast::ALL[i]))
+                })),
+        )
+        .add(
+            settings::item::builder("Keep program backgrounds")
+                .description("Draw a background color set by a program (OSC 11) instead of blending it into the theme surface.")
+                .toggler(t.keep_program_background, move |keep_program_background| {
+                    Message::TermLook(TermLook { keep_program_background, ..t })
+                }),
+        );
     let selection = settings::section()
         .title("Selection")
         .add(
@@ -257,6 +266,26 @@ pub fn interface<'a>(toolbar: Toolbar, vim: bool, p: PaneLook, tabs: TabLook) ->
                 })
                 .control(choice(&ToolbarBehavior::LABELS, &ToolbarBehavior::ALL, tabs.toolbar, move |toolbar| {
                     Message::TabLook(TabLook { toolbar, ..tabs })
+                })),
+        );
+    let icons = settings::section()
+        .title("Tab icons")
+        .add(
+            settings::item::builder("Show tab icons")
+                .description("Up to 5 distinct programs, focused pane first.")
+                .control(widget::spin_button(tabs.icons.to_string(), tabs.icons, 1, 0, TabLook::MAX_ICONS, move |icons| {
+                    Message::TabLook(TabLook { icons, ..tabs })
+                })),
+        )
+        .add(
+            settings::item::builder("Use color for tab icons")
+                .description(if tabs.icons == 0 {
+                    "No icons are shown while Show tab icons is 0."
+                } else {
+                    "Active pane colors only the first icon in the active tab."
+                })
+                .control(choice(&IconColor::LABELS, &IconColor::ALL, tabs.icon_color, move |icon_color| {
+                    Message::TabLook(TabLook { icon_color, ..tabs })
                 })),
         );
     let closing = settings::section()
@@ -337,7 +366,7 @@ pub fn interface<'a>(toolbar: Toolbar, vim: bool, p: PaneLook, tabs: TabLook) ->
             .description("Focuses a pane when the pointer enters it.")
             .toggler(p.follow_mouse, move |follow_mouse| Message::Panes(PaneLook { follow_mouse, ..p })),
     );
-    page(vec![toolbar.into(), closing.into(), panes.into(), active.into(), inactive.into(), focus.into(), keyboard.into()])
+    page(vec![toolbar.into(), icons.into(), closing.into(), panes.into(), active.into(), inactive.into(), focus.into(), keyboard.into()])
 }
 
 /// Themes settings page with light/dark card rows, file import, and Ghostty theme search.
@@ -372,7 +401,11 @@ fn mode<'a>(t: &'a Themes, all: &'a [Theme], dark: bool) -> Element<'a, Message>
     if active && let Some(problem) = &t.problem {
         body = body.push(widget::text::body(format!("Could not load your selected theme, using Follow server instead: {problem}")));
     }
-    let custom = mine(ThemeSource::Imported);
+    let removable = |th: &'a Theme| {
+        let remove = widget::button::text("Remove…").on_press(Message::AskRemoveTheme(th.id.clone()));
+        widget::column::with_capacity(2).align_x(Alignment::Center).push(card(th)).push(remove).into()
+    };
+    let custom: Vec<_> = all.iter().filter(|th| th.source == ThemeSource::Imported && th.chrome.dark == dark).map(removable).collect();
     if !custom.is_empty() {
         body = body.push(group("Custom", custom));
     }
@@ -392,7 +425,10 @@ fn mode<'a>(t: &'a Themes, all: &'a [Theme], dark: bool) -> Element<'a, Message>
     }));
     let built_in = mine(ThemeSource::Rex);
     body = body.push(if built_in.is_empty() { words("Reading themes…") } else { group("Built-in", built_in) });
-    settings::section().title(if active { format!("{name} (active)") } else { name.to_owned() }).add(body).into()
+    let extended = settings::item::builder("Use extended theme palette")
+        .description("Colors 16 to 255 follow the theme's own colors. Follow server and Rex default colors keep the server's.")
+        .toggler(t.extended[usize::from(dark)], move |on| Message::ExtendedPalette(dark, on));
+    settings::section().title(if active { format!("{name} (active)") } else { name.to_owned() }).add(body).add(extended).into()
 }
 
 fn ghostty_themes<'a>(t: &'a Themes, found: &[&'a Theme]) -> Element<'a, Message> {

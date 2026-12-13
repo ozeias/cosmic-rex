@@ -47,6 +47,29 @@ pub struct Agent {
     /// Reported while this client was connected; otherwise read back on connecting, and
     /// possibly older than it looks.
     pub live: bool,
+    pub program: Program,
+}
+
+/// Running program metadata for icon matching: deciding status report app or foreground process,
+/// plus executable and script path (untrusted plain text).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Program {
+    pub name: Option<String>,
+    pub executable: Option<String>,
+    pub script: Option<String>,
+}
+
+impl Program {
+    /// Read a pane's program metadata (matching rex-rune's `PaneProgram::of`).
+    fn of(m: &HostModel, block: &str) -> Self {
+        let named = m.activity.get(block).and_then(|records| deciding(records.values())).and_then(|r| r.app.as_deref());
+        let name = named.or_else(|| m.programs.get(block).map(String::as_str));
+        Self {
+            name: name.map(|n| plain(n, 64)),
+            executable: m.executables.get(block).map(|e| plain(e, 256)),
+            script: m.scripts.get(block).map(|s| plain(s, 256)),
+        }
+    }
 }
 
 impl Agent {
@@ -67,12 +90,16 @@ pub struct Session {
     pub state: AgentState,
     /// What its focused pane is running, when no program has reported a status. Plain text.
     pub about: String,
+    /// Program running in the focused pane of this client's active tab for this session.
+    pub program: Program,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tab {
     pub id: String,
     pub label: String,
+    /// Programs running in this tab's panes, focused pane first.
+    pub programs: Vec<Program>,
 }
 
 /// Sanitized program notification (OSC 9 or 777) resolved to its tab.
@@ -153,6 +180,7 @@ pub struct PaneView {
     pub zoomed: bool,
     /// Highest copy-mode epoch ended by the backend (for example on screen switch or reconnect).
     pub copy_ended: u64,
+    pub program: Program,
 }
 
 impl PaneLink {
@@ -317,16 +345,21 @@ impl Snapshot {
         let sessions = m
             .sessions
             .iter()
-            .map(|s| Session {
-                id: s.session_id.clone(),
-                label: plain(&s.label, 60),
-                state: agents
-                    .iter()
-                    .filter(|a| a.session == s.session_id)
-                    .map(|a| a.state)
-                    .max()
-                    .unwrap_or_default(),
-                about: about(m, &s.session_id),
+            .map(|s| {
+                // Use this client's active tab for the session so another device's switch does not move it.
+                let focused = m.window_of(&s.session_id).and_then(focused_block);
+                Session {
+                    id: s.session_id.clone(),
+                    label: plain(&s.label, 60),
+                    state: agents
+                        .iter()
+                        .filter(|a| a.session == s.session_id)
+                        .map(|a| a.state)
+                        .max()
+                        .unwrap_or_default(),
+                    about: focused.map_or_else(String::new, |b| pane_title(m, b)),
+                    program: focused.and_then(|b| b.block_id.as_deref()).map_or_else(Program::default, |b| Program::of(m, b)),
+                }
             })
             .collect();
         let window = m.window();
@@ -345,7 +378,7 @@ impl Snapshot {
                 .into_iter()
                 .flat_map(|v| &v.windows)
                 .filter_map(|w| {
-                    Some(Tab { id: w.window_id.clone()?, label: tab_label(m, w) })
+                    Some(Tab { id: w.window_id.clone()?, label: tab_label(m, w), programs: programs(m, w) })
                 })
                 .collect(),
             no_tabs: m.view().is_some_and(|v| v.windows.is_empty()),
@@ -380,6 +413,7 @@ impl Snapshot {
                         link,
                         guess: String::new(),
                         zoomed: window.is_some_and(|w| layout::is_zoomed(w, &p.block)),
+                        program: Program::of(m, &p.block),
                         block: p.block,
                         rect: p.rect,
                         frame,
@@ -498,14 +532,11 @@ fn creator<'a>(window: Option<&'a rexrs::api::session::Window>, block: &str) -> 
         .as_deref()
 }
 
-fn about(m: &HostModel, session: &str) -> String {
-    let Some(view) = m.views.get(session) else { return String::new() };
-    let window = view
-        .windows
-        .iter()
-        .find(|w| w.window_id == view.active_window_id)
-        .or(view.windows.first());
-    window.and_then(focused_block).map_or_else(String::new, |b| pane_title(m, b))
+/// Collect a tab's pane programs, focused pane first (matching rex-rune's `tab_programs`).
+fn programs(m: &HostModel, w: &rexrs::api::session::Window) -> Vec<Program> {
+    let focused = focused_block(w).and_then(|b| b.block_id.as_deref());
+    let rest = w.layers.iter().flat_map(|l| &l.blocks).filter_map(|b| b.block_id.as_deref()).filter(|b| Some(*b) != focused);
+    focused.into_iter().chain(rest).map(|b| Program::of(m, b)).collect()
 }
 
 /// Display name for a pane: its terminal title while the server label is still the default
@@ -603,7 +634,9 @@ fn agents(m: &HostModel) -> Vec<Agent> {
                 let Some(r) = m.activity.get(block).and_then(|records| deciding(records.values())) else {
                     continue;
                 };
-                all.push(agent(r, session, window, block, &label, &tab_label(m, w)));
+                let mut agent = agent(r, session, window, block, &label, &tab_label(m, w));
+                agent.program = Program::of(m, block);
+                all.push(agent);
             }
         }
     }
@@ -631,6 +664,7 @@ fn agent(
         since: r.age.and_then(|a| a.observed.checked_sub(a.initial)),
         progress: r.progress,
         live: r.live,
+        program: Program::default(),
     }
 }
 
@@ -661,6 +695,55 @@ fn hidden(c: char) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_sessions_subtitle_follows_this_clients_tab_not_another_devices() {
+        let tab = |id: &str, block: &str| {
+            json!({"window_id": id, "focused_block_id": block, "layers": [{"layer_id": "l", "kind": "tiled",
+                "bounds": [0.0, 0.0, 1.0, 1.0], "layout": {"rect": [0.0, 0.0, 1.0, 1.0], "block_id": block},
+                "blocks": [{"block_id": block, "label": block}]}]})
+        };
+        let view = json!({"revision": 1, "session_id": "s", "label": "s", "active_window_id": "window:theirs",
+            "windows": [tab("window:ours", "block:ours"), tab("window:theirs", "block:theirs")]});
+        let mut m = HostModel {
+            sessions: vec![serde_json::from_value(json!({"session_id": "s", "label": "s"})).unwrap()],
+            ..Default::default()
+        };
+        m.views.insert("s".into(), serde_json::from_value(view).unwrap());
+        m.programs.insert("block:ours".into(), "nvim".into());
+        m.programs.insert("block:theirs".into(), "htop".into());
+        let session = |m: &HostModel| Snapshot::new(m).sessions.remove(0);
+        let theirs = session(&m);
+        assert_eq!(theirs.about, "block:theirs", "the server's tab until this client has its own");
+        assert_eq!(theirs.program.name.as_deref(), Some("htop"));
+        let ours = rex_rune::connection::LocalTab { window_id: "window:ours".into(), index: 0, choice_seq: 1 };
+        m.local_tabs.insert("s".into(), ours);
+        let ours = session(&m);
+        assert_eq!((ours.about.as_str(), ours.program.name.as_deref()), ("block:ours", Some("nvim")));
+    }
+
+    #[test]
+    fn a_panes_program_is_its_report_else_its_process_and_a_tab_lists_its_focused_pane_first() {
+        let mut m = model();
+        m.programs.insert("block:1".into(), "zsh".into());
+        m.programs.insert("block:2".into(), "node".into());
+        m.executables.insert("block:2".into(), "/usr/bin/node".into());
+        m.scripts.insert("block:2".into(), "/opt/pi-coding-agent/dist/cli.js".into());
+        let s = Snapshot::new(&m);
+        let names = |programs: &[Program]| programs.iter().map(|p| p.name.clone().unwrap_or_default()).collect::<Vec<_>>();
+        assert_eq!(names(&s.tabs[0].programs), ["claude-code", "cargo"], "reports first, the focused pane first");
+        let focused = s.panes.iter().find(|p| p.focused).unwrap();
+        assert_eq!(focused.program.executable.as_deref(), Some("/usr/bin/node"));
+        assert_eq!(focused.program.script.as_deref(), Some("/opt/pi-coding-agent/dist/cli.js"));
+        assert_eq!(s.sessions[0].program, focused.program, "a session shows its tab's focused pane");
+        assert_eq!(s.sessions[1].program, Program::default(), "a session whose layout is unknown");
+        let blocked = s.agents.iter().find(|a| a.block == "block:2").unwrap();
+        assert_eq!(blocked.program.name.as_deref(), Some("claude-code"), "its own report");
+        m.activity.clear();
+        assert_eq!(names(&Snapshot::new(&m).tabs[0].programs), ["node", "zsh"], "else the foreground process");
+        m.programs.insert("block:2".into(), "\u{1b}]0;x\u{7}vim".into());
+        assert_eq!(Snapshot::new(&m).tabs[0].programs[0].name.as_deref(), Some("]0;xvim"), "plain text only");
+    }
 
     #[test]
     fn server_times_are_read_as_rfc_3339_and_nothing_else() {

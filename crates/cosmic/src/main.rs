@@ -6,6 +6,7 @@ mod contrast;
 mod copy;
 mod find;
 mod grid;
+mod icons;
 mod keys;
 mod look;
 mod nav;
@@ -68,6 +69,15 @@ const THEME_LIGHT_KEY: &str = "theme_light";
 const THEME_DARK_KEY: &str = "theme_dark";
 /// Persisted once terminal colors have been declared to a Rex server.
 const THEME_DECLARED_KEY: &str = "theme_declared";
+const EXTENDED_LIGHT_KEY: &str = "extended_palette_light";
+const EXTENDED_DARK_KEY: &str = "extended_palette_dark";
+/// Minimum window dimensions (matching the official client).
+const MIN_WIDTH: f32 = 640.0;
+const MIN_HEIGHT: f32 = 480.0;
+/// Window width threshold where the drawer sits beside panes instead of overlaying them.
+const DRAWER_BESIDE: f32 = 1100.0;
+/// Window width threshold below which the inbox chip displays only its count.
+const CHIP_WORDS: f32 = 1000.0;
 const PANES_KEY: &str = "pane_look";
 const TERM_KEY: &str = "terminal_look";
 const TABS_KEY: &str = "tab_look";
@@ -175,6 +185,18 @@ struct Args {
     /// With --bench: save this window (only) as a PPM image before exiting
     #[arg(long, requires = "bench")]
     screenshot: Option<std::path::PathBuf>,
+    /// With --demo: initial window size in layout pixels (e.g. 640x480)
+    #[arg(long, requires = "demo", value_parser = window_size)]
+    size: Option<(f32, f32)>,
+}
+
+fn window_size(text: &str) -> Result<(f32, f32), String> {
+    let (w, h) = text.split_once('x').ok_or("expected WIDTHxHEIGHT, such as 640x480")?;
+    let side = |v: &str, least: u16| match v.trim().parse::<u16>() {
+        Ok(n) if (least..=8192).contains(&n) => Ok(f32::from(n)),
+        _ => Err(format!("{v} is not between {least} and 8192")),
+    };
+    Ok((side(w, MIN_WIDTH as u16)?, side(h, MIN_HEIGHT as u16)?))
 }
 
 /// Open the desktop file chooser for a Ghostty theme file (returns `None` if cancelled).
@@ -203,7 +225,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     rex_backend::init();
     rex_backend::set_local_echo(!args.no_local_echo);
-    let settings = Settings::default().size(Size::new(1280.0, 800.0));
+    let limits = cosmic::iced::Limits::NONE.min_width(MIN_WIDTH).min_height(MIN_HEIGHT);
+    let (width, height) = args.size.unwrap_or((1280.0, 800.0));
+    let settings = Settings::default().size(Size::new(width, height)).size_limits(limits);
     cosmic::app::run::<App>(settings, args)?;
     // Let host workers close their control connections, so the server drops this client at once.
     rex_backend::shutdown(Duration::from_secs(2));
@@ -267,6 +291,9 @@ enum Message {
     ImportTheme,
     ThemeFile(Result<Option<std::path::PathBuf>, String>),
     ImportGhostty(String),
+    ExtendedPalette(bool, bool),
+    AskRemoveTheme(String),
+    RemoveTheme(String),
     /// Finish leaving copy mode after the copy animation completes.
     CopyEnd(FindKey, u64),
     Notifications(activity::Settings),
@@ -359,6 +386,7 @@ enum Message {
     Resumed,
     /// The window's screen pixels per layout pixel, from the compositor.
     Scale(f32),
+    Resized(cosmic::iced::window::Id, f32),
     DemoTick,
     BenchDone,
     Captured(cosmic::iced::window::Screenshot),
@@ -386,6 +414,7 @@ enum Dialog {
         tailnet: Option<Result<Vec<TailnetMachine>, String>>,
     },
     Remove(BoxConfig),
+    RemoveTheme(String, String),
     Answer(Box<Answer>),
     /// Ends programs, so it asks, and Close stays inert until `armed`.
     CloseTab { config: BoxConfig, session: String, window: String, label: String, number: u64, armed: bool },
@@ -484,6 +513,8 @@ struct App {
     /// The tab whose right-click menu opened last.
     menu_tab: Option<String>,
     hovered_tab: Option<String>,
+    /// Main window width in layout pixels, used for responsive title bar and drawer layout.
+    width: f32,
     /// The box and session whose right-click menu opened last.
     menu_session: Option<(String, String)>,
     /// Tabs whose close was confirmed and sent, by box, until the server drops them: their
@@ -531,6 +562,17 @@ enum Ending {
 }
 
 impl App {
+    /// Estimated title-bar width occupied by controls outside the tab strip.
+    fn title_bar_taken(&self) -> f32 {
+        let menu = if self.toolbar == ui::Toolbar::Above { 260.0 } else { 80.0 };
+        let chip = match self.waiting() {
+            0 => 70.0,
+            _ if self.width < CHIP_WORDS => 56.0,
+            _ => 130.0,
+        };
+        150.0 + menu + chip
+    }
+
     fn sheet(&mut self) -> Option<&mut Answer> {
         match &mut self.dialog {
             Some(Dialog::Answer(a)) => Some(a),
@@ -1418,7 +1460,7 @@ impl App {
     fn show_page(&mut self, page: pages::Page) -> Task<Message> {
         let open = self.core.window.show_context && self.page == page;
         self.page = page;
-        self.core.window.show_context = !open;
+        self.core.set_show_context(!open);
         match page {
             _ if open => {}
             pages::Page::Terminal => self.list_fonts(),
@@ -1588,7 +1630,8 @@ impl Application for App {
         // Prior versions always declared colors, so treat existing installs as already declared.
         let declared = settings.as_ref().map(|s| s.get::<bool>(THEME_DECLARED_KEY).unwrap_or(last.is_some()));
         // libcosmic has already loaded the active desktop theme, while Core updates on changes.
-        let themes = themes::Themes::new(pair, Arc::new(cosmic::theme::active().cosmic().clone()), declared.unwrap_or(false));
+        let extended = [EXTENDED_LIGHT_KEY, EXTENDED_DARK_KEY].map(|key| settings.as_ref().and_then(|s| s.get::<bool>(key).ok()).unwrap_or(true));
+        let themes = themes::Themes::new(pair, Arc::new(cosmic::theme::active().cosmic().clone()), declared.unwrap_or(false), extended);
         // Set initial theme before connecting so hosts declare it on their first pane.
         boxes.set_theme(themes.look.declared.clone());
         let term = settings.as_ref().and_then(|s| s.get::<look::TermLook>(TERM_KEY).ok()).unwrap_or_default().normalize();
@@ -1598,7 +1641,7 @@ impl Application for App {
         if let Some(i) = ["auto", "always", "hover", "hidden"].iter().position(|h| Some(*h) == args.headers.as_deref()) {
             panes.headers = look::Headers::ALL[i];
         }
-        let mut tabs = settings.as_ref().and_then(|s| s.get::<look::TabLook>(TABS_KEY).ok()).unwrap_or_default();
+        let mut tabs = settings.as_ref().and_then(|s| s.get::<look::TabLook>(TABS_KEY).ok()).unwrap_or_default().normalize();
         if let Some(i) = ["always", "hover", "hidden"].iter().position(|t| Some(*t) == args.toolbar.as_deref()) {
             tabs.toolbar = look::ToolbarBehavior::ALL[i];
         }
@@ -1649,6 +1692,7 @@ impl Application for App {
         let cache = Cache::default();
         cache.set_contrast(contrast.ratio());
         cache.set_look(panes);
+        cache.set_icons(tabs.icons, tabs.icon_color);
         let mut app = Self {
             contrast,
             settings,
@@ -1688,6 +1732,7 @@ impl Application for App {
             sheets: 0,
             menu_tab: None,
             hovered_tab: None,
+            width: args.size.map_or(1280.0, |s| s.0),
             menu_session: None,
             closing: Vec::new(),
             closing_panes: Vec::new(),
@@ -1717,8 +1762,8 @@ impl Application for App {
             demo.set_theme(Some(&app.themes.look.colors));
             demo.set_cursor_style(term.cursor.shape());
         }
-        app.core.window.context_is_overlay = false;
-        app.core.window.show_context = app.args.inbox;
+        app.core.window.context_is_overlay = app.width < DRAWER_BESIDE;
+        app.core.set_show_context(app.args.inbox);
         app.core.window.show_headerbar = tabs.toolbar == look::ToolbarBehavior::Always;
         if app.args.reveal {
             app.reveal.toggle(tabs.toolbar);
@@ -1844,10 +1889,13 @@ impl Application for App {
                             .flatten();
                         let unseen = self.current.as_deref().is_some_and(|id| self.tracker.unseen(id, &t.id));
                         let bell = self.current.as_deref().is_some_and(|id| self.tracker.bell(id, &t.id));
+                        let active = now.tab.as_ref() == Some(&t.id);
+                        let icons = icons::of_tab(&t.programs, self.tabs.icons).into_iter().enumerate();
                         ui::TabItem {
                             id: &t.id,
                             label: &t.label,
-                            active: now.tab.as_ref() == Some(&t.id),
+                            active,
+                            icons: icons.map(|(i, (icon, _))| (icon, self.tabs.icon_color.colors(active, i == 0))).collect(),
                             word: a.and_then(|a| activity::word(a, unseen, bell, self.notifications.working_in_tabs)),
                             bar: a.and_then(activity::bar),
                         }
@@ -1855,6 +1903,7 @@ impl Application for App {
                     .collect(),
                 self.hovered_tab.as_deref(),
                 self.can_open_tab().then_some(Message::Grid(Action::Shortcut(Shortcut::NewTab))),
+                self.width - self.title_bar_taken(),
             ));
         }
         out
@@ -1862,10 +1911,10 @@ impl Application for App {
 
     fn header_end(&self) -> Vec<Element<'_, Message>> {
         let waiting = self.waiting();
-        let button = if waiting == 0 {
-            widget::button::standard("Inbox")
-        } else {
-            widget::button::standard(format!("◆ {waiting} need you"))
+        let button = match waiting {
+            0 => widget::button::standard("Inbox"),
+            n if self.width < CHIP_WORDS => widget::button::standard(format!("◆ {n}")).tooltip(format!("{n} need you")),
+            n => widget::button::standard(format!("◆ {n} need you")),
         };
         vec![button.on_press(Message::ToggleInbox).into()]
     }
@@ -2073,6 +2122,12 @@ impl Application for App {
                 )
                 .secondary_action(cancel())
                 .into(),
+            Dialog::RemoveTheme(id, name) => widget::dialog()
+                .title(format!("Remove “{name}”?"))
+                .body("Deletes this theme file from your computer. Any appearance using it will fall back to Follow server.")
+                .primary_action(widget::button::destructive("Remove").on_press(Message::RemoveTheme(id.clone())))
+                .secondary_action(cancel())
+                .into(),
             Dialog::Key { config, checking, check, state } => {
                 let key = rex_backend::own_key();
                 let mut steps = widget::column::with_capacity(4).spacing(8);
@@ -2221,6 +2276,7 @@ impl Application for App {
             use cosmic::iced::{Event, event::Status, keyboard};
             match event {
                 Event::Window(cosmic::iced::window::Event::Rescaled(f)) => Some(Message::Scale(f)),
+                Event::Window(cosmic::iced::window::Event::Resized(size)) => Some(Message::Resized(window, size.width)),
                 Event::Window(cosmic::iced::window::Event::Focused) => Some(Message::WindowFocus(window, true)),
                 Event::Window(cosmic::iced::window::Event::Unfocused) => Some(Message::WindowFocus(window, false)),
                 Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) => {
@@ -2654,7 +2710,18 @@ impl Application for App {
                 return self.show_box(&id);
             }
             Message::ToggleInbox => return self.show_page(pages::Page::Inbox),
-            Message::ClosePage => self.core.window.show_context = false,
+            Message::ClosePage => self.core.set_show_context(false),
+            Message::Resized(window, width) => {
+                if self.core.main_window_is(window) {
+                    self.width = width;
+                    // Switch the context drawer to an overlay below the width threshold so panes are not squeezed.
+                    let overlay = width < DRAWER_BESIDE;
+                    if overlay != self.core.window.context_is_overlay {
+                        self.core.window.context_is_overlay = overlay;
+                        self.core.set_show_context(self.core.window.show_context);
+                    }
+                }
+            }
             Message::Font(at) => {
                 let family = if at == 0 { Some(String::new()) } else { self.fonts.get(at).cloned() };
                 let Some(family) = family else { return Task::none() };
@@ -2725,6 +2792,7 @@ impl Application for App {
                         self.core.window.show_headerbar = tabs.toolbar == look::ToolbarBehavior::Always;
                     }
                     self.tabs = tabs;
+                    self.cache.set_icons(tabs.icons, tabs.icon_color);
                     self.save("the tab settings", |s| s.set(TABS_KEY, tabs));
                 }
             }
@@ -2760,6 +2828,31 @@ impl Application for App {
             Message::ThemeFile(Ok(Some(path))) => return self.imported(rex_backend::Library::from_env().import(&path)),
             Message::ThemeFile(Err(error)) => self.themes.notice = Some(error),
             Message::ImportGhostty(name) => return self.imported(rex_backend::Library::from_env().import_ghostty(&name)),
+            Message::ExtendedPalette(dark, on) => {
+                self.themes.extended[usize::from(dark)] = on;
+                self.save("the theme", |s| s.set(if dark { EXTENDED_DARK_KEY } else { EXTENDED_LIGHT_KEY }, on));
+                if dark == self.themes.dark() {
+                    return self.show_theme();
+                }
+            }
+            Message::AskRemoveTheme(id) => {
+                let theme = self.themes.all.as_deref().unwrap_or_default().iter().find(|t| t.id == id);
+                self.dialog = theme.map(|t| Dialog::RemoveTheme(t.id.clone(), t.name.clone()));
+            }
+            Message::RemoveTheme(id) => {
+                let Some(Dialog::RemoveTheme(_, name)) = self.dialog.take() else { return Task::none() };
+                if let Err(error) = rex_backend::Library::from_env().remove(&id) {
+                    self.themes.notice = Some(error);
+                    return Task::none();
+                }
+                self.themes.notice = Some(format!("Removed “{name}”."));
+                if let Some(all) = &self.themes.all {
+                    self.themes.all = Some(all.iter().filter(|t| t.id != id).cloned().collect());
+                }
+                let using = [false, true].into_iter().filter(|&dark| self.themes.pair.get(dark) == id);
+                let fallback: Vec<_> = using.map(|dark| Message::Theme(dark, themes::SERVER.to_owned())).collect();
+                return Task::batch(fallback.into_iter().map(|m| self.update(m)).collect::<Vec<_>>());
+            }
             // An End from an earlier copy mode is ignored by a pane in a newer one.
             Message::CopyEnd(key, epoch) => return self.send_copy(&key, epoch, CopyOp::End, None),
             Message::Notifications(new) => {
