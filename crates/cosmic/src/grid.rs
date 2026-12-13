@@ -27,7 +27,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{contrast, find, keys};
+use crate::{contrast, copy, find, keys};
 
 pub const PAD: f32 = 10.0;
 const HEADER: f32 = 34.0;
@@ -35,6 +35,7 @@ const GAP: f32 = 12.0;
 /// One header button, and the order they sit in.
 const BUTTON: f32 = 26.0;
 const BUTTONS: [Shortcut; 4] = [Shortcut::SplitRight, Shortcut::SplitDown, Shortcut::Zoom, Shortcut::ClosePane];
+pub const SHINE: Duration = Duration::from_millis(450);
 /// How long a pane may be down before it is drawn as paused. Panes coming into view, as when a
 /// tab closes and the next one shows, connect within this, and so never flash as paused.
 const PAUSE_GRACE: Duration = Duration::from_millis(1200);
@@ -236,15 +237,18 @@ impl Cache {
         buffer
     }
 
-    /// Shape visible rows, overriding text color to `on_accent` over the selected search match.
-    fn rows(&self, block: &str, frame: &Frame, m: Metrics, on_accent: u32) -> Vec<Segments> {
+    /// Shape visible rows, using `on_accent` text over the selected search match or copy cursor.
+    fn rows(&self, block: &str, frame: &Frame, m: Metrics, on_accent: u32, cursor: Option<(usize, usize, usize)>) -> Vec<Segments> {
         let mut panes = self.panes.borrow_mut();
         let rows = panes.entry(block.to_owned()).or_default();
         rows.truncate(frame.row_count());
         let mut fonts = None;
         let contrast = self.contrast.get().max(1.0);
         for i in 0..frame.row_count() {
-            let ink = frame.search_row(i).iter().find(|piece| piece.2).map(|&(a, b, _)| (a, b, on_accent));
+            let ink = match cursor {
+                Some((y, a, b)) if y == i => Some((a, b, on_accent)),
+                _ => frame.search_row(i).iter().find(|piece| piece.2).map(|&(a, b, _)| (a, b, on_accent)),
+            };
             let hash = row_hash(frame, i, m, contrast, ink);
             if rows.get(i).is_some_and(|row| row.hash == hash) {
                 continue;
@@ -419,9 +423,40 @@ pub enum Action {
     PastePrimary(String),
     /// Move the pane's find bar to an unobstructed corner.
     FindCorner(String, find::Corner),
+    /// Copy-mode key event with the pane's visible row count.
+    CopyKey(String, copy::Key, Option<u16>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Copy confirmation highlight animation across copied cell spans.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shine {
+    pub block: String,
+    pub spans: Vec<(usize, usize, usize)>,
+    pub started: Instant,
+}
+
+impl Shine {
+    pub fn selection(block: &str, frame: &Frame) -> Self {
+        let spans = (0..frame.row_count()).filter_map(|y| frame.selection(y).map(|(a, b)| (y, a, b))).collect();
+        Self { block: block.to_owned(), spans, started: Instant::now() }
+    }
+
+    pub fn lines(block: &str, frame: &Frame, y: usize, count: usize) -> Self {
+        let spans = (y..frame.row_count().min(y.saturating_add(count)))
+            .filter_map(|y| {
+                let last = frame.row(y).rposition(|c| !c.text().trim().is_empty())?;
+                Some((y, 0, last))
+            })
+            .collect();
+        Self { block: block.to_owned(), spans, started: Instant::now() }
+    }
+
+    fn running(&self, now: Instant) -> bool {
+        !self.spans.is_empty() && now.saturating_duration_since(self.started) < SHINE
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shortcut {
     Copy,
     Paste,
@@ -445,6 +480,22 @@ pub enum Shortcut {
     Palette,
     /// Open or focus the pane find bar.
     Find,
+    /// Next (`true`) or previous tab in the active session.
+    Tab(bool),
+    /// Next (`true`) or previous tab across all connected boxes.
+    TabAcross(bool),
+    /// Move the active tab right (`true`) or left.
+    MoveTab(bool),
+    FocusPane(rex_backend::Side),
+    /// Scroll 20 lines down (`true`) or up.
+    Page(bool),
+    /// Jump to the previous (`true`) or next shell prompt.
+    Prompt(bool),
+    PaneMenu,
+    Reconnect,
+    Settings,
+    Sidebar,
+    CopyMode,
 }
 
 /// What holds for the tab on screen as a whole.
@@ -476,6 +527,8 @@ pub struct Grid<'a, M> {
     cache: &'a Cache,
     metrics: Metrics,
     finds: Vec<(String, find::Corner)>,
+    copy: Option<(String, String)>,
+    shine: Option<Shine>,
     on: Box<dyn Fn(Action) -> M + 'a>,
 }
 
@@ -549,11 +602,21 @@ impl<'a, M> Grid<'a, M> {
         metrics: Metrics,
         on: impl Fn(Action) -> M + 'a,
     ) -> Self {
-        Self { panes, identity, tab, cache, metrics, finds: Vec::new(), on: Box::new(on) }
+        Self { panes, identity, tab, cache, metrics, finds: Vec::new(), copy: None, shine: None, on: Box::new(on) }
     }
 
     pub fn finds(mut self, finds: Vec<(String, find::Corner)>) -> Self {
         self.finds = finds;
+        self
+    }
+
+    pub fn copy(mut self, copy: Option<(String, String)>) -> Self {
+        self.copy = copy;
+        self
+    }
+
+    pub fn shine(mut self, shine: Option<Shine>) -> Self {
+        self.shine = shine;
         self
     }
 
@@ -730,6 +793,9 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
             state.corners.insert(block.clone(), settled);
         }
         let now = Instant::now();
+        if self.shine.as_ref().is_some_and(|s| s.running(now)) {
+            shell.request_redraw();
+        }
         state.down_since.retain(|b, _| self.panes.iter().any(|p| &p.block == b && !p.live()));
         for pane in self.panes.iter().filter(|p| !p.live()) {
             let since = *state.down_since.entry(pane.block.clone()).or_insert(now);
@@ -748,6 +814,17 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
                         shell.publish((self.on)(Action::Shortcut(shortcut)));
                     }
                     shell.capture_event();
+                    return;
+                }
+                // Keep all copy-mode keys away from the program (lone modifiers preserve counts).
+                if let Some((block, _)) = &self.copy {
+                    shell.capture_event();
+                    let Some(key) = copy_key(key, *modifiers) else { return };
+                    let rows = self.panes.iter().find(|p| &p.block == block).map(|pane| {
+                        let at = area(self.cache, self.metrics, pane, bounds);
+                        (at.rect.height / at.cell.height.max(1.0)).floor().clamp(1.0, f32::from(u16::MAX)) as u16
+                    });
+                    shell.publish((self.on)(Action::CopyKey(block.clone(), key, rows)));
                     return;
                 }
                 let action = if *repeat { KeyAction::Repeat } else { KeyAction::Press };
@@ -955,6 +1032,49 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
     }
 }
 
+/// Map an iced key event to a copy-mode key, returning `None` for lone modifiers.
+fn copy_key(key: &keyboard::Key, m: keyboard::Modifiers) -> Option<copy::Key> {
+    use copy::NamedKey as N;
+    use keyboard::{Key, key::Named};
+    let (named, text) = match key {
+        Key::Named(
+            Named::Shift
+            | Named::Control
+            | Named::Alt
+            | Named::AltGraph
+            | Named::Super
+            | Named::Meta
+            | Named::Hyper
+            | Named::CapsLock
+            | Named::NumLock
+            | Named::Fn,
+        ) => return None,
+        Key::Named(named) => (
+            Some(match named {
+                Named::Escape => N::Escape,
+                Named::ArrowLeft => N::Left,
+                Named::ArrowRight => N::Right,
+                Named::ArrowUp => N::Up,
+                Named::ArrowDown => N::Down,
+                Named::Home => N::Home,
+                Named::End => N::End,
+                Named::PageUp => N::PageUp,
+                Named::PageDown => N::PageDown,
+                Named::Enter => N::Enter,
+                Named::Backspace => N::Backspace,
+                _ => N::Other,
+            }),
+            None,
+        ),
+        Key::Character(s) => {
+            let mut chars = s.chars();
+            (None, chars.next().filter(|_| chars.next().is_none()))
+        }
+        Key::Unidentified => (Some(N::Other), None),
+    };
+    Some(copy::key(named, text, m.control(), m.alt(), m.logo()))
+}
+
 fn notice(link: PaneLink, down: Duration) -> Option<&'static str> {
     match link {
         PaneLink::Live => None,
@@ -962,6 +1082,50 @@ fn notice(link: PaneLink, down: Duration) -> Option<&'static str> {
         _ if down < PAUSE_GRACE => None,
         PaneLink::Paused => Some("Paused · last screen seen · keys are not sent"),
         PaneLink::Loading => Some("Connecting · no screen yet · keys are not sent"),
+    }
+}
+
+fn text_width(text: &str, size: f32) -> f32 {
+    use cosmic::iced::advanced::text::{self, Paragraph as _};
+    let text = text::Text {
+        content: text,
+        bounds: Size::INFINITE,
+        size: size.into(),
+        line_height: text::LineHeight::default(),
+        font: cosmic::font::default(),
+        align_x: text::Alignment::Left,
+        align_y: cosmic::iced::alignment::Vertical::Top,
+        shaping: text::Shaping::Advanced,
+        wrapping: text::Wrapping::None,
+        ellipsize: text::Ellipsize::None,
+    };
+    <Renderer as text::Renderer>::Paragraph::with_text(text).min_width()
+}
+
+/// Draw the white sweep animation across copied `spans` over [`SHINE`].
+fn draw_shine(r: &mut Renderer, spans: &[Rectangle], elapsed: Duration, clip: Rectangle, cell: f32) {
+    const STRIPS: usize = 12;
+    let (Some(left), Some(right)) = (
+        spans.iter().map(|s| s.x).min_by(f32::total_cmp),
+        spans.iter().map(|s| s.x + s.width).max_by(f32::total_cmp),
+    ) else {
+        return;
+    };
+    let t = (elapsed.as_secs_f32() / SHINE.as_secs_f32()).clamp(0.0, 1.0);
+    let t = if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 };
+    let band = (cell * 6.0).max(48.0);
+    let middle = left - band / 2.0 + (right - left + band) * t;
+    let strip = band / STRIPS as f32;
+    for span in spans {
+        let Some(span) = span.intersection(&clip) else { continue };
+        for i in 0..STRIPS {
+            let x = middle - band / 2.0 + i as f32 * strip;
+            let bounds = Rectangle { x, width: strip, ..span };
+            let Some(bounds) = bounds.intersection(&span) else { continue };
+            let from_middle = ((i as f32 + 0.5) / STRIPS as f32 - 0.5).abs() * 2.0;
+            let light = Color { a: 0.5 * (1.0 - from_middle).powi(2), ..Color::WHITE };
+            r.fill_quad(renderer::Quad { bounds, ..Default::default() }, Background::Color(light));
+        }
     }
 }
 
@@ -1025,7 +1189,18 @@ impl<M> Grid<'_, M> {
         let busy = pane.state != rex_backend::AgentState::Idle;
         let last = self.header_end(rect);
         let end = size.as_ref().map_or(last - if busy { 22.0 } else { 0.0 }, |(c, _)| c.x);
-        label(r, &pane.title, rect.x + 42.0, (end - rect.x - 50.0).max(0.0), 14.0, on);
+        let mut title = rect.x + 42.0;
+        if let Some((_, word)) = self.copy.as_ref().filter(|(b, _)| *b == pane.block) {
+            let (room, wanted) = ((end - title - 60.0).max(0.0), text_width(word, 11.0) + 16.0);
+            let width = wanted.min(room);
+            let bounds = Rectangle { x: title, y: rect.y + 8.0, width, height: HEADER - 16.0 };
+            rounded(r, bounds, accent, c.radius_xl());
+            // Avoid truncating the copy-mode badge unless the header is too narrow.
+            let cut = if wanted <= room { word.chars().count() as f32 * 11.0 } else { width - 12.0 };
+            label(r, word, bounds.x + 8.0, cut.max(0.0), 11.0, c.on_accent_color().into());
+            title += width + 8.0;
+        }
+        label(r, &pane.title, title, (end - title - 8.0).max(0.0), 14.0, on);
         if let Some((bounds, text)) = &size {
             rounded(r, *bounds, Color { a: 0.1, ..ink }, c.radius_xl());
             label(r, text, bounds.x + 8.0, bounds.width - 8.0, 11.0, on);
@@ -1078,7 +1253,12 @@ impl<M> Grid<'_, M> {
         };
         let on_accent = Color::from(c.on_accent_color()).into_rgba8();
         let on_accent = u32::from_be_bytes([0, on_accent[0], on_accent[1], on_accent[2]]);
-        let rows = self.cache.rows(&pane.block, frame, m, on_accent);
+        let copying = self.copy.as_ref().is_some_and(|(b, _)| *b == pane.block);
+        let copy_cursor = frame.copy().filter(|_| copying).map(|v| {
+            let (x, y) = (usize::from(v.cursor.0), usize::from(v.cursor.1));
+            (y, x, x + usize::from(v.wide))
+        });
+        let rows = self.cache.rows(&pane.block, frame, m, on_accent, copy_cursor);
         for y in (first..frame.row_count()).take(visible) {
             let row: Vec<CellRef> = frame.row(y).collect();
             let mut x = 0;
@@ -1101,6 +1281,11 @@ impl<M> Grid<'_, M> {
                 let border = Border { color: accent, width, radius: 2.5.into() };
                 let bounds = cell(a, y, b.saturating_sub(a) + 1);
                 r.fill_quad(renderer::Quad { bounds, border, ..Default::default() }, Background::Color(ground));
+            }
+            if let Some((_, a, b)) = copy_cursor.filter(|c| c.0 == y) {
+                let border = Border { radius: 2.5.into(), ..Default::default() };
+                let bounds = cell(a, y, b + 1 - a);
+                r.fill_quad(renderer::Quad { bounds, border, ..Default::default() }, Background::Color(accent));
             }
             for (x, buffer) in rows[y].iter() {
                 r.fill_raw(Raw {
@@ -1125,7 +1310,15 @@ impl<M> Grid<'_, M> {
                 }
             }
         }
-        if pane.live()
+        if let Some(shine) = self.shine.as_ref().filter(|s| s.block == pane.block && s.running(Instant::now())) {
+            let spans: Vec<Rectangle> = (shine.spans.iter())
+                .filter(|(y, ..)| (first..first + visible).contains(y))
+                .map(|&(y, a, b)| cell(a, y, b.saturating_sub(a) + 1))
+                .collect();
+            draw_shine(r, &spans, shine.started.elapsed(), clip, m.cell.width);
+        }
+        if !copying
+            && pane.live()
             && let Some((x, y)) = frame.cursor()
             && (first..first + visible).contains(&(y as usize))
         {
@@ -1233,51 +1426,77 @@ fn chip_texts(size: Owner, owner: Option<&str>, grid: Option<(u16, u16)>) -> Vec
     ]
 }
 
-/// App shortcuts use Ctrl+Shift so plain Ctrl combinations (like Ctrl+2 and Ctrl+3) pass through to programs.
+/// Match app shortcuts (Ctrl+Shift, Ctrl+Alt, Shift+PageUp/PageDown) while leaving plain Ctrl keys to programs.
 pub(crate) fn shortcut(key: &keyboard::key::Physical, m: keyboard::Modifiers) -> Option<Shortcut> {
     use keyboard::key::{Code, Physical};
+    use rex_backend::Side;
     let Physical::Code(code) = key else { return None };
-    if m.alt() || m.logo() || !m.control() {
+    if m.logo() {
         return None;
     }
-    // Ctrl with or without Shift, as in other terminals: Ctrl+= and Ctrl++ are one key.
-    let font = match code {
-        Code::Equal | Code::NumpadAdd => Some(Shortcut::FontBigger),
-        Code::Minus | Code::NumpadSubtract => Some(Shortcut::FontSmaller),
-        Code::Digit0 | Code::Numpad0 => Some(Shortcut::FontReset),
+    match (m.control(), m.shift(), m.alt()) {
+        (false, true, false) => match code {
+            Code::PageUp => Some(Shortcut::Page(false)),
+            Code::PageDown => Some(Shortcut::Page(true)),
+            _ => None,
+        },
+        (true, false, true) => match code {
+            Code::ArrowLeft => Some(Shortcut::FocusPane(Side::Left)),
+            Code::ArrowRight => Some(Shortcut::FocusPane(Side::Right)),
+            Code::ArrowUp => Some(Shortcut::FocusPane(Side::Up)),
+            Code::ArrowDown => Some(Shortcut::FocusPane(Side::Down)),
+            Code::KeyD => Some(Shortcut::SplitDown),
+            _ => None,
+        },
+        (true, false, false) => match code {
+            Code::Equal | Code::NumpadAdd => Some(Shortcut::FontBigger),
+            Code::Minus | Code::NumpadSubtract => Some(Shortcut::FontSmaller),
+            Code::Digit0 | Code::Numpad0 => Some(Shortcut::FontReset),
+            Code::Tab => Some(Shortcut::TabAcross(true)),
+            Code::PageUp => Some(Shortcut::Tab(false)),
+            Code::PageDown => Some(Shortcut::Tab(true)),
+            Code::Comma => Some(Shortcut::Settings),
+            _ => None,
+        },
+        (true, true, false) => Some(match code {
+            // Ctrl++ on keyboards where + is Shift+=.
+            Code::Equal => Shortcut::FontBigger,
+            Code::Tab => Shortcut::TabAcross(false),
+            Code::PageUp => Shortcut::MoveTab(false),
+            Code::PageDown => Shortcut::MoveTab(true),
+            Code::ArrowUp => Shortcut::Prompt(true),
+            Code::ArrowDown => Shortcut::Prompt(false),
+            Code::Space => Shortcut::PaneMenu,
+            Code::KeyR => Shortcut::Reconnect,
+            Code::KeyB => Shortcut::Sidebar,
+            Code::KeyX => Shortcut::CopyMode,
+            Code::KeyC => Shortcut::Copy,
+            Code::KeyV => Shortcut::Paste,
+            Code::KeyT => Shortcut::NewTab,
+            Code::KeyD => Shortcut::SplitRight,
+            // Kept alongside Ctrl+Alt+D for splitting down.
+            Code::KeyE => Shortcut::SplitDown,
+            Code::KeyW => Shortcut::ClosePane,
+            Code::Enter => Shortcut::Zoom,
+            Code::KeyA => Shortcut::Agents,
+            Code::KeyS => Shortcut::Fit,
+            Code::KeyN => Shortcut::NewSession,
+            Code::KeyK => Shortcut::Sessions,
+            Code::KeyP => Shortcut::Palette,
+            Code::KeyF => Shortcut::Find,
+            Code::Digit1 => Shortcut::Number(1),
+            Code::Digit2 => Shortcut::Number(2),
+            Code::Digit3 => Shortcut::Number(3),
+            Code::Digit4 => Shortcut::Number(4),
+            Code::Digit5 => Shortcut::Number(5),
+            Code::Digit6 => Shortcut::Number(6),
+            Code::Digit7 => Shortcut::Number(7),
+            Code::Digit8 => Shortcut::Number(8),
+            Code::Digit9 => Shortcut::Number(9),
+            _ => return None,
+        }),
         _ => None,
-    };
-    if font.is_some() {
-        return font;
     }
-    if !m.shift() {
-        return None;
-    }
-    Some(match code {
-        Code::KeyC => Shortcut::Copy,
-        Code::KeyV => Shortcut::Paste,
-        Code::KeyT => Shortcut::NewTab,
-        Code::KeyD => Shortcut::SplitRight,
-        Code::KeyE => Shortcut::SplitDown,
-        Code::KeyW => Shortcut::ClosePane,
-        Code::Enter => Shortcut::Zoom,
-        Code::KeyA => Shortcut::Agents,
-        Code::KeyS => Shortcut::Fit,
-        Code::KeyN => Shortcut::NewSession,
-        Code::KeyK => Shortcut::Sessions,
-        Code::KeyP => Shortcut::Palette,
-        Code::KeyF => Shortcut::Find,
-        Code::Digit1 => Shortcut::Number(1),
-        Code::Digit2 => Shortcut::Number(2),
-        Code::Digit3 => Shortcut::Number(3),
-        Code::Digit4 => Shortcut::Number(4),
-        Code::Digit5 => Shortcut::Number(5),
-        Code::Digit6 => Shortcut::Number(6),
-        Code::Digit7 => Shortcut::Number(7),
-        Code::Digit8 => Shortcut::Number(8),
-        Code::Digit9 => Shortcut::Number(9),
-        _ => return None,
-    })
 }
 
 pub(crate) struct KeyRow {
@@ -1286,28 +1505,64 @@ pub(crate) struct KeyRow {
     keys: Keys,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mods {
+    Ctrl,
+    CtrlShift,
+    CtrlAlt,
+    Shift,
+}
+
+impl Mods {
+    #[cfg(test)]
+    fn held(self) -> keyboard::Modifiers {
+        use keyboard::Modifiers as M;
+        match self {
+            Mods::Ctrl => M::CTRL,
+            Mods::CtrlShift => M::CTRL | M::SHIFT,
+            Mods::CtrlAlt => M::CTRL | M::ALT,
+            Mods::Shift => M::SHIFT,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Mods::Ctrl => "Ctrl+",
+            Mods::CtrlShift => "Ctrl+Shift+",
+            Mods::CtrlAlt => "Ctrl+Alt+",
+            Mods::Shift => "Shift+",
+        }
+    }
+}
+
 enum Keys {
-    /// Verified against [`shortcut`] by tests (Ctrl, plus Shift when true).
-    Press(Shortcut, keyboard::key::Code, bool),
-    /// Shortcuts handled only inside the session menu.
-    Menu(&'static str),
+    /// Verified against [`shortcut`] by tests.
+    Press(Shortcut, keyboard::key::Code, Mods),
+    /// Display-only shortcut labels for the session menu and copy mode.
+    Text(&'static str),
 }
 
 impl KeyRow {
     pub fn keys(&self) -> String {
         use keyboard::key::Code;
-        let (s, code, shift) = match self.keys {
-            Keys::Press(s, code, shift) => (s, code, shift),
-            Keys::Menu(keys) => return keys.to_owned(),
+        let (s, code, mods) = match self.keys {
+            Keys::Press(s, code, mods) => (s, code, mods),
+            Keys::Text(keys) => return keys.to_owned(),
         };
         let key = match (s, code) {
-            (Shortcut::Number(_), _) => "1…9".to_owned(),
-            (_, Code::Equal) => "=".to_owned(),
-            (_, Code::Minus) => "-".to_owned(),
-            (_, Code::Digit0) => "0".to_owned(),
-            (_, other) => format!("{other:?}").trim_start_matches("Key").to_owned(),
+            (Shortcut::Number(_), _) => "1…9",
+            (Shortcut::FocusPane(_), _) => "Arrows",
+            (_, Code::Equal) => "=",
+            (_, Code::Minus) => "-",
+            (_, Code::Digit0) => "0",
+            (_, Code::Comma) => ",",
+            (_, Code::PageUp) => "Page Up",
+            (_, Code::PageDown) => "Page Down",
+            (_, Code::ArrowUp) => "↑",
+            (_, Code::ArrowDown) => "↓",
+            (_, other) => return format!("{}{}", mods.name(), format!("{other:?}").trim_start_matches("Key")),
         };
-        format!("Ctrl+{}{key}", if shift { "Shift+" } else { "" })
+        format!("{}{key}", mods.name())
     }
 }
 
@@ -1317,36 +1572,75 @@ pub(crate) fn keys_for(s: Shortcut) -> Option<String> {
 
 /// Shortcut list for the Keyboard shortcuts page (tested against [`shortcut`]).
 pub(crate) const KEY_ROWS: &[KeyRow] = {
+    use Mods::{Ctrl, CtrlAlt, CtrlShift, Shift};
     use keyboard::key::Code;
-    const fn row(group: &'static str, label: &'static str, s: Shortcut, code: Code, shift: bool) -> KeyRow {
-        KeyRow { group, label, keys: Keys::Press(s, code, shift) }
+    use rex_backend::Side;
+    const fn row(group: &'static str, label: &'static str, s: Shortcut, code: Code, mods: Mods) -> KeyRow {
+        KeyRow { group, label, keys: Keys::Press(s, code, mods) }
     }
     const fn menu(label: &'static str, keys: &'static str) -> KeyRow {
-        KeyRow { group: "In the session menu", label, keys: Keys::Menu(keys) }
+        KeyRow { group: "In the session menu", label, keys: Keys::Text(keys) }
     }
+    const fn copy(label: &'static str, keys: &'static str) -> KeyRow {
+        KeyRow { group: "In copy mode", label, keys: Keys::Text(keys) }
+    }
+    const T: &str = "Terminal";
+    const P: &str = "Tabs and panes";
+    const S: &str = "Sessions";
+    const W: &str = "Window";
     &[
-        row("Terminal", "Copy", Shortcut::Copy, Code::KeyC, true),
-        row("Terminal", "Paste", Shortcut::Paste, Code::KeyV, true),
-        row("Terminal", "Find", Shortcut::Find, Code::KeyF, true),
-        row("Terminal", "Larger text", Shortcut::FontBigger, Code::Equal, false),
-        row("Terminal", "Smaller text", Shortcut::FontSmaller, Code::Minus, false),
-        row("Terminal", "Default text size", Shortcut::FontReset, Code::Digit0, false),
-        row("Tabs and panes", "New tab", Shortcut::NewTab, Code::KeyT, true),
-        row("Tabs and panes", "Go to tab 1 to 9", Shortcut::Number(1), Code::Digit1, true),
-        row("Tabs and panes", "Split right", Shortcut::SplitRight, Code::KeyD, true),
-        row("Tabs and panes", "Split down", Shortcut::SplitDown, Code::KeyE, true),
-        row("Tabs and panes", "Zoom or restore pane", Shortcut::Zoom, Code::Enter, true),
-        row("Tabs and panes", "Close pane", Shortcut::ClosePane, Code::KeyW, true),
-        row("Tabs and panes", "Fit pane here", Shortcut::Fit, Code::KeyS, true),
-        row("Sessions", "Session menu", Shortcut::Sessions, Code::KeyK, true),
-        row("Sessions", "New session", Shortcut::NewSession, Code::KeyN, true),
-        row("Sessions", "Inbox", Shortcut::Agents, Code::KeyA, true),
-        row("Sessions", "Command palette", Shortcut::Palette, Code::KeyP, true),
+        row(T, "Copy", Shortcut::Copy, Code::KeyC, CtrlShift),
+        row(T, "Paste", Shortcut::Paste, Code::KeyV, CtrlShift),
+        row(T, "Find", Shortcut::Find, Code::KeyF, CtrlShift),
+        row(T, "Copy mode", Shortcut::CopyMode, Code::KeyX, CtrlShift),
+        row(T, "Previous prompt", Shortcut::Prompt(true), Code::ArrowUp, CtrlShift),
+        row(T, "Next prompt", Shortcut::Prompt(false), Code::ArrowDown, CtrlShift),
+        row(T, "Scroll up a page", Shortcut::Page(false), Code::PageUp, Shift),
+        row(T, "Scroll down a page", Shortcut::Page(true), Code::PageDown, Shift),
+        row(T, "Reconnect terminal", Shortcut::Reconnect, Code::KeyR, CtrlShift),
+        row(T, "Larger text", Shortcut::FontBigger, Code::Equal, Ctrl),
+        row(T, "Smaller text", Shortcut::FontSmaller, Code::Minus, Ctrl),
+        row(T, "Default text size", Shortcut::FontReset, Code::Digit0, Ctrl),
+        row(P, "New tab", Shortcut::NewTab, Code::KeyT, CtrlShift),
+        row(P, "Next tab", Shortcut::Tab(true), Code::PageDown, Ctrl),
+        row(P, "Previous tab", Shortcut::Tab(false), Code::PageUp, Ctrl),
+        row(P, "Next tab across hosts", Shortcut::TabAcross(true), Code::Tab, Ctrl),
+        row(P, "Previous tab across hosts", Shortcut::TabAcross(false), Code::Tab, CtrlShift),
+        row(P, "Move tab right", Shortcut::MoveTab(true), Code::PageDown, CtrlShift),
+        row(P, "Move tab left", Shortcut::MoveTab(false), Code::PageUp, CtrlShift),
+        row(P, "Go to tab 1 to 9", Shortcut::Number(1), Code::Digit1, CtrlShift),
+        row(P, "Split right", Shortcut::SplitRight, Code::KeyD, CtrlShift),
+        row(P, "Split down", Shortcut::SplitDown, Code::KeyD, CtrlAlt),
+        row(P, "Focus the pane beside", Shortcut::FocusPane(Side::Left), Code::ArrowLeft, CtrlAlt),
+        row(P, "Zoom or restore pane", Shortcut::Zoom, Code::Enter, CtrlShift),
+        row(P, "Pane commands", Shortcut::PaneMenu, Code::Space, CtrlShift),
+        row(P, "Close pane", Shortcut::ClosePane, Code::KeyW, CtrlShift),
+        row(P, "Fit pane here", Shortcut::Fit, Code::KeyS, CtrlShift),
+        row(S, "Session menu", Shortcut::Sessions, Code::KeyK, CtrlShift),
+        row(S, "New session", Shortcut::NewSession, Code::KeyN, CtrlShift),
+        row(S, "Inbox", Shortcut::Agents, Code::KeyA, CtrlShift),
+        row(S, "Command palette", Shortcut::Palette, Code::KeyP, CtrlShift),
+        row(W, "Settings", Shortcut::Settings, Code::Comma, Ctrl),
+        row(W, "Show or hide the sidebar", Shortcut::Sidebar, Code::KeyB, CtrlShift),
         menu("Open session 1 to 9", "Ctrl+Shift+1…9"),
         menu("Move the highlight", "↑ ↓"),
         menu("Move the highlight (Vim motions)", "Ctrl+K Ctrl+J"),
         menu("Open or create the highlighted row", "Enter"),
         menu("Close the menu", "Esc"),
+        copy("Move", "h j k l or arrows"),
+        copy("By word", "w b e, W B E"),
+        copy("Line start, first character, line end", "0 ^ $"),
+        copy("Top, middle, bottom of the screen", "H M L"),
+        copy("First line, last line, line n", "gg G ngg"),
+        copy("Half page, page", "Ctrl+U Ctrl+D, Ctrl+B Ctrl+F"),
+        copy("Repeat", "A count first, as 5j"),
+        copy("Select characters, lines, a block", "v V Ctrl+V"),
+        copy("Swap the selection's ends", "o"),
+        copy("Copy the selection", "y or Enter"),
+        copy("Copy lines", "yy Y, 5yy"),
+        copy("Search down, up", "/ ?"),
+        copy("Next, previous match", "n N"),
+        copy("Cancel, leave copy mode", "Esc q"),
     ]
 };
 
@@ -1357,14 +1651,14 @@ mod tests {
     #[test]
     fn the_shortcuts_page_names_every_shortcut_by_the_keys_that_press_it() {
         use keyboard::key::Physical;
-        let mods = |shift| if shift { keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT } else { keyboard::Modifiers::CTRL };
+        use rex_backend::Side;
         let pressed = |row: &KeyRow| match row.keys {
             Keys::Press(s, ..) => Some(s),
-            Keys::Menu(_) => None,
+            Keys::Text(_) => None,
         };
         for row in KEY_ROWS {
-            if let Keys::Press(wanted, code, shift) = row.keys {
-                assert_eq!(shortcut(&Physical::Code(code), mods(shift)), Some(wanted), "{}", row.label);
+            if let Keys::Press(wanted, code, mods) = row.keys {
+                assert_eq!(shortcut(&Physical::Code(code), mods.held()), Some(wanted), "{}", row.label);
             }
         }
         let named = |label: &str| KEY_ROWS.iter().find(|r| r.label == label).unwrap().keys();
@@ -1373,13 +1667,24 @@ mod tests {
         assert_eq!(named("Go to tab 1 to 9"), "Ctrl+Shift+1…9");
         assert_eq!(named("Zoom or restore pane"), "Ctrl+Shift+Enter");
         assert_eq!(named("Move the highlight"), "↑ ↓");
+        assert_eq!(named("Next tab"), "Ctrl+Page Down");
+        assert_eq!(named("Previous tab across hosts"), "Ctrl+Shift+Tab");
+        assert_eq!(named("Split down"), "Ctrl+Alt+D");
+        assert_eq!(named("Focus the pane beside"), "Ctrl+Alt+Arrows");
+        assert_eq!(named("Previous prompt"), "Ctrl+Shift+↑");
+        assert_eq!(named("Scroll up a page"), "Shift+Page Up");
+        assert_eq!(named("Settings"), "Ctrl+,");
+        assert_eq!(named("Pane commands"), "Ctrl+Shift+Space");
         assert_eq!(keys_for(Shortcut::Palette).as_deref(), Some("Ctrl+Shift+P"));
         assert_eq!(keys_for(Shortcut::Number(1)).as_deref(), Some("Ctrl+Shift+1…9"));
         let every = [
             Shortcut::Copy, Shortcut::Paste, Shortcut::NewTab, Shortcut::SplitRight, Shortcut::SplitDown, Shortcut::Zoom,
             Shortcut::ClosePane, Shortcut::Agents, Shortcut::Fit, Shortcut::FontBigger, Shortcut::FontSmaller,
             Shortcut::FontReset, Shortcut::Number(1), Shortcut::NewSession, Shortcut::Sessions, Shortcut::Palette,
-            Shortcut::Find,
+            Shortcut::Find, Shortcut::Tab(true), Shortcut::Tab(false), Shortcut::TabAcross(true),
+            Shortcut::TabAcross(false), Shortcut::MoveTab(true), Shortcut::MoveTab(false), Shortcut::FocusPane(Side::Left),
+            Shortcut::Page(true), Shortcut::Page(false), Shortcut::Prompt(true), Shortcut::Prompt(false),
+            Shortcut::PaneMenu, Shortcut::Reconnect, Shortcut::Settings, Shortcut::Sidebar, Shortcut::CopyMode,
         ];
         for s in every {
             // Exhaustive match ensures every Shortcut variant is checked here.
@@ -1387,7 +1692,10 @@ mod tests {
                 Shortcut::Copy | Shortcut::Paste | Shortcut::NewTab | Shortcut::SplitRight | Shortcut::SplitDown
                 | Shortcut::Zoom | Shortcut::ClosePane | Shortcut::Agents | Shortcut::Fit | Shortcut::FontBigger
                 | Shortcut::FontSmaller | Shortcut::FontReset | Shortcut::Number(_) | Shortcut::NewSession
-                | Shortcut::Sessions | Shortcut::Palette | Shortcut::Find => {}
+                | Shortcut::Sessions | Shortcut::Palette | Shortcut::Find | Shortcut::Tab(_) | Shortcut::TabAcross(_)
+                | Shortcut::MoveTab(_) | Shortcut::FocusPane(_) | Shortcut::Page(_) | Shortcut::Prompt(_)
+                | Shortcut::PaneMenu | Shortcut::Reconnect | Shortcut::Settings | Shortcut::Sidebar
+                | Shortcut::CopyMode => {}
             }
             assert!(KEY_ROWS.iter().any(|r| pressed(r) == Some(s)), "{s:?} is not on the page");
         }
@@ -1415,17 +1723,85 @@ mod tests {
     }
 
     #[test]
-    fn font_keys_take_ctrl_with_or_without_shift() {
+    fn font_keys_are_the_cores_and_ctrl_underscore_reaches_the_shell() {
         use keyboard::key::{Code, Physical};
         let (ctrl, shift) = (keyboard::Modifiers::CTRL, keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT);
         let at = |c, m| shortcut(&Physical::Code(c), m);
         assert_eq!(at(Code::Equal, ctrl), Some(Shortcut::FontBigger));
-        assert_eq!(at(Code::Equal, shift), Some(Shortcut::FontBigger));
+        assert_eq!(at(Code::Equal, shift), Some(Shortcut::FontBigger), "Ctrl++");
         assert_eq!(at(Code::Minus, ctrl), Some(Shortcut::FontSmaller));
         assert_eq!(at(Code::Digit0, ctrl), Some(Shortcut::FontReset));
+        assert_eq!(at(Code::Minus, shift), None, "Ctrl+_ is undo in fish and bash");
+        assert_eq!(at(Code::Digit0, shift), None);
         // The rest stay Ctrl+Shift, so Ctrl+D and friends still reach the program.
         assert_eq!(at(Code::KeyD, ctrl), None);
         assert_eq!(at(Code::Minus, keyboard::Modifiers::empty()), None);
+    }
+
+    /// The core's Linux defaults (rex-rune `keymap::defaults_for`), less Ctrl+K: the session menu
+    /// keeps Ctrl+Shift+K so Ctrl+K stays the shell's.
+    #[test]
+    fn the_cores_linux_keys_press_their_actions_and_plain_keys_reach_programs() {
+        use keyboard::{
+            Modifiers as M,
+            key::{Code, Physical},
+        };
+        use rex_backend::Side;
+        let at = |c, m| shortcut(&Physical::Code(c), m);
+        let (cs, ca) = (M::CTRL | M::SHIFT, M::CTRL | M::ALT);
+        for (code, held, wanted) in [
+            (Code::KeyP, cs, Shortcut::Palette),
+            (Code::KeyN, cs, Shortcut::NewSession),
+            (Code::KeyT, cs, Shortcut::NewTab),
+            (Code::KeyW, cs, Shortcut::ClosePane),
+            (Code::Tab, M::CTRL, Shortcut::TabAcross(true)),
+            (Code::Tab, cs, Shortcut::TabAcross(false)),
+            (Code::PageUp, M::CTRL, Shortcut::Tab(false)),
+            (Code::PageDown, M::CTRL, Shortcut::Tab(true)),
+            (Code::Enter, cs, Shortcut::Zoom),
+            (Code::Space, cs, Shortcut::PaneMenu),
+            (Code::KeyC, cs, Shortcut::Copy),
+            (Code::KeyV, cs, Shortcut::Paste),
+            (Code::KeyX, cs, Shortcut::CopyMode),
+            (Code::KeyF, cs, Shortcut::Find),
+            (Code::ArrowUp, cs, Shortcut::Prompt(true)),
+            (Code::ArrowDown, cs, Shortcut::Prompt(false)),
+            (Code::KeyR, cs, Shortcut::Reconnect),
+            (Code::KeyB, cs, Shortcut::Sidebar),
+            (Code::Comma, M::CTRL, Shortcut::Settings),
+            (Code::NumpadAdd, M::CTRL, Shortcut::FontBigger),
+            (Code::NumpadSubtract, M::CTRL, Shortcut::FontSmaller),
+            (Code::Numpad0, M::CTRL, Shortcut::FontReset),
+            (Code::KeyD, cs, Shortcut::SplitRight),
+            (Code::KeyD, ca, Shortcut::SplitDown),
+            (Code::ArrowLeft, ca, Shortcut::FocusPane(Side::Left)),
+            (Code::ArrowRight, ca, Shortcut::FocusPane(Side::Right)),
+            (Code::ArrowUp, ca, Shortcut::FocusPane(Side::Up)),
+            (Code::ArrowDown, ca, Shortcut::FocusPane(Side::Down)),
+            (Code::PageUp, cs, Shortcut::MoveTab(false)),
+            (Code::PageDown, cs, Shortcut::MoveTab(true)),
+            (Code::PageUp, M::SHIFT, Shortcut::Page(false)),
+            (Code::PageDown, M::SHIFT, Shortcut::Page(true)),
+        ] {
+            assert_eq!(at(code, held), Some(wanted), "{code:?} {held:?}");
+        }
+        for (code, held) in [
+            (Code::KeyK, M::CTRL),
+            (Code::KeyR, M::CTRL),
+            (Code::KeyW, M::CTRL),
+            (Code::KeyX, M::CTRL),
+            (Code::Space, M::CTRL),
+            (Code::ArrowLeft, M::CTRL),
+            (Code::ArrowUp, M::SHIFT),
+            (Code::Period, M::ALT),
+            (Code::PageUp, M::empty()),
+            (Code::Tab, M::SHIFT),
+            (Code::KeyD, cs | M::ALT),
+            (Code::ArrowLeft, ca | M::SHIFT),
+            (Code::KeyC, cs | M::LOGO),
+        ] {
+            assert_eq!(at(code, held), None, "{code:?} {held:?} reaches the program");
+        }
     }
 
     #[test]
@@ -1441,7 +1817,7 @@ mod tests {
             assert_eq!(at(code, ctrl), None, "{code:?} with Ctrl alone reaches the program");
             assert_eq!(at(code, shift | keyboard::Modifiers::ALT), None);
         }
-        assert_eq!(at(Code::Digit0, shift), Some(Shortcut::FontReset), "0 stays the font size");
+        assert_eq!(at(Code::Digit0, shift), None, "Ctrl+) reaches the program");
     }
 
     #[test]
@@ -1564,5 +1940,42 @@ mod tests {
         assert!(on_grid("a") && on_grid("é") && on_grid("─") && on_grid(""));
         assert!(is_icon("\u{e0a0}") && is_icon("\u{f0001}") && !is_icon("a") && !is_icon("─") && !is_icon(""));
         assert!(!on_grid("日") && !on_grid("🙂") && !on_grid("e\u{301}") && !on_grid("\u{e0b0}"));
+    }
+
+    #[test]
+    fn a_copy_shines_on_what_was_selected_or_the_lines_copied_and_then_stops() {
+        use rex_backend::{CopyMotion, CopyOp, CopyUnit, demo::Demo};
+        let block = "demo:busy";
+        let mut demo = Demo::new();
+        let frame = |demo: &Demo| demo.panes().into_iter().find(|p| p.block == block).and_then(|p| p.frame).unwrap();
+        assert!(Shine::selection(block, &frame(&demo)).spans.is_empty(), "nothing selected, nothing shines");
+        for op in [CopyOp::Begin, CopyOp::Select(CopyUnit::Line), CopyOp::Move(CopyMotion::Up, 1)] {
+            assert_eq!(demo.copy_mode(block, 1, op), None);
+        }
+        let f = frame(&demo);
+        let cursor = usize::from(f.copy().expect("in copy mode").cursor.1);
+        let shine = Shine::selection(block, &f);
+        let rows: Vec<usize> = shine.spans.iter().map(|s| s.0).collect();
+        assert_eq!(rows, [cursor, cursor + 1], "both lines picked");
+        let lines = Shine::lines(block, &f, cursor, 2);
+        assert!(!lines.spans.is_empty() && lines.spans.iter().all(|&(y, first, _)| first == 0 && (cursor..cursor + 2).contains(&y)));
+        for &(y, _, last) in &lines.spans {
+            assert!(!f.row(y).nth(last).unwrap().text().trim().is_empty(), "to the line's last character");
+        }
+        assert!(shine.running(shine.started) && !shine.running(shine.started + SHINE));
+    }
+
+    #[test]
+    fn copy_mode_reads_keys_as_the_core_and_leaves_a_lone_modifier_alone() {
+        use keyboard::{Key, Modifiers as M, key::Named};
+        let ch = |s: &str| Key::Character(s.into());
+        assert_eq!(copy_key(&Key::Named(Named::Shift), M::SHIFT), None, "a count survives Shift before G");
+        assert_eq!(copy_key(&ch("G"), M::SHIFT), Some(copy::Key::Char('G')));
+        assert_eq!(copy_key(&ch("v"), M::CTRL), Some(copy::Key::Ctrl('v')));
+        assert_eq!(copy_key(&ch("c"), M::CTRL), Some(copy::Key::Cancel));
+        assert_eq!(copy_key(&Key::Named(Named::Escape), M::empty()), Some(copy::Key::Cancel));
+        assert_eq!(copy_key(&Key::Named(Named::PageUp), M::empty()), Some(copy::Key::PageUp));
+        assert_eq!(copy_key(&ch("$"), M::CTRL | M::ALT), Some(copy::Key::Char('$')), "AltGr's symbols");
+        assert_eq!(copy_key(&ch("x"), M::LOGO), Some(copy::Key::Other));
     }
 }

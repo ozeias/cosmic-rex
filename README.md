@@ -10,7 +10,7 @@ An unofficial [Rex](https://www.superlogical.com/rex) client for the COSMIC desk
   - **Notifications…** configures tab activity labels and which events send desktop notifications (Blocked, Error, Done, terminal notifications, and machines needing attention by default, plus optional Working), with a test button.
   - **Server…** shows the local Rex server's uptime, session count, version, API revision, listener address (with a copy button), and Tailscale status.
   - **Interface…** switches between **Above** (default, everything in the title bar) and **Left** (adds a sidebar) toolbar layouts, and toggles Ctrl+J / Ctrl+K navigation in the session menu.
-  - **Terminal…** sets the terminal font, font size, and minimum contrast. Defaults to COSMIC's system monospace font, with a toggle to show non-monospace fonts. Larger and Smaller text zoom for the current run only, and Default text size resets to the saved size.
+  - **Terminal…** sets the terminal font, font size, and minimum contrast. Defaults to COSMIC's system monospace font, with a toggle to show non-monospace fonts. Larger and Smaller text zoom for the current run only, and Default text size resets to the saved size. Its Selection section toggles Copy on selection and the copy animation (both on by default).
   - **Remote Hosts…** lists every machine and its status, with controls to edit, set up SSH keys, connect or disconnect, reorder, remove, or add a host.
   - **Keyboard shortcuts…** lists every shortcut.
 - **Session menu.** Click the session name in the title bar (or press Ctrl+Shift+K) to see sessions across all machines in one list. Type to filter, move the highlight with arrow keys or Ctrl+J / Ctrl+K, and press Enter to open it or create a new session. Each machine's heading shows its connection status and a new session button, and clicking the name opens its page. Right-click the title-bar session name to rename, move, or close it. The app reopens your last session on launch.
@@ -18,7 +18,8 @@ An unofficial [Rex](https://www.superlogical.com/rex) client for the COSMIC desk
 - **Tabs and splits.** Tabs sit in the title bar and have their own menu for renaming and closing. A tab nobody named shows the title of its pane's program, as in Rex. Tabs also display status labels when a program needs input, fails, pauses, or finishes (keeping "Done" until viewed) along with a bottom progress bar. Each pane has buttons to split right or down, zoom and close, and a right-click menu with copy, paste, select all and clear. Closing asks first.
 - **Desktop notifications.** When a program in a background or unfocused tab waits for input, fails, or finishes, a notification shows the program, its message, and its session and machine. Each tab keeps at most one notification, updated in place and cleared when you view the tab. Clicking it focuses that tab. Pre-existing states on connect never trigger notifications. Programs can also send OSC 9 or OSC 777 notifications (rate-limited to five per 30 s). These are never replaced and clear when you view their tab. A bell in an unseen tab marks it "Bell" without posting a notification. A machine that connected earlier in the session and then needs attention (sign-in, host key, or no Rex server) sends one notification that opens its page.
 - **Sizes are shared fairly.** A pane sized by another device names it ("Sized by MacBook Pro · Fit here"). Typing never takes its size, and fitting it here is one click.
-- **Select and copy** on this client's own copy of the screen, so nothing reaches the program. Programs that ask for the mouse get it unless Shift is held.
+- **Select and copy** on this client's own copy of the screen, so nothing reaches the program. Programs that ask for the mouse get it unless Shift is held. Releasing the pointer copies selected text to the clipboard (Copy on selection) and to the primary selection for middle-click paste, confirmed by a brief highlight sweep.
+- **Copy mode.** Press Ctrl+Shift+X to navigate a pane's screen and scrollback with the keyboard using Rex's bindings: `h j k l` and arrows, `w b e`, `0 ^ $`, `H M L`, `gg`/`G` (with optional line counts), Ctrl+U/D/B/F, and repeat counts. Use `v`, `V`, and Ctrl+V for character, line, or block selection, `o` to swap ends, `y` or Enter to copy a selection, and `yy` or `Y` to copy lines. `/` and `?` open the find bar to search down or up, Enter jumps to the match, and `n`/`N` step matches. Press `q`, Escape, or click a pane to exit. The pane header shows a "copy" badge with any pending mode or count, and no keystrokes reach the program.
 - **Find in the terminal.** Press Ctrl+Shift+F to search a pane's screen and scrollback using libghostty's search. A corner bar shows the match position ("3/12"), Enter and Shift+Enter step through older and newer matches while scrolling to each one, and Escape closes it. The bar automatically moves to another corner if it would cover the selected match. Find next and Find previous in the command palette reopen the last query for that pane. Search runs locally on this client's screen copy without sending anything to the server.
 - **One inbox for agents.** Questions, approvals, errors and finished runs from every box, grouped by what they need, with the count in the title bar.
 
@@ -42,11 +43,20 @@ An unofficial [Rex](https://www.superlogical.com/rex) client for the COSMIC desk
 | Keys | Does |
 | --- | --- |
 | Ctrl+Shift+T | New tab |
-| Ctrl+Shift+D / Ctrl+Shift+E | Split right / down |
+| Ctrl+PageDown / Ctrl+PageUp | Next / previous tab in the session |
+| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab across every connected machine (another session counts as one stop) |
+| Ctrl+Shift+PageDown / Ctrl+Shift+PageUp | Move the tab right / left |
+| Ctrl+Shift+D / Ctrl+Alt+D (or Ctrl+Shift+E) | Split right / down |
+| Ctrl+Alt+arrows | Focus the pane on that side |
 | Ctrl+Shift+Enter | Zoom or restore the pane |
 | Ctrl+Shift+W | Close the pane |
 | Ctrl+Shift+C / Ctrl+Shift+V | Copy / paste |
+| Ctrl+Shift+X | Copy mode |
 | Ctrl+Shift+F | Find in the pane (Enter / Shift+Enter: older / newer match, Escape closes) |
+| Ctrl+Shift+↑ / Ctrl+Shift+↓ | Previous / next shell prompt (needs a shell that marks its prompts, such as fish 4) |
+| Shift+PageUp / Shift+PageDown | Scroll 20 lines up / down |
+| Ctrl+Shift+R | Reconnect the pane's terminal stream |
+| Ctrl+Shift+Space | Command palette, for the pane's commands |
 | Ctrl+Shift+S | Fit a pane sized elsewhere to this window |
 | Ctrl+Shift+A | Open or close the inbox |
 | Ctrl+Shift+K | Open or close the session menu |
@@ -55,6 +65,8 @@ An unofficial [Rex](https://www.superlogical.com/rex) client for the COSMIC desk
 | ↑ / ↓, Ctrl+J / Ctrl+K | Move selection in the session menu or palette (Enter opens or runs it) |
 | Ctrl+Shift+N | New session on the active machine |
 | Ctrl+= / Ctrl+- / Ctrl+0 | Larger / smaller / default text size (also in the View menu) |
+| Ctrl+, | Terminal settings |
+| Ctrl+Shift+B | Show or hide the sidebar (Left layout) |
 
 ## Built on rex-rune
 
@@ -95,6 +107,6 @@ Requires Rust 1.99+, Zig 0.17.1 on `PATH`, and `libxkbcommon-dev` on Pop!_OS/Ubu
     cargo run --release -- --demo      # no server needed (--stress times drawing)
     cargo run --release -- --endpoint local   # this computer's shells, for this run only
 
-The screenshots come from the demo: `cargo run --release -- --demo [--inbox | --ask | --palette | --question | --find] --bench 4 --screenshot shot.ppm`.
+The screenshots come from the demo: `cargo run --release -- --demo [--inbox | --ask | --palette | --question | --find | --copy] --bench 4 --screenshot shot.ppm`.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/design](docs/design).

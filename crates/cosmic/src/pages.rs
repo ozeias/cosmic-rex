@@ -71,6 +71,8 @@ pub struct TerminalPage<'a> {
     pub size: f32,
     pub sizes: (f32, f32),
     pub contrast: Contrast,
+    pub copy_on_select: bool,
+    pub copy_shine: bool,
 }
 
 pub fn terminal(p: TerminalPage<'_>) -> Element<'_, Message> {
@@ -100,7 +102,19 @@ pub fn terminal(p: TerminalPage<'_>) -> Element<'_, Message> {
                 Message::View(ViewCommand::Contrast(Contrast::ALL[i]))
             })),
     );
-    page(vec![typography.into(), colors.into()])
+    let selection = settings::section()
+        .title("Selection")
+        .add(
+            settings::item::builder("Copy on selection")
+                .description("Copy selected text when you release the pointer.")
+                .toggler(p.copy_on_select, Message::CopyOnSelect),
+        )
+        .add(
+            settings::item::builder("Play animation on copy")
+                .description("Shine across the selection to confirm each copy.")
+                .toggler(p.copy_shine, Message::CopyShine),
+        );
+    page(vec![typography.into(), colors.into(), selection.into()])
 }
 
 pub fn interface<'a>(toolbar: Toolbar, vim: bool) -> Element<'a, Message> {

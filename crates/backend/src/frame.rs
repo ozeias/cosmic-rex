@@ -127,8 +127,15 @@ impl Frame {
     pub fn mouse_tracking(&self) -> bool {
         self.0.mouse_tracking
     }
-    /// The first row to draw when fewer than all rows fit.
+    /// First row to draw when fewer than all rows fit (follows the copy-mode cursor when active).
     pub fn first_row(&self, visible: usize) -> usize {
         self.0.display_row_start(visible)
+    }
+    pub fn copy(&self) -> Option<crate::CopyView> {
+        self.0.copy.map(crate::copy::view)
+    }
+    /// True when scrolled to the latest output.
+    pub fn at_bottom(&self) -> bool {
+        self.0.viewport_active
     }
 }

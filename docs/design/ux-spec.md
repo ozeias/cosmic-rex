@@ -168,7 +168,14 @@ libcosmic sets `is_condensed` when width is under (280 + 8 + 360) × scale and t
 `header_start`: nav toggle (libcosmic, Left layout only), View menu (text size and settings pages in the right-hand context drawer), and the session button (monogram, session, box, ▾, Above layout only), which opens the session menu (12) and whose right-click menu acts on the active session. `header_end`: attention chip, overflow menu (New tab, Split, New session…, Reconnect box, Settings). No toolbar of icons: commands live in the switcher.
 
 ### 7.5 Find in the terminal
-Built, modeled on Rex's find bar (rex-rune `src/app/find.rs`): Ctrl+Shift+F (or Find… in the palette) opens or focuses a floating bar over the focused pane's terminal. It starts in the top-right corner at up to 320 px wide without moving or resizing the terminal, with a "Search terminal" field, match position ("3/12", or "No matches" in the destructive color), Find next (↑, Enter), Find previous (↓, Shift+Enter), and Close (Escape). The bar moves to the first unobstructed corner (top right, bottom right, top left, bottom left) only when it would cover the selected match, and resets when closed. Each pane keeps its own bar and remembers its last query: Find next or Find previous with the bar closed reopens it at the newest match without taking keyboard focus from the terminal (or opens empty if nothing was searched yet). Matching uses libghostty's plain-text search (ASCII case-insensitive, no regex). Matches are tinted at 18% accent with a 1 px accent outline, while the selected match uses solid accent with contrasting text and scrolls into view. Search runs locally via `terminal::search` for both Rex panes and local shells, so it also works on paused screens. Clicking the terminal returns keyboard focus to it while leaving the bar open.
+Built, modeled on Rex's find bar (rex-rune `src/app/find.rs`): Ctrl+Shift+F (or Find… in the palette) opens or focuses a floating bar over the focused pane's terminal. It starts in the top-right corner at up to 320 px wide without moving or resizing the terminal, with a "Search terminal" field, match position ("3/12", or "No matches" in the destructive color), Find next (↑, Enter), Find previous (↓, Shift+Enter), and Close (Escape). The bar moves to the first unobstructed corner (top right, bottom right, top left, bottom left) only when it would cover the selected match, and resets when closed. Each pane keeps its own bar and remembers its last query: Find next or Find previous with the bar closed reopens it at the newest match without taking keyboard focus from the terminal (or opens empty if nothing was searched yet). Matching uses libghostty's plain-text search (ASCII case-insensitive, no regex). Matches are tinted at 18% accent with a 1 px accent outline, while the selected match uses solid accent with contrasting text and scrolls into view. Search runs locally via `terminal::search` for both Rex panes and local shells, so it also works on paused screens. Clicking the terminal returns keyboard focus to it while leaving the bar open. Escape closes the bar regardless of how it got focus, and app shortcuts (other than Copy and Paste) still work while typing in it.
+
+### 7.6 Copy mode and copying
+Built, matching Rex's rules (rex-rune `src/app/copy_mode.rs`, `src/terminal/copy_mode.rs`): Ctrl+Shift+X (or Copy mode in the palette) enters copy mode on a live focused pane with a rendered screen. The core moves a cursor and selection over the local copy of the screen and scrollback without forwarding input to the program or server. The copy cursor renders as a solid accent cell while the program cursor is hidden, and the pane header displays an accent badge ("copy", selection mode like "copy · visual" / "copy · line" / "copy · block", and pending counts or prefixes like "copy · 12" or "copy · g").
+
+Keys: `h j k l`, arrows, `w b e W B E`, `0 ^ $`, Home/End, `H M L`, `gg`, `G`, `Ngg`/`NG`, Ctrl+U/D/B/F, PageUp/PageDown, and repeat counts up to 9999. `v`, `V`, and Ctrl+V select characters, lines, or blocks (repeating the same key clears selection) and `o` swaps ends. `y` or Enter copies the selection, `yy`/`Y` copy lines from the cursor, and copying exits copy mode. `/` and `?` open an empty find bar searching down or up, Enter jumps back to copy mode at the match (or closes if empty), Escape closes the bar while staying in copy mode, and `n`/`N` step matches (reopening the last search if closed). `q`, Escape, or Ctrl+C clear a pending count/prefix first, then selection, then exit copy mode. Ctrl+Shift+C copies the copy-mode selection, Ctrl+Shift+F searches like `/`, Ctrl+Shift+X reclaims focus from the find bar, paste/select-all/clear are ignored, and the scroll wheel scrolls copy mode's view. Clicking anywhere in the grid exits copy mode and swallows that click. Copy mode also ends when the pane loses focus, disconnects, switches boxes, or ends in the backend (such as on a screen switch or reconnect). Previous and Next prompt exit copy mode first. Not built (matching the core): `f`/`t` character-find motions.
+
+Copy on selection (Terminal settings, on by default even though the core defaults to off): releasing a pointer drag copies to the clipboard while the window is focused, in addition to the primary selection. Every copy (selection, Ctrl+Shift+C, copy mode) triggers a 450 ms eased white sweep across the copied text ("Play animation on copy", on by default). In copy mode, exit waits until the sweep finishes before scrolling back.
 
 ## 8. Box identity
 
@@ -342,18 +349,25 @@ Principles: a focused terminal receives every key except chords with **Ctrl+Shif
 | Ctrl+Shift+G | Go to the agent that has waited longest | |
 | Ctrl+Alt+1…9 | Box n, last focused pane there | COSMIC defaults bind no Ctrl+Alt chord [V local defaults file]; VT switching uses Ctrl+Alt+F-keys, not digits |
 | Ctrl+Shift+[ / ] | Previous / next session in sidebar order | |
-| Ctrl+Tab, Ctrl+Shift+Tab | Next / previous tab | Same as cosmic-term [V clone]. Ctrl+PageUp/Down left to vim |
+| Ctrl+Tab, Ctrl+Shift+Tab | Next / previous tab across every connected box, wrapping (unfocused sessions count as one stop) | Built, matching the core's Linux default |
+| Ctrl+PageDown / PageUp | Next / previous tab in the session, not wrapping | Built, matching the core's Linux default |
+| Ctrl+Shift+PageDown / PageUp | Move the tab right / left (`session.move_window`) | Built, matching the core's Linux default |
 | Ctrl+Shift+1…9 | Tab n, or session n while the session menu is open | Matches Rex's Go to Tab (Cmd+1…9) and cosmic-term. Plain Ctrl+digits still go to programs (Ctrl+2 is NUL, Ctrl+3 is Esc) |
-| Ctrl+Alt+arrows | Focus pane in that direction | Free in COSMIC defaults [V]; Alt+arrows stay with programs |
-| Ctrl+Shift+T / D / E | New tab / split right / split down | Existing [V] |
+| Ctrl+Alt+arrows | Focus pane in that direction, wrapping (`session.focus_direction`) | Built. Free in COSMIC defaults [V], leaving Alt+arrows to programs |
+| Ctrl+Shift+T / D, Ctrl+Alt+D or Ctrl+Shift+E | New tab / split right / split down | Built (Ctrl+Alt+D matches the core) |
+| Ctrl+Shift+X | Copy mode (7.6) | Built, matching the core's Linux default (⇧⌘C on macOS) |
+| Ctrl+Shift+↑ / ↓ | Previous / next shell prompt | Built (requires shell prompt marks such as fish 4) |
+| Shift+PageUp / PageDown | Scroll 20 lines | Built, matching the core |
+| Ctrl+Shift+Space | Pane commands: opens the palette, since libcosmic's pane menu opens only on a click | Built (deviates from the core's pane menu) |
 | Ctrl+Shift+Enter | Zoom pane (shared; toast says so) | Existing [V] |
 | Ctrl+Shift+S | Fit pane here / give size back | |
 | Ctrl+Shift+W | Close pane (policy in 15) | |
 | Ctrl+Shift+C / V / F | Copy / paste / find | Convention |
-| Ctrl+Shift+R | Reconnect the focused box now | |
-| Ctrl+Shift+B | Sidebar | |
+| Ctrl+Shift+R | Reconnect the focused pane's terminal stream | Built, matching the core |
+| Ctrl+Shift+B | Sidebar (Left layout only, since Above has none) | Built |
 | Ctrl+F6, Ctrl+Shift+F6 | Cycle regions: panes, tabs, sidebar, header, inbox | Bare F6 belongs to htop and mc |
-| Ctrl+, | Settings | cosmic-term [V] |
+| Ctrl+, | Settings (the Terminal page) | Built (cosmic-term [V]) |
+| Ctrl+= / - / 0 | Larger / smaller / default text size (Ctrl+Shift+- stays Ctrl+_ for programs) | Built |
 
 Programs using the kitty keyboard protocol can see Ctrl+Shift chords; all bindings will be rebindable and "Send next key to the terminal" is a switcher command. COSMIC's own Super chords (focus, move, workspaces, Super+Q close [V]) are untouched; Super+Q needs no confirmation because closing ends nothing.
 

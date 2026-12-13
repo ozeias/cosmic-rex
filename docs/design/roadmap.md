@@ -165,7 +165,7 @@ Usability check: with the phone app, switch tabs while typing a long command her
 
 ## Later, unordered
 
-Per-box "careful" mode and multi-line paste confirmation, copy mode (find in the terminal is built), rebinding UI, mute and mark-unread per tab, port forwarding, file drop, floating layers.
+Per-box "careful" mode and multi-line paste confirmation, copy mode `f`/`t` character motions (not in the core yet, while find and copy mode are built), rebinding UI, mute and mark-unread per tab, port forwarding, file drop, floating layers.
 
 ## Checks that can end or reshape the plan
 

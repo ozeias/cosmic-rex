@@ -153,6 +153,8 @@ pub struct PaneView {
     pub guess: String,
     /// It fills the tab while the tab's other panes wait behind it.
     pub zoomed: bool,
+    /// Highest copy-mode epoch ended by the backend (for example on screen switch or reconnect).
+    pub copy_ended: u64,
 }
 
 impl PaneLink {
@@ -200,6 +202,8 @@ pub struct Snapshot {
     pub queued: Vec<crate::Queued>,
     /// Server metadata from `server.version` and `server.status` (None for local shells and demo).
     pub server: Option<ServerView>,
+    /// Copy-mode yanks produced since the last snapshot, drained once.
+    pub yanks: Vec<crate::Yank>,
 }
 
 /// Sanitized metadata reported by a Rex server. Fields may be None on older servers.
@@ -344,7 +348,7 @@ impl Snapshot {
             panes: panes
                 .into_iter()
                 .map(|p| {
-                    let (frame, link) = match m.terminals.get(&p.block) {
+                    let (frame, link, copy_ended) = match m.terminals.get(&p.block) {
                         Some(c) => {
                             let t = c.model.lock().expect("terminal model");
                             let link = if m.connected && t.connected && t.control_connected {
@@ -352,10 +356,10 @@ impl Snapshot {
                             } else {
                                 PaneLink::down(t.frame.is_some())
                             };
-                            (t.frame.clone().map(Frame), link)
+                            (t.frame.clone().map(Frame), link, t.copy_ended_epoch)
                         }
-                        None if creator(window, &p.block) == Some(TERMINAL) => (None, PaneLink::Loading),
-                        None => (None, PaneLink::NotTerminal),
+                        None if creator(window, &p.block) == Some(TERMINAL) => (None, PaneLink::Loading, 0),
+                        None => (None, PaneLink::NotTerminal, 0),
                     };
                     PaneView {
                         focused: focused == Some(p.block.as_str()),
@@ -373,6 +377,7 @@ impl Snapshot {
                         block: p.block,
                         rect: p.rect,
                         frame,
+                        copy_ended,
                     }
                 })
                 .collect(),
@@ -385,6 +390,7 @@ impl Snapshot {
             prompt: None,
             queued: Vec::new(),
             server: ServerView::new(m),
+            yanks: Vec::new(),
         }
     }
 }

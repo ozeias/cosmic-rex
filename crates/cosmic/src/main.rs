@@ -3,9 +3,11 @@
 mod activity;
 mod claim;
 mod contrast;
+mod copy;
 mod find;
 mod grid;
 mod keys;
+mod nav;
 mod notify;
 mod pages;
 mod palette;
@@ -25,7 +27,7 @@ use futures_util::StreamExt as _;
 use grid::{Action, Cache, Grid, Identity, Metrics, Shortcut, Tab};
 use rex_backend::{
     Answer as PromptAnswer, PromptKind, Queued,
-    Agent, AgentState, AnswerKey, BoxConfig, Boxes, Host, Outcome, PaneView, Question, Reply, Snapshot, Split, KeyCheck, KeyState, Problem, HostKey, Started, TailnetMachine, Wake,
+    Agent, AgentState, AnswerKey, BoxConfig, Boxes, CopyOp, Host, Outcome, PaneView, Question, Reply, Snapshot, Split, KeyCheck, KeyState, Problem, HostKey, Started, TailnetMachine, Wake, Yank,
     demo::Demo,
 };
 use std::{
@@ -42,6 +44,8 @@ const FONT_STEP: f32 = 1.0;
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// Delay before Enter submits a newly opened prompt so a stray Enter doesn't accidentally answer it.
 const ENTER_GUARD: Duration = Duration::from_millis(300);
+/// Lines scrolled per Shift+PageUp or Shift+PageDown.
+const PAGE: isize = 20;
 const FONT_DEFAULT: f32 = 14.0;
 /// cosmic-config schema version and keys for persisted settings.
 const SETTINGS_VERSION: u64 = 1;
@@ -53,10 +57,15 @@ const FONT_KEY: &str = "terminal_font";
 const FONT_SIZE_KEY: &str = "font_size";
 const ALL_FONTS_KEY: &str = "all_fonts";
 const VIM_KEY: &str = "vim_motions";
+const COPY_ON_SELECT_KEY: &str = "copy_on_selection";
+const COPY_SHINE_KEY: &str = "copy_animation";
 /// Sanity bound for persisted font family names.
 const FAMILY_MAX: usize = 200;
 fn switcher_filter() -> widget::Id {
     widget::Id::new("session-filter")
+}
+fn switcher_list() -> widget::Id {
+    widget::Id::new("session-list")
 }
 fn palette_filter() -> widget::Id {
     widget::Id::new("palette-filter")
@@ -66,6 +75,11 @@ fn palette_list() -> widget::Id {
 }
 fn find_input(key: &FindKey) -> widget::Id {
     widget::Id::new(format!("find:{}:{}", key.0, key.1))
+}
+/// Clear widget text-input focus so keystrokes return to terminals.
+fn unfocus<M: Send + 'static>() -> cosmic::iced::Task<M> {
+    use cosmic::iced::{core::widget::operation::focusable, runtime};
+    runtime::task::effect(runtime::Action::widget(focusable::unfocus()))
 }
 
 /// `(box_id, block_id)` key for per-pane find state.
@@ -111,6 +125,9 @@ struct Args {
     /// With --demo: open a pane with an active search
     #[arg(long, requires = "demo")]
     find: bool,
+    /// With --demo: show a pane in copy mode with a selection and copy animation
+    #[arg(long, requires = "demo")]
+    copy: bool,
     /// Start with the inbox open
     #[arg(long)]
     inbox: bool,
@@ -186,6 +203,10 @@ enum Message {
     AllFonts(bool),
     FontSize(f32),
     Vim(bool),
+    CopyOnSelect(bool),
+    CopyShine(bool),
+    /// Finish leaving copy mode after the copy animation completes.
+    CopyEnd(FindKey, u64),
     Notifications(activity::Settings),
     TestNotification,
     Notified(notify::Event),
@@ -412,9 +433,7 @@ struct App {
     palette: Option<Palette>,
     /// Last prompt call_id opened per box so each prompt opens once.
     prompted: std::collections::HashMap<String, String>,
-    finds: std::collections::HashMap<FindKey, find::Find>,
-    /// Most recently focused find input for Enter and Escape handling.
-    find_last: Option<FindKey>,
+    finds: find::Finds<FindKey>,
     toolbar: ui::Toolbar,
     /// Last active (endpoint, session_id), persisted to cosmic-config.
     last: Option<(String, String)>,
@@ -423,7 +442,22 @@ struct App {
     primary: Option<(String, String, u64)>,
     /// Why the last copy did not happen.
     copy_problem: Option<String>,
+    copy: Option<copy::Session>,
+    copy_epoch: u64,
+    /// Suppresses the rest of the click gesture that exited copy mode.
+    copy_click: bool,
+    shine: Option<(String, grid::Shine)>,
+    copy_on_select: bool,
+    copy_shine: bool,
     started: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    Now,
+    /// Wait for the copy animation before scrolling back.
+    AfterShine,
+    Ended,
 }
 
 impl App {
@@ -468,14 +502,204 @@ impl App {
         self.here()?.1.panes.iter().find(|p| p.block == block)
     }
 
-    /// Put this pane's selection on the clipboard. Nothing is selected: nothing happens.
+    /// Copy the pane's current selection (or copy-mode selection) to the clipboard.
     fn copy(&mut self, block: &str) -> Task<Message> {
-        let Some(frame) = self.pane(block).and_then(|p| p.frame.clone()) else { return Task::none() };
+        if self.copy.is_some() {
+            // Enter copies only a selection and never starts `yy`.
+            return self.copy_key(None, copy::Key::Enter);
+        }
+        let (Some(id), Some(frame)) = (self.current.clone(), self.pane(block).and_then(|p| p.frame.clone())) else {
+            return Task::none();
+        };
         self.copy_problem = frame.selection_error().map(|e| format!("Not copied: {e}"));
-        frame.selected_text().map_or_else(Task::none, |text| clipboard::write(text.to_owned()))
+        let Some(text) = frame.selected_text() else { return Task::none() };
+        self.shine_on(&id, grid::Shine::selection(block, &frame));
+        clipboard::write(text.to_owned())
     }
 
-    /// The selection just made, once a frame of it has arrived, as the primary selection.
+    fn shine_on(&mut self, id: &str, shine: grid::Shine) -> bool {
+        let shines = self.copy_shine && !shine.spans.is_empty();
+        if shines {
+            self.shine = Some((id.to_owned(), shine));
+        }
+        shines
+    }
+
+    fn pane_key(&self, pane: Option<&str>) -> Option<FindKey> {
+        match pane {
+            Some(block) => self.current.clone().map(|id| (id, block.to_owned())),
+            None => self.focused_pane(),
+        }
+    }
+
+    /// Enter copy mode on a live pane, or reclaim keyboard focus from its find bar.
+    fn begin_copy(&mut self, key: FindKey) -> Task<Message> {
+        if self.copy.as_ref().is_some_and(|c| c.key == key) {
+            if let Some(find) = self.finds.get_mut(&key) {
+                find.focused = false;
+            }
+            return unfocus();
+        }
+        if !self.panes().iter().any(|p| p.block == key.1 && p.live() && p.frame.is_some()) {
+            self.copy_problem = Some("Copy mode needs a connected terminal with something in it.".to_owned());
+            return Task::none();
+        }
+        let ended = self.end_copy(Ending::Now);
+        self.copy_problem = None;
+        self.copy_epoch += 1;
+        let session = copy::Session::new(key, self.copy_epoch);
+        let begun = self.send_copy(&session.key, session.epoch, CopyOp::Begin, None);
+        if let Some(find) = self.finds.get_mut(&session.key) {
+            find.focused = false;
+        }
+        self.copy = Some(session);
+        Task::batch([ended, begun, unfocus()])
+    }
+
+    fn send_copy(&mut self, key: &FindKey, epoch: u64, op: CopyOp, rows: Option<u16>) -> Task<Message> {
+        if let Some(demo) = &mut self.demo {
+            let yank = demo.copy_mode(&key.1, epoch, op);
+            return yank.map_or_else(Task::none, |yank| self.yanked(&key.0, yank));
+        }
+        if let Some(host) = self.boxes.host(&key.0) {
+            host.copy_mode(&key.1, epoch, op, rows);
+        }
+        Task::none()
+    }
+
+    /// Write yanked copy-mode text to the clipboard and primary selection while its box is shown.
+    fn yanked(&self, id: &str, yank: Yank) -> Task<Message> {
+        if self.current.as_deref() != Some(id) || yank.text.is_empty() {
+            return Task::none();
+        }
+        Task::batch([clipboard::write_primary(yank.text.clone()), clipboard::write(yank.text)])
+    }
+
+    fn end_copy(&mut self, ending: Ending) -> Task<Message> {
+        let Some(c) = self.copy.take() else { return Task::none() };
+        let closed = match self.finds.close(&c.key).filter(|_| c.opened_search) {
+            Some(act) => self.find_act(&c.key, act),
+            None => Task::none(),
+        };
+        let end = match ending {
+            Ending::Now => self.send_copy(&c.key, c.epoch, CopyOp::End, None),
+            Ending::AfterShine => {
+                let (key, epoch) = (c.key, c.epoch);
+                Task::perform(rex_backend::pause(grid::SHINE), move |()| {
+                    cosmic::Action::App(Message::CopyEnd(key.clone(), epoch))
+                })
+            }
+            Ending::Ended => Task::none(),
+        };
+        Task::batch([closed, end])
+    }
+
+    /// Exit copy mode if its pane disappears, loses focus/link, or ended it in the backend.
+    fn reconcile_copy(&mut self) -> Task<Message> {
+        let Some(c) = &self.copy else { return Task::none() };
+        let pane = (self.current.as_ref() == Some(&c.key.0))
+            .then(|| self.panes().into_iter().find(|p| p.block == c.key.1))
+            .flatten();
+        match pane {
+            Some(p) if p.copy_ended >= c.epoch => self.end_copy(Ending::Ended),
+            Some(p) if p.focused && p.live() && p.frame.is_some() => Task::none(),
+            _ => self.end_copy(Ending::Now),
+        }
+    }
+
+    fn copy_key(&mut self, block: Option<&str>, key: copy::Key) -> Task<Message> {
+        self.copy_key_rows(block, key, None)
+    }
+
+    fn copy_key_rows(&mut self, block: Option<&str>, key: copy::Key, rows: Option<u16>) -> Task<Message> {
+        let Some(c) = self.copy.as_mut().filter(|c| block.is_none_or(|b| b == c.key.1)) else { return Task::none() };
+        let effects = c.press(key);
+        let (key, epoch) = (c.key.clone(), c.epoch);
+        let mut tasks = Vec::new();
+        let mut shone = false;
+        for effect in effects {
+            match effect {
+                copy::Effect::Op(op) => {
+                    if matches!(op, CopyOp::Yank | CopyOp::YankLine(_)) {
+                        shone = self.shine_yank(&key, op);
+                    }
+                    tasks.push(self.send_copy(&key, epoch, op, rows));
+                }
+                copy::Effect::Exit => tasks.push(self.end_copy(if shone { Ending::AfterShine } else { Ending::Now })),
+                copy::Effect::Search(_) => {
+                    let act = self.finds.fresh(key.clone());
+                    tasks.push(self.find_act(&key, find::Act::Search(String::new())));
+                    tasks.push(self.find_act(&key, act));
+                }
+                copy::Effect::Again { older, count } => tasks.push(self.copy_again(&key, epoch, older, count)),
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    /// Start the copy animation over the current selection or yanked lines.
+    fn shine_yank(&mut self, key: &FindKey, op: CopyOp) -> bool {
+        let Some(frame) = self.panes().into_iter().find(|p| p.block == key.1).and_then(|p| p.frame) else { return false };
+        let shine = match (op, frame.copy()) {
+            (CopyOp::YankLine(count), Some(view)) => {
+                grid::Shine::lines(&key.1, &frame, usize::from(view.cursor.1), count as usize)
+            }
+            _ => grid::Shine::selection(&key.1, &frame),
+        };
+        self.shine_on(&key.0, shine)
+    }
+
+    /// Handle `n`/`N` in copy mode, reopening the last search if needed.
+    fn copy_again(&mut self, key: &FindKey, epoch: u64, older: bool, count: u32) -> Task<Message> {
+        if self.finds.query(key).is_some() {
+            let steps: Vec<_> = (0..count).map(|_| self.find_act(key, find::Act::Step(older))).collect();
+            return Task::batch(steps);
+        }
+        let Some(act) = self.finds.again(key) else { return Task::none() };
+        if let Some(c) = &mut self.copy {
+            c.opened_search = true;
+        }
+        let mut tasks = vec![self.find_act(key, act), self.send_copy(key, epoch, CopyOp::ToMatch, None)];
+        // Search starts on the newest match, so stepping upward already covers the first match.
+        let extra = if older { count.saturating_sub(1) } else { count };
+        tasks.extend((0..extra).map(|_| self.find_act(key, find::Act::Step(older))));
+        Task::batch(tasks)
+    }
+
+    fn copy_on(&self, id: &str, block: &str) -> bool {
+        self.copy.as_ref().is_some_and(|c| c.key.0 == id && c.key.1 == block)
+    }
+
+    fn copy_here(&self, block: &str) -> bool {
+        self.current.as_deref().is_some_and(|id| self.copy_on(id, block))
+    }
+
+    /// Confirm a copy-mode search on Enter, moving the cursor to the match or closing if empty.
+    fn confirm_copy_search(&mut self, key: FindKey) -> Task<Message> {
+        let Some(text) = self.finds.query(&key).map(str::to_owned) else {
+            self.search_closed(&key);
+            let act = self.finds.close(&key);
+            return act.map_or_else(Task::none, |act| self.find_act(&key, act));
+        };
+        if let Some(find) = self.finds.get_mut(&key) {
+            find.last = text;
+            find.focused = false;
+        }
+        Task::batch([unfocus(), self.copy_op(CopyOp::ToMatch)])
+    }
+
+    fn search_closed(&mut self, key: &FindKey) {
+        if let Some(c) = self.copy.as_mut().filter(|c| c.key == *key) {
+            c.opened_search = false;
+        }
+    }
+
+    fn copy_op(&mut self, op: CopyOp) -> Task<Message> {
+        let Some((key, epoch)) = self.copy.as_ref().map(|c| (c.key.clone(), c.epoch)) else { return Task::none() };
+        self.send_copy(&key, epoch, op, None)
+    }
+
+    /// Sync a completed pointer selection to primary selection and (when enabled) the clipboard.
     fn offer_primary(&mut self) -> Task<Message> {
         let Some((id, block, revision)) = self.primary.clone() else { return Task::none() };
         let Some(frame) = self
@@ -490,7 +714,14 @@ impl App {
             return Task::none();
         }
         self.primary = None;
-        frame.selected_text().map_or_else(Task::none, |text| clipboard::write_primary(text.to_owned()))
+        let Some(text) = frame.selected_text() else { return Task::none() };
+        let primary = clipboard::write_primary(text.to_owned());
+        // Only write the clipboard while this window is focused, matching the core.
+        if !self.copy_on_select || self.focus.is_empty() {
+            return primary;
+        }
+        self.shine_on(&id, grid::Shine::selection(&block, &frame));
+        Task::batch([primary, clipboard::write(text.to_owned())])
     }
 
     /// Take new snapshots of every box.
@@ -593,7 +824,7 @@ impl App {
             }
             self.track_all();
         }
-        self.retitle()
+        Task::batch([self.reconcile_copy(), self.retitle()])
     }
 
     fn panes(&self) -> Vec<PaneView> {
@@ -715,13 +946,34 @@ impl App {
             Shortcut::FontSmaller => return self.update(Message::View(ui::ViewCommand::Smaller)),
             Shortcut::FontReset => return self.update(Message::View(ui::ViewCommand::Reset)),
             Shortcut::Find => {
-                let key = match pane {
-                    Some(block) => self.current.clone().map(|id| (id, block.to_owned())),
-                    None => self.focused_pane(),
-                };
-                let Some(key) = key else { return Task::none() };
-                let act = self.finds.entry(key.clone()).or_default().open();
+                let Some(key) = self.pane_key(pane) else { return Task::none() };
+                // Reuse copy-mode `/` search.
+                if self.copy_on(&key.0, &key.1) {
+                    return self.copy_key(Some(&key.1), copy::Key::Char('/'));
+                }
+                let act = self.finds.open(key.clone());
                 return self.find_act(&key, act);
+            }
+            Shortcut::CopyMode => {
+                return self.pane_key(pane).map_or_else(Task::none, |key| self.begin_copy(key));
+            }
+            Shortcut::Copy if self.copy.is_some() => return self.copy(""),
+            // Ignore paste while in copy mode.
+            Shortcut::Paste if self.copy.is_some() => return Task::none(),
+            Shortcut::TabAcross(next) => return self.tab_across(next),
+            // Open palette for pane actions since libcosmic context menus require a click.
+            Shortcut::PaneMenu => return self.update(Message::TogglePalette),
+            Shortcut::Settings => {
+                self.switcher = None;
+                self.show_page(pages::Page::Terminal);
+                return Task::none();
+            }
+            // Above layout has no sidebar.
+            Shortcut::Sidebar => {
+                if self.toolbar == ui::Toolbar::Left {
+                    self.core.nav_bar_toggle();
+                }
+                return Task::none();
             }
             _ => {}
         }
@@ -765,6 +1017,31 @@ impl App {
             Shortcut::NewTab => host.new_tab(session, block),
             Shortcut::SplitRight => host.split(session, block, Split::Right),
             Shortcut::SplitDown => host.split(session, block, Split::Down),
+            Shortcut::Tab(next) => {
+                let open: Vec<&str> = (now.tabs.iter()).filter(|t| !self.closing(&t.id)).map(|t| t.id.as_str()).collect();
+                let window = now.tab.as_deref().and_then(|tab| nav::beside(&open, tab, next)).map(str::to_owned);
+                return window.map_or_else(Task::none, |window| self.update(Message::Tab(window)));
+            }
+            Shortcut::MoveTab(right) => {
+                let order: Vec<&str> = now.tabs.iter().map(|t| t.id.as_str()).collect();
+                if let Some(window) = now.tab.as_deref()
+                    && let Some(before) = nav::moved(&order, window, right)
+                {
+                    host.move_tab(session, window, before.as_deref());
+                }
+            }
+            Shortcut::FocusPane(side) => host.focus_side(session, block, side),
+            Shortcut::Page(down) => host.scroll(block, if down { PAGE } else { -PAGE }),
+            // Exit copy mode before jumping prompts.
+            Shortcut::Prompt(older) => {
+                let block = block.to_owned();
+                let ended = self.end_copy(Ending::Now);
+                if let Some(host) = self.host() {
+                    host.prompt_step(&block, older);
+                }
+                return ended;
+            }
+            Shortcut::Reconnect => host.reconnect_pane(block),
             Shortcut::Agents
             | Shortcut::FontBigger
             | Shortcut::FontSmaller
@@ -773,7 +1050,12 @@ impl App {
             | Shortcut::Palette
             | Shortcut::NewSession
             | Shortcut::Find
-            | Shortcut::Number(_) => {}
+            | Shortcut::Number(_)
+            | Shortcut::CopyMode
+            | Shortcut::TabAcross(_)
+            | Shortcut::PaneMenu
+            | Shortcut::Settings
+            | Shortcut::Sidebar => {}
         }
         Task::none()
     }
@@ -786,7 +1068,7 @@ impl App {
 
     fn find_focused(&self) -> Option<&FindKey> {
         let id = self.current.as_ref()?;
-        self.finds.iter().find(|((b, _), f)| b == id && f.bar.is_some() && f.focused).map(|(key, _)| key)
+        self.finds.holding(|(b, _)| b == id)
     }
 
     fn find_act(&mut self, key: &FindKey, act: find::Act) -> Task<Message> {
@@ -810,8 +1092,37 @@ impl App {
 
     fn find_step(&mut self, key: Option<FindKey>, older: bool) -> Task<Message> {
         let Some(key) = key.or_else(|| self.focused_pane()) else { return Task::none() };
-        let act = self.finds.entry(key.clone()).or_default().step(older);
+        let act = self.finds.step(key.clone(), older);
         self.find_act(&key, act)
+    }
+
+    /// Cycle tabs across all connected boxes (unfocused sessions count as a single stop).
+    fn tab_across(&mut self, next: bool) -> Task<Message> {
+        let mut stops = Vec::new();
+        for config in self.configs() {
+            let Some(now) = self.snapshot(&config.id).filter(|s| s.connected) else { continue };
+            let here = self.current.as_ref() == Some(&config.id);
+            for session in &now.sessions {
+                let stop = |window| nav::Stop { id: config.id.clone(), session: session.id.clone(), window };
+                if now.session.as_ref() == Some(&session.id) && !now.tabs.is_empty() {
+                    let open = now.tabs.iter().filter(|t| !(here && self.closing(&t.id)));
+                    stops.extend(open.map(|t| stop(Some(t.id.clone()))));
+                } else {
+                    stops.push(stop(None));
+                }
+            }
+        }
+        let current = self.here().and_then(|(config, now)| {
+            Some(nav::Stop { id: config.id.clone(), session: now.session.clone()?, window: now.tab.clone() })
+        });
+        let Some(to) = nav::across(&stops, current.as_ref(), next).cloned() else { return Task::none() };
+        match to.window {
+            Some(window) if current.is_some_and(|c| c.id == to.id && c.session == to.session) => {
+                self.update(Message::Tab(window))
+            }
+            Some(window) => self.update(Message::OpenAgent(to.id, to.session, window)),
+            None => self.update(Message::OpenSession(to.id, to.session)),
+        }
     }
 
     fn rows(&self) -> Vec<ui::BoxRow<'_>> {
@@ -892,8 +1203,10 @@ impl App {
     fn requests(&mut self, id: &str) -> Task<Message> {
         let Some(at) = self.now.iter().position(|(b, _)| b == id) else { return Task::none() };
         let queued = std::mem::take(&mut self.now[at].1.queued);
+        let yanks = std::mem::take(&mut self.now[at].1.yanks);
         let prompt = self.now[at].1.prompt.as_ref().map(|a| a.prompt.clone());
-        let mut tasks = Vec::new();
+        let mut tasks: Vec<_> = yanks.into_iter().map(|yank| self.yanked(id, yank)).collect();
+        tasks.push(self.reconcile_copy());
         // Ignore queued client actions from background boxes.
         if self.current.as_deref() == Some(id) {
             for request in queued {
@@ -986,6 +1299,7 @@ impl App {
             C::Page(page) => self.update(Message::View(ui::ViewCommand::Page(page))),
             C::AddHost => self.update(Message::AddBox),
             C::TestNotification => self.update(Message::TestNotification),
+            C::Key(shortcut) => self.shortcut(shortcut),
             C::Server(name) => {
                 if let Some(host) = self.host() {
                     host.run_action(&name, session.as_deref(), focused.as_deref());
@@ -1145,6 +1459,8 @@ impl Application for App {
             .and_then(|key| ui::Toolbar::from_key(&key))
             .unwrap_or_default();
         let vim = settings.as_ref().and_then(|s| s.get::<bool>(VIM_KEY).ok()).unwrap_or(true);
+        let copy_on_select = settings.as_ref().and_then(|s| s.get::<bool>(COPY_ON_SELECT_KEY).ok()).unwrap_or(true);
+        let copy_shine = settings.as_ref().and_then(|s| s.get::<bool>(COPY_SHINE_KEY).ok()).unwrap_or(true);
         let notifications = activity::Settings::load(|key| settings.as_ref()?.get::<bool>(key).ok());
         let all_fonts = settings.as_ref().and_then(|s| s.get::<bool>(ALL_FONTS_KEY).ok()).unwrap_or(false);
         let font = settings.as_ref().and_then(|s| s.get::<String>(FONT_KEY).ok()).filter(|f| f.len() <= FAMILY_MAX).unwrap_or_default();
@@ -1194,12 +1510,17 @@ impl Application for App {
             switcher: None,
             palette: None,
             prompted: std::collections::HashMap::new(),
-            finds: std::collections::HashMap::new(),
-            find_last: None,
+            finds: find::Finds::default(),
             toolbar,
             last,
             primary: None,
             copy_problem: None,
+            copy: None,
+            copy_epoch: 0,
+            copy_click: false,
+            shine: None,
+            copy_on_select,
+            copy_shine,
             started: Instant::now(),
             core,
             args,
@@ -1234,11 +1555,30 @@ impl Application for App {
             && let Some(id) = app.current.clone()
         {
             let key = (id, "demo:busy".to_owned());
-            let find = app.finds.entry(key.clone()).or_default();
-            find.last = "test".to_owned();
-            let act = find.step(true);
+            // Searched and closed earlier, so Find next brings it back as the palette would.
+            let _ = app.finds.open(key.clone());
+            let _ = app.finds.typed(&key, "test".to_owned());
+            let _ = app.finds.close(&key);
+            let act = app.finds.step(key.clone(), true);
             let _ = app.find_act(&key, act);
             let _ = app.find_act(&key, find::Act::Step(true));
+        }
+        if app.args.copy
+            && let Some(id) = app.current.clone()
+        {
+            // Two lines picked in copy mode, and the shine of a copy crossing them.
+            let block = "demo:busy";
+            let _ = app.begin_copy((id.clone(), block.to_owned()));
+            for key in ['k', 'k', 'V', 'j'] {
+                let _ = app.copy_key(Some(block), copy::Key::Char(key));
+            }
+            if let Some(frame) = app.panes().into_iter().find(|p| p.block == block).and_then(|p| p.frame) {
+                let mut shine = grid::Shine::selection(block, &frame);
+                // Halfway across when --bench takes its screenshot.
+                let wait = Duration::from_secs(app.args.bench.unwrap_or(0));
+                shine.started = Instant::now() + wait.saturating_sub(grid::SHINE / 2);
+                app.shine_on(&id, shine);
+            }
         }
         if !app.args.demo && app.args.endpoint.is_none() {
             let started = Task::perform(rex_backend::start_local_server(), |r| {
@@ -1350,6 +1690,8 @@ impl Application for App {
                 size: self.base_size,
                 sizes: (FONT_MIN, FONT_MAX),
                 contrast: self.contrast,
+                copy_on_select: self.copy_on_select,
+                copy_shine: self.copy_shine,
             }),
             Page::Shortcuts => pages::shortcuts(),
         };
@@ -1698,7 +2040,7 @@ impl Application for App {
             }));
         }
         if self.find_focused().is_some() {
-            all.push(cosmic::iced::event::listen_with(|event, _, _| find_key(event)));
+            all.push(cosmic::iced::event::listen_with(|event, status, _| find_key(event, status)));
         }
         if self.args.stress {
             all.push(cosmic::iced::time::every(Duration::from_millis(16)).map(|_| Message::DemoTick));
@@ -1746,6 +2088,32 @@ impl Application for App {
                     host.resize(&block, cols, rows, (cell.width.round() as u16, cell.height.round() as u16));
                 }
             }
+            Message::Grid(Action::CopyKey(block, key, rows)) => return self.copy_key_rows(Some(&block), key, rows),
+            // Scroll copy mode's view while keeping its cursor on screen.
+            Message::Grid(Action::Scroll(block, lines)) if self.copy_here(&block) => {
+                return self.copy_op(CopyOp::Scroll(lines.clamp(-9999, 9999) as i32));
+            }
+            Message::Grid(Action::Wheel(block, _, _, lines)) if self.copy_here(&block) => {
+                return self.copy_op(CopyOp::Scroll(lines));
+            }
+            // Clicking exits copy mode and swallows the rest of that click gesture.
+            Message::Grid(Action::Select(_, step, _)) if self.copy.is_some() || self.copy_click => match step {
+                rex_backend::Select::Press(_) => {
+                    self.copy_click = true;
+                    return self.end_copy(Ending::Now);
+                }
+                rex_backend::Select::Release => self.copy_click = false,
+                _ => {}
+            },
+            Message::Grid(Action::Mouse(_, report, ..)) if self.copy.is_some() || self.copy_click => match report {
+                rex_backend::Mouse::Press(rex_backend::Button::Left) => {
+                    self.copy_click = true;
+                    return self.end_copy(Ending::Now);
+                }
+                rex_backend::Mouse::Release(rex_backend::Button::Left) => self.copy_click = false,
+                _ => {}
+            },
+            Message::Grid(Action::PastePrimary(_)) if self.copy.is_some() => {}
             Message::Grid(Action::FindCorner(block, corner)) => {
                 if let Some(id) = self.current.clone()
                     && let Some(find) = self.finds.get_mut(&(id, block))
@@ -1787,9 +2155,16 @@ impl Application for App {
                         return clipboard::read_primary()
                             .map(move |t| cosmic::Action::App(Message::Pasted(id.clone(), block.clone(), t)));
                     }
-                    Action::Resize(..) | Action::Shortcut(_) | Action::Fit(_) | Action::Pane(..) | Action::FindCorner(..) => {}
+                    Action::Resize(..)
+                    | Action::Shortcut(_)
+                    | Action::Fit(_)
+                    | Action::Pane(..)
+                    | Action::FindCorner(..)
+                    | Action::CopyKey(..) => {}
                 }
             }
+            // Drop clipboard reads that complete after entering copy mode.
+            Message::Pasted(..) if self.copy.is_some() => {}
             Message::Pasted(id, block, text) => {
                 if let (Some(host), Some(text)) =
                     (self.boxes.host(&id), text.filter(|t| !t.is_empty()))
@@ -1882,6 +2257,8 @@ impl Application for App {
                 match command {
                     ui::PaneCommand::Copy => return self.copy(&block),
                     ui::PaneCommand::Paste => return on(self, Shortcut::Paste),
+                    // Keep copy mode's selection and screen intact.
+                    ui::PaneCommand::SelectAll | ui::PaneCommand::Clear if self.copy.is_some() => {}
                     ui::PaneCommand::SelectAll => {
                         if let Some(host) = self.host() {
                             let nowhere = rex_backend::Pointer { cell: (0, 0), position: (0.0, 0.0), cell_width: 1.0, height: 1.0 };
@@ -2057,6 +2434,19 @@ impl Application for App {
                 self.vim = on;
                 self.save("the Vim motions setting", |s| s.set(VIM_KEY, on));
             }
+            Message::CopyOnSelect(on) => {
+                self.copy_on_select = on;
+                self.save("the copy on selection setting", |s| s.set(COPY_ON_SELECT_KEY, on));
+            }
+            Message::CopyShine(on) => {
+                self.copy_shine = on;
+                if !on {
+                    self.shine = None;
+                }
+                self.save("the copy animation setting", |s| s.set(COPY_SHINE_KEY, on));
+            }
+            // An End from an earlier copy mode is ignored by a pane in a newer one.
+            Message::CopyEnd(key, epoch) => return self.send_copy(&key, epoch, CopyOp::End, None),
             Message::Notifications(new) => {
                 for (key, on) in new.changes(self.notifications) {
                     self.save("a notification setting", |s| s.set(key, on));
@@ -2320,7 +2710,7 @@ impl Application for App {
             }
             Message::MenuMove(step) => {
                 if let Some(open) = &self.palette {
-                    let (at, last) = if let Some(ask) = &open.ask {
+                    let (at, rows) = if let Some(ask) = &open.ask {
                         let rows = self.pick_rows();
                         let from = palette::pick_highlight(&rows, ask.cursor.as_ref());
                         let cursor = palette::moved(&rows, from.as_ref(), step);
@@ -2339,16 +2729,17 @@ impl Application for App {
                         }
                         (at, rows.len())
                     };
-                    let (at, last) = (at.unwrap_or(0), last.saturating_sub(1).max(1));
-                    // Scroll proportionally so the highlighted palette row stays in view.
-                    let y = at as f32 / last as f32;
-                    return scrollable::snap_to(palette_list(), scrollable::RelativeOffset { x: None, y: Some(y) });
+                    return snap_to(palette_list(), at, rows);
                 }
                 let Some(open) = &self.switcher else { return Task::none() };
-                let cursor = self.menu(&open.filter).moved(open.cursor.as_ref(), step);
+                let menu = self.menu(&open.filter);
+                let cursor = menu.moved(open.cursor.as_ref(), step);
+                let rows = menu.rows();
+                let at = cursor.as_ref().and_then(|c| rows.iter().position(|r| r == c));
                 if let Some(open) = &mut self.switcher {
                     open.cursor = cursor;
                 }
+                return snap_to(switcher_list(), at, rows.len());
             }
             Message::MenuVim(step) => {
                 if self.vim {
@@ -2398,19 +2789,11 @@ impl Application for App {
             Message::Run(command) => return self.run(command),
             Message::PickRow(pick) => self.choose(pick),
             Message::FindText(key, text) => {
-                let act = self.finds.get_mut(&key).and_then(|f| f.typed(text));
-                if let Some(act) = act {
+                if let Some(act) = self.finds.typed(&key, text) {
                     return self.find_act(&key, act);
                 }
             }
-            Message::FindFocus(key, focused) => {
-                if let Some(find) = self.finds.get_mut(&key) {
-                    find.focused = focused && find.bar.is_some();
-                    if find.focused {
-                        self.find_last = Some(key);
-                    }
-                }
-            }
+            Message::FindFocus(key, focused) => self.finds.focused(key, focused),
             // Return keyboard focus to the find input after clicking a bar button.
             Message::FindStep(Some(key), older) => {
                 let step = self.find_step(Some(key.clone()), older);
@@ -2418,26 +2801,29 @@ impl Application for App {
             }
             Message::FindStep(None, older) => return self.find_step(None, older),
             Message::FindEnter(newer) => {
-                if let Some(key) = self.find_last.clone() {
-                    return self.find_step(Some(key), !newer);
+                let Some(key) = self.finds.typing().cloned() else { return Task::none() };
+                if self.copy_on(&key.0, &key.1) {
+                    return self.confirm_copy_search(key);
                 }
+                return self.find_step(Some(key), !newer);
             }
+            // Escape closes only the find bar while staying in copy mode.
             Message::FindEscape => {
-                if let Some(key) = self.find_last.take() {
-                    return self.update(Message::CloseFind(key));
+                if let Some((key, act)) = self.finds.escape() {
+                    self.search_closed(&key);
+                    return self.find_act(&key, act);
                 }
             }
             Message::CloseFind(key) => {
-                let act = self.finds.get_mut(&key).and_then(find::Find::close);
-                if let Some(act) = act {
+                if let Some(act) = self.finds.close(&key) {
+                    self.search_closed(&key);
                     return self.find_act(&key, act);
                 }
             }
             Message::FocusFind(key) => {
-                let Some(find) = self.finds.get_mut(&key).filter(|f| f.bar.is_some()) else { return Task::none() };
-                find.focused = true;
-                self.find_last = Some(key.clone());
-                return widget::text_input::focus(find_input(&key));
+                if self.finds.take_keyboard(key.clone()) {
+                    return widget::text_input::focus(find_input(&key));
+                }
             }
             // Let active dialogs handle their own keyboard input.
             Message::Key(shortcut) if self.dialog.is_none() => return self.shortcut(shortcut),
@@ -2838,12 +3224,17 @@ impl App {
         let id = config.id.clone();
         let bars: Vec<(rex_backend::PaneView, find::Find)> = (panes.iter())
             .filter_map(|p| {
-                let find = self.finds.get(&(id.clone(), p.block.clone())).filter(|f| f.bar.is_some())?;
+                let find = self.finds.bar(&(id.clone(), p.block.clone()))?;
                 Some((p.clone(), find.clone()))
             })
             .collect();
         let corners = bars.iter().map(|(p, f)| (p.block.clone(), f.corner)).collect();
-        let grid = Grid::new(panes, identity, tab, &self.cache, self.metrics, Message::Grid).finds(corners);
+        let copy = self.copy.as_ref().filter(|c| c.key.0 == id).map(|c| (c.key.1.clone(), c.label()));
+        let shine = self.shine.as_ref().filter(|(b, _)| *b == id).map(|(_, s)| s.clone());
+        let grid = Grid::new(panes, identity, tab, &self.cache, self.metrics, Message::Grid)
+            .finds(corners)
+            .copy(copy)
+            .shine(shine);
         let grid = widget::context_menu(grid, Some(menu)).on_surface_action(Message::Surface);
         // A margin all round, as in Rex, so no card runs into the window's edge.
         if bars.is_empty() {
@@ -2916,19 +3307,29 @@ fn menu_key(event: cosmic::iced::Event, status: cosmic::iced::event::Status, rec
     }
 }
 
-/// Handle Enter and Escape in a focused find input (leaving Ctrl+Shift+Enter for Zoom).
-fn find_key(event: cosmic::iced::Event) -> Option<Message> {
-    use cosmic::iced::{Event, keyboard};
-    let Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(named), modifiers, .. }) = event else {
+/// Handle Enter, Escape, and app shortcuts (other than Copy/Paste) while a find input is focused.
+fn find_key(event: cosmic::iced::Event, status: cosmic::iced::event::Status) -> Option<Message> {
+    use cosmic::iced::{Event, event::Status, keyboard};
+    use keyboard::{Key, key::Named};
+    let Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, repeat, .. }) = event else {
         return None;
     };
-    match named {
-        keyboard::key::Named::Enter if !modifiers.control() && !modifiers.alt() && !modifiers.logo() => {
+    match key {
+        Key::Named(Named::Enter) if !modifiers.control() && !modifiers.alt() && !modifiers.logo() => {
             Some(Message::FindEnter(modifiers.shift()))
         }
-        keyboard::key::Named::Escape => Some(Message::FindEscape),
+        Key::Named(Named::Escape) => Some(Message::FindEscape),
+        _ if status == Status::Captured && !repeat => grid::shortcut(&physical_key, modifiers)
+            .filter(|s| !matches!(s, Shortcut::Copy | Shortcut::Paste))
+            .map(Message::Key),
         _ => None,
     }
+}
+
+fn snap_to(list: widget::Id, at: Option<usize>, rows: usize) -> Task<Message> {
+    let (at, last) = (at.unwrap_or(0), rows.saturating_sub(1).max(1));
+    let y = at as f32 / last as f32;
+    scrollable::snap_to(list, scrollable::RelativeOffset { x: None, y: Some(y) })
 }
 
 fn unix_now() -> u64 {

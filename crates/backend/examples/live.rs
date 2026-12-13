@@ -4,7 +4,7 @@
 //! A second client stands in for the Mac app. Prints nothing about any other session. Action
 //! prompts run against an isolated temporary server (see `Private`).
 use rex_backend::{
-    AgentState, Answer, AnswerKey, Host, Key, KeyAction, Outcome, Pointer, Progress, PromptKind, Queued, Reply, Select,
+    AgentState, Answer, AnswerKey, CopyOp, Host, Key, KeyAction, Outcome, Pointer, Progress, PromptKind, Queued, Reply, Select,
     Size, Snapshot, WaitingFor,
 };
 use rex_rune::connection::{HostCommand, HostConnection, HumanClose, NewSession, OwnMode};
@@ -348,6 +348,48 @@ fn acted(host: &Host, block: &str) -> Check {
     Ok(())
 }
 
+/// Verify remote copy mode (jump to match, yank line, exit) and OSC 133 prompt navigation.
+fn copied(host: &Host, block: &str) -> Check {
+    let frame = || host.snapshot().panes.first()?.frame.clone();
+    run(host, block, "clear; echo copy-$((6*7))-mark");
+    let row = until("the line to copy", 15, || screen(&host.snapshot()).lines().position(|l| l == "copy-42-mark"))?;
+    host.search(block, "copy-42-mark");
+    until("the match", 15, || frame()?.search_count().filter(|c| c.1 > 0))?;
+    host.copy_mode(block, 1, CopyOp::Begin, None);
+    host.copy_mode(block, 1, CopyOp::ToMatch, None);
+    until("copy mode's cursor on the match", 15, || {
+        frame()?.copy().filter(|v| usize::from(v.cursor.1) == row && v.epoch == 1)
+    })?;
+    pass("copy mode starts on the pane and goes to the search's match");
+    host.copy_mode(block, 1, CopyOp::YankLine(1), None);
+    let yank = until("the copied line", 15, || host.snapshot().yanks.into_iter().next())?;
+    ensure(yank.text == "copy-42-mark" && yank.block == block && yank.epoch == 1, "yy copies the cursor's line, once")?;
+    host.copy_mode(block, 1, CopyOp::End, None);
+    until("copy mode to end", 15, || frame().is_some_and(|f| f.copy().is_none()).then_some(()))?;
+    host.search(block, "");
+    until("the search to stop", 15, || frame().is_some_and(|f| f.search_count().is_none()).then_some(()))?;
+    pass("leaving copy mode takes its cursor away");
+
+    // Emit OSC 133 prompt marks explicitly since plain bash does not emit them.
+    let mark = |name: &str| format!(r"printf '\033]133;A\033\\'; echo {name}; seq 1 300; echo after-{name}");
+    run(host, block, &mark("prompt-one"));
+    run(host, block, &mark("prompt-two"));
+    until("both runs", 15, || screen(&host.snapshot()).lines().any(|l| l == "after-prompt-two").then_some(()))?;
+    let top = || frame().and_then(|f| (0..f.row_count()).find(|&y| f.row(y).any(|c| !c.text().trim().is_empty())).map(|y| {
+        f.row(y).map(|c| if c.text().is_empty() { " " } else { c.text() }).collect::<String>().trim().to_owned()
+    }));
+    host.prompt_step(block, true);
+    until("the newer marked line at the top", 15, || top().filter(|t| t == "prompt-two"))?;
+    host.prompt_step(block, true);
+    until("the older one", 15, || top().filter(|t| t == "prompt-one"))?;
+    host.prompt_step(block, false);
+    until("the newer one again", 15, || top().filter(|t| t == "prompt-two"))?;
+    host.scroll(block, 10_000);
+    until("the newest output", 15, || frame().filter(|f| f.at_bottom()).map(|_| ()))?;
+    pass("Previous and Next prompt jump between prompts");
+    Ok(())
+}
+
 /// Verify local scrollback search counts matches, steps to older/newer matches, and clears when empty.
 fn found(host: &Host, block: &str) -> Check {
     // Split literal so the command line itself doesn't match.
@@ -578,6 +620,7 @@ fn checks(mac: &HostConnection, host: &Host, block: &str, session: &str) -> Chec
     told(host, block)?;
     acted(host, block)?;
     found(host, block)?;
+    copied(host, block)?;
     tab_titled(host, block)?;
     rechecked(host, block)?;
 

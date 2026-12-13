@@ -4,8 +4,10 @@
 //! thread, whose bounded channel pushes back on a flooding program rather than buffering it, and
 //! a writer thread, so a program that stops reading stalls only its own pane.
 use crate::{
-    AgentState, Frame, Key, KeyAction, Mouse, PaneLink, PaneView, Pointer, Select, Session, Size, Snapshot,
-    Split, Tab, Wake, host::selection_step, plain,
+    AgentState, Frame, Key, KeyAction, Mouse, PaneLink, PaneView, Pointer, Select, Session, Side, Size, Snapshot,
+    Split, Tab, Wake, Yank,
+    host::{next_revision, selection_step},
+    plain,
 };
 use ghostty_vt::{
     Terminal,
@@ -14,7 +16,7 @@ use ghostty_vt::{
     terminal::{Event, Mode, Options, ScrollViewport},
 };
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use rex_rune::terminal::{RENDER_HOLD_LIMIT, Renderer, graphics, search, selection};
+use rex_rune::terminal::{RENDER_HOLD_LIMIT, Renderer, copy_mode, graphics, search, selection};
 use std::{
     collections::HashMap,
     io::{Read, Write},
@@ -36,6 +38,36 @@ const FIRST_CELL: (u16, u16) = (8, 18);
 enum Node {
     Leaf(String),
     Split { across: bool, parts: Box<(Node, Node)> },
+}
+
+/// Adjacent pane on `side` sharing the longest edge with `from`, wrapping across the opposite edge.
+fn neighbour(placed: &[(String, [f64; 4])], from: &str, side: Side) -> Option<String> {
+    const SAME: f64 = 1e-6;
+    let [x, y, w, h] = placed.iter().find(|(b, _)| b == from)?.1;
+    let sideways = matches!(side, Side::Left | Side::Right);
+    let best = |touches: &dyn Fn([f64; 4]) -> bool| {
+        let mut best: Option<(f64, &str)> = None;
+        for (block, r) in placed.iter().filter(|(b, _)| b != from) {
+            let [px, py, pw, ph] = *r;
+            let shared = if sideways { (py + ph).min(y + h) - py.max(y) } else { (px + pw).min(x + w) - px.max(x) };
+            if touches(*r) && shared > SAME && best.is_none_or(|(most, _)| shared > most + SAME) {
+                best = Some((shared, block));
+            }
+        }
+        best.map(|(_, b)| b.to_owned())
+    };
+    let beside = match side {
+        Side::Left => best(&|[px, _, pw, _]| (px + pw - x).abs() < SAME),
+        Side::Right => best(&|[px, ..]| (px - (x + w)).abs() < SAME),
+        Side::Up => best(&|[_, py, _, ph]| (py + ph - y).abs() < SAME),
+        Side::Down => best(&|[_, py, ..]| (py - (y + h)).abs() < SAME),
+    };
+    beside.or_else(|| match side {
+        Side::Left => best(&|[px, _, pw, _]| (px + pw - 1.0).abs() < SAME),
+        Side::Right => best(&|[px, ..]| px.abs() < SAME),
+        Side::Up => best(&|[_, py, _, ph]| (py + ph - 1.0).abs() < SAME),
+        Side::Down => best(&|[_, py, ..]| py.abs() < SAME),
+    })
 }
 
 impl Node {
@@ -127,6 +159,7 @@ struct PaneInfo {
     title: String,
     pid: Option<u32>,
     size: Option<(u16, u16)>,
+    copy_ended: u64,
 }
 
 #[derive(Default)]
@@ -135,6 +168,7 @@ struct State {
     selected: Option<String>,
     panes: HashMap<String, PaneInfo>,
     notice: Option<String>,
+    yanks: Vec<Yank>,
     visible: bool,
     /// The first session has been opened: closing every one later leaves none.
     started: bool,
@@ -249,6 +283,8 @@ enum Op {
     Selection(String, selection::Input),
     Search(String, String),
     SearchStep(String, bool),
+    CopyMode(String, copy_mode::CopyModeInput),
+    PromptStep(String, bool),
     Scroll(String, isize),
     Clear(String),
     Resize(String, (u16, u16), (u16, u16)),
@@ -346,6 +382,7 @@ impl Local {
     pub(crate) fn snapshot(&self) -> Snapshot {
         let mut st = self.lock();
         self.start_if_shown(&mut st);
+        let yanks = std::mem::take(&mut st.yanks);
         let st = &*st;
         let current = st.selected.as_deref().and_then(|id| st.session(id));
         let window = current.and_then(|s| s.windows.get(s.active));
@@ -384,6 +421,7 @@ impl Local {
                 .into_iter()
                 .map(|(block, rect)| {
                     let frame = st.panes.get(&block).and_then(|p| p.frame.clone());
+                    let copy_ended = st.panes.get(&block).map_or(0, |p| p.copy_ended);
                     let w = window.expect("placed panes have a window");
                     PaneView {
                         focused: w.focused == block,
@@ -397,6 +435,7 @@ impl Local {
                         rect,
                         frame,
                         block,
+                        copy_ended,
                     }
                 })
                 .collect(),
@@ -409,6 +448,7 @@ impl Local {
             prompt: None,
             queued: Vec::new(),
             server: None,
+            yanks,
         }
     }
 
@@ -465,6 +505,45 @@ impl Local {
     }
     pub(crate) fn search_step(&self, block: &str, older: bool) {
         self.send(Op::SearchStep(block.to_owned(), older));
+    }
+    pub(crate) fn copy_mode(&self, block: &str, epoch: u64, op: crate::CopyOp, rows: Option<u16>) {
+        if self.live(block) {
+            let revision = next_revision(&self.selections, block);
+            self.send(Op::CopyMode(block.to_owned(), crate::copy::input(0, epoch, revision, rows, op)));
+        }
+    }
+    pub(crate) fn prompt_step(&self, block: &str, older: bool) {
+        self.send(Op::PromptStep(block.to_owned(), older));
+    }
+    pub(crate) fn focus_side(&self, _session: &str, block: &str, side: Side) {
+        let mut st = self.lock();
+        let Some((si, wi)) = st.place_of(block) else { return };
+        let w = &mut st.sessions[si].windows[wi];
+        if w.zoomed.is_some() {
+            return;
+        }
+        let mut placed = Vec::new();
+        w.tree.place([0.0, 0.0, 1.0, 1.0], &mut placed);
+        if let Some(next) = neighbour(&placed, block, side) {
+            w.focused = next;
+        }
+        drop(st);
+        self.changed();
+    }
+    pub(crate) fn move_tab(&self, session: &str, window: &str, before: Option<&str>) {
+        let mut st = self.lock();
+        let Some(s) = st.session_mut(session) else { return };
+        let Some(from) = s.windows.iter().position(|w| w.id == window) else { return };
+        let active = s.windows.get(s.active).map(|w| w.id.clone());
+        let moved = s.windows.remove(from);
+        let to = match before {
+            Some(b) => s.windows.iter().position(|w| w.id == b).unwrap_or(s.windows.len()),
+            None => s.windows.len(),
+        };
+        s.windows.insert(to, moved);
+        s.active = s.windows.iter().position(|w| Some(&w.id) == active.as_ref()).unwrap_or(0);
+        drop(st);
+        self.changed();
     }
     /// Every local pane is sized by this window.
     pub(crate) fn resize(&self, block: &str, cols: u16, rows: u16, cell: (u16, u16)) {
@@ -652,6 +731,9 @@ struct Pane {
     renderer: Renderer,
     selection: selection::Controller,
     search: search::Controller,
+    copy: copy_mode::Controller,
+    /// The last selection or copy mode step applied.
+    revision: u64,
     keys: key::Encoder,
     mice: mouse::Encoder,
     master: Box<dyn MasterPty + Send>,
@@ -737,6 +819,8 @@ fn spawn(
         renderer: Renderer::new().map_err(|e| format!("{e:#}"))?,
         selection: selection::Controller::new().map_err(|e| format!("{e:#}"))?,
         search: search::Controller::default(),
+        copy: copy_mode::Controller::default(),
+        revision: 0,
         keys: key::Encoder::new().map_err(ghostty)?,
         mice: mouse::Encoder::new().map_err(ghostty)?,
         master: pair.master,
@@ -883,8 +967,38 @@ fn command(op: Op, panes: &mut HashMap<String, Pane>, state: &Mutex<State>, outp
         Op::Selection(block, input) => {
             let Some(pane) = panes.get_mut(&block) else { return false };
             if pane.selection.apply(&pane.terminal, input).is_ok() {
+                pane.revision = pane.revision.max(input.revision);
                 pane.dirty = true;
             }
+        }
+        // Match remote worker behavior: cancel any pointer selection and reset copy mode on error.
+        Op::CopyMode(block, input) => {
+            let Some(pane) = panes.get_mut(&block) else { return false };
+            if matches!(input.op, copy_mode::CopyModeOp::ToMatch) {
+                settle(pane);
+            }
+            match pane.copy.apply(&mut pane.terminal, Some(&pane.search), input) {
+                Ok(outcome) if outcome.accepted => {
+                    pane.revision = pane.revision.max(input.revision);
+                    let _ = pane.selection.stop(&pane.terminal);
+                    if let Some(yank) = outcome.yank {
+                        let yank = Yank { block: block.clone(), epoch: yank.epoch, text: yank.text };
+                        state.lock().expect("local state").yanks.push(yank);
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => copy_failed(pane, state, &error),
+            }
+            pane.dirty = true;
+        }
+        Op::PromptStep(block, older) => {
+            let Some(pane) = panes.get_mut(&block) else { return false };
+            pane.terminal.scroll_viewport(ScrollViewport::DeltaPrompt(if older { -1 } else { 1 }));
+            let _ = pane.selection.after_scroll(&pane.terminal);
+            if let Err(error) = pane.copy.after_viewport_scroll(&mut pane.terminal) {
+                copy_failed(pane, state, &error);
+            }
+            pane.dirty = true;
         }
         // Reset search on error, matching the core.
         Op::Search(block, text) => {
@@ -894,18 +1008,31 @@ fn command(op: Op, panes: &mut HashMap<String, Pane>, state: &Mutex<State>, outp
             }
             pane.dirty = true;
         }
+        // Finish scanning so copy mode jumps to the settled selected match.
         Op::SearchStep(block, older) => {
             let Some(pane) = panes.get_mut(&block) else { return false };
+            if pane.copy.is_active() {
+                settle(pane);
+            }
             if pane.search.step(&pane.terminal, older).is_err() {
                 pane.search = search::Controller::default();
             }
             let _ = pane.selection.after_scroll(&pane.terminal);
+            if pane.copy.is_active()
+                && let Err(error) = pane.copy.move_to_match(&mut pane.terminal, &pane.search)
+            {
+                copy_failed(pane, state, &error);
+            }
             pane.dirty = true;
         }
         Op::Scroll(block, lines) => {
             let Some(pane) = panes.get_mut(&block) else { return false };
+            let before = pane.terminal.scrollbar().map_or(0, |s| s.offset as usize);
             pane.terminal.scroll_viewport(ScrollViewport::Delta(lines));
             let _ = pane.selection.after_scroll(&pane.terminal);
+            if let Err(error) = pane.copy.after_viewport_scroll_delta(&mut pane.terminal, before, lines) {
+                copy_failed(pane, state, &error);
+            }
             pane.dirty = true;
         }
         Op::Clear(block) => {
@@ -997,18 +1124,43 @@ fn draw(block: &str, pane: &mut Pane, state: &Mutex<State>) -> bool {
         pane.search = search::Controller::default();
         false
     });
+    if let Err(error) = pane.copy.sync(&mut pane.terminal) {
+        copy_failed(pane, state, &error);
+    }
     let Ok(mut frame) = pane.renderer.frame(&pane.terminal) else { return false };
-    frame.selection_revision = pane.selection.revision;
+    frame.selection_revision = pane.revision.max(pane.selection.revision);
     frame.search = pane.search.results(&pane.terminal).ok().flatten();
+    frame.copy = pane.copy.view(&pane.terminal).ok().flatten();
     // Keep redrawing while a long scrollback search is in progress.
     pane.dirty = searching;
     match state.lock().expect("local state").panes.get_mut(block) {
         Some(info) => {
             info.frame = Some(Frame(Arc::new(frame)));
+            info.copy_ended = pane.copy.ended_epoch();
             true
         }
         None => false,
     }
+}
+
+/// Finish pending search work so copy mode jumps to the settled match.
+fn settle(pane: &mut Pane) {
+    for _ in 0..10_000 {
+        match pane.search.update(&pane.terminal) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(_) => {
+                pane.search = search::Controller::default();
+                return;
+            }
+        }
+    }
+}
+
+fn copy_failed(pane: &mut Pane, state: &Mutex<State>, error: &impl std::fmt::Display) {
+    pane.copy.reset();
+    let mut st = state.lock().expect("local state");
+    st.notice = Some(plain(&format!("Copy mode failed: {error:#}"), 300));
 }
 
 fn mouse_report(
@@ -1120,6 +1272,7 @@ fn key_event(k: &Key) -> Option<key::Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CopyOp;
 
     fn press(name: &str, mods: &str, text: &str) -> Key {
         Key {
@@ -1185,6 +1338,23 @@ mod tests {
         assert_eq!(Node::Leaf("a".into()).without("a"), None);
     }
 
+    #[test]
+    fn the_pane_on_a_side_shares_most_of_that_edge_and_the_far_edge_wraps() {
+        // a | b over c: b is top right, c bottom right.
+        let mut tree = Node::Leaf("a".into());
+        assert!(tree.split("a", "b".into(), true) && tree.split("b", "c".into(), false));
+        let mut placed = Vec::new();
+        tree.place([0.0, 0.0, 1.0, 1.0], &mut placed);
+        let side = |from, side| neighbour(&placed, from, side);
+        assert_eq!(side("a", Side::Right).as_deref(), Some("b"), "of equals, the first");
+        assert_eq!(side("c", Side::Left).as_deref(), Some("a"));
+        assert_eq!(side("b", Side::Down).as_deref(), Some("c"));
+        assert_eq!(side("c", Side::Down).as_deref(), Some("b"), "down from the bottom wraps to the top");
+        assert_eq!(side("b", Side::Right).as_deref(), Some("a"), "right from the right edge wraps");
+        assert_eq!(side("a", Side::Up), None, "nothing above or below it");
+        assert_eq!(side("z", Side::Up), None);
+    }
+
     /// Waits for the box to change, then returns its snapshot.
     fn next(local: &Local) -> Snapshot {
         let _ = local.wake.recv_timeout(Duration::from_secs(5));
@@ -1245,6 +1415,36 @@ mod tests {
         let (first, last, selected) = frame.search_row(row)[0];
         let found: String = frame.row(row).skip(first).take(last + 1 - first).map(|c| c.text()).collect();
         assert_eq!((found.as_str(), selected), ("cosmic-42", true));
+
+        // Verify local copy mode jumps to the match, yanks its line, and exits.
+        local.copy_mode(&block, 1, CopyOp::Begin, None);
+        local.copy_mode(&block, 1, CopyOp::ToMatch, None);
+        local.copy_mode(&block, 1, CopyOp::YankLine(1), None);
+        let mut yanks = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while yanks.is_empty() && Instant::now() < deadline {
+            s = next(&local);
+            yanks.append(&mut s.yanks);
+        }
+        assert_eq!(yanks.iter().map(|y| (y.block.as_str(), y.epoch, y.text.as_str())).collect::<Vec<_>>(), [(
+            block.as_str(),
+            1,
+            "cosmic-42"
+        )]);
+        let copy = |s: &Snapshot| s.panes[0].frame.as_ref().and_then(Frame::copy);
+        // Yank event can arrive before the rendered copy-mode frame.
+        let on = |s: &Snapshot| copy(s).map(|c| (c.epoch, c.cursor.1 as usize, c.unit));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while on(&s) != Some((1, row, None)) && Instant::now() < deadline {
+            s = next(&local);
+        }
+        assert_eq!(on(&s), Some((1, row, None)), "on the match");
+        local.copy_mode(&block, 1, CopyOp::End, None);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while copy(&s).is_some() && Instant::now() < deadline {
+            s = next(&local);
+        }
+        assert_eq!(copy(&s), None);
         local.search(&block, "");
         let deadline = Instant::now() + Duration::from_secs(10);
         while count(&s).is_some() && Instant::now() < deadline {
@@ -1257,6 +1457,23 @@ mod tests {
         let s = local.snapshot();
         assert_eq!(s.tab_panes, 2);
         assert!(s.panes[1].focused && s.panes[0].rect[2] == 0.5);
+        local.focus_side(&session, &s.panes[1].block, Side::Left);
+        assert!(local.snapshot().panes[0].focused);
+        local.focus_side(&session, &block, Side::Left);
+        assert!(local.snapshot().panes[1].focused, "it wraps");
+
+        // Reordering a tab keeps it active.
+        local.new_tab(&session, &block);
+        let tabs = |s: &Snapshot| s.tabs.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+        let before = tabs(&local.snapshot());
+        local.move_tab(&session, &before[1], Some(&before[0]));
+        let moved = local.snapshot();
+        assert_eq!((tabs(&moved), moved.tab.as_ref()), (vec![before[1].clone(), before[0].clone()], Some(&before[1])));
+        local.move_tab(&session, &before[1], None);
+        assert_eq!(tabs(&local.snapshot()), before, "to the end");
+        local.close_tab(&session, &before[1]);
+        local.open(session.clone(), Some(before[0].clone()));
+        let s = local.snapshot();
 
         local.close_pane(&session, &s.panes[1].block);
         assert_eq!(local.snapshot().tab_panes, 1);

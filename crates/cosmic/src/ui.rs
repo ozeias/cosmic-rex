@@ -249,7 +249,7 @@ pub fn switcher<'a>(
     let body = widget::column::with_capacity(2)
         .spacing(8)
         .push(filter)
-        .push(widget::scrollable(list).height(Length::Shrink));
+        .push(widget::scrollable(list).id(crate::switcher_list()).height(Length::Shrink));
     // Capture clicks on empty space inside the dropdown so the popover stays open.
     widget::mouse_area(
         widget::container(body)

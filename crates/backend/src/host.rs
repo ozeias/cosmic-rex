@@ -126,6 +126,25 @@ pub enum Split {
     Down,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Side {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Side::Left => "left",
+            Side::Right => "right",
+            Side::Up => "up",
+            Side::Down => "down",
+        }
+    }
+}
+
 /// A step of a pointer selection in one pane. Selections are this client's own: nothing reaches
 /// the server or the program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,6 +261,12 @@ impl Host {
             h.reconnect();
         }
     }
+    /// Reconnect this pane's terminal stream (no-op for local shells).
+    pub fn reconnect_pane(&self, block: &str) {
+        if let Kind::Rex(h) = &self.0 {
+            h.terminal(block, Command::Reconnect);
+        }
+    }
     both! {
         fn snapshot(&self) -> Snapshot;
         fn wakes(&self) -> Vec<Wake>;
@@ -288,6 +313,14 @@ impl Host {
         fn search(&self, block: &str, text: &str);
         /// Step to the next older (`older = true`) or newer match, scrolling the pane to it.
         fn search_step(&self, block: &str, older: bool);
+        /// Apply a local copy-mode operation (`epoch` is monotonic per session, `rows` is visible height).
+        fn copy_mode(&self, block: &str, epoch: u64, op: crate::CopyOp, rows: Option<u16>);
+        /// Scroll to the previous (`older = true`) or next shell prompt.
+        fn prompt_step(&self, block: &str, older: bool);
+        /// Move focus to the adjacent pane on `side`.
+        fn focus_side(&self, session: &str, block: &str, side: Side);
+        /// Move a tab before `before`, or to the end when `None`.
+        fn move_tab(&self, session: &str, window: &str, before: Option<&str>);
         /// Run a listed server action (Rex servers only).
         fn run_action(&self, name: &str, session: Option<&str>, block: Option<&str>);
         /// Answer an open action prompt (see [`Snapshot::prompt`]).
@@ -348,6 +381,15 @@ pub(crate) fn selection_step(
     let input = selection::Input { revision: *revision, ..input };
     *last = matches!(step, Select::Press(_) | Select::Drag).then_some(input);
     Some(input)
+}
+
+/// Advance the pane's selection revision for a copy-mode step, cancelling any pointer gesture.
+pub(crate) fn next_revision(selections: &Mutex<HashMap<String, (u64, Option<selection::Input>)>>, block: &str) -> u64 {
+    let mut selections = selections.lock().expect("selections");
+    let (revision, last) = selections.entry(block.to_owned()).or_default();
+    *revision += 1;
+    *last = None;
+    *revision
 }
 
 struct Remote {
@@ -481,6 +523,12 @@ impl Remote {
         if snapshot.connected && snapshot.notice.is_none() {
             snapshot.notice = self.input.take_notice();
         }
+        // Drain copy-mode yanks once so a yank immediately followed by End still arrives.
+        for (block, c) in &terminals {
+            if let Some(yank) = c.model.lock().expect("terminal model").copy_yank.take() {
+                snapshot.yanks.push(crate::Yank { block: block.clone(), epoch: yank.epoch, text: yank.text });
+            }
+        }
         *self.terminals.lock().expect("terminals") = terminals;
         snapshot
     }
@@ -526,7 +574,7 @@ impl Remote {
         let _ = self.core.commands.send(command);
     }
 
-    fn terminal(&self, block: &str, command: Command) {
+    pub(crate) fn terminal(&self, block: &str, command: Command) {
         if let Some(c) = self.terminals.lock().expect("terminals").get(block) {
             let _ = c.commands.try_send(command);
         }
@@ -674,6 +722,31 @@ impl Remote {
     }
     pub fn search_step(&self, block: &str, older: bool) {
         self.terminal(block, Command::SearchStep(older));
+    }
+    pub fn copy_mode(&self, block: &str, epoch: u64, op: crate::CopyOp, rows: Option<u16>) {
+        let Some(generation) = self.terminals.lock().expect("terminals").get(block).map(|t| {
+            t.model.lock().expect("terminal model").restore_generation
+        }) else {
+            return;
+        };
+        let revision = next_revision(&self.selections, block);
+        self.terminal(block, Command::CopyMode(crate::copy::input(generation, epoch, revision, rows, op)));
+    }
+    pub fn prompt_step(&self, block: &str, older: bool) {
+        self.terminal(block, Command::PromptStep(older));
+    }
+    pub fn focus_side(&self, session: &str, _block: &str, side: Side) {
+        self.send(HostCommand::Request {
+            method: "session.focus_direction".into(),
+            payload: json!({"session_id": session, "direction": side.name()}),
+        });
+    }
+    pub fn move_tab(&self, session: &str, window: &str, before: Option<&str>) {
+        let mut payload = json!({"session_id": session, "window_id": window});
+        if let Some(before) = before {
+            payload["before_window_id"] = json!(before);
+        }
+        self.send(HostCommand::Request { method: "session.move_window".into(), payload });
     }
     /// Wheel lines for a program that tracks the mouse; negative is up. One event per line.
     pub fn wheel(&self, block: &str, x: u16, y: u16, lines: i32) {
@@ -1084,6 +1157,40 @@ mod tests {
             matches!(&commands[..], [Command::Search(t), Command::SearchStep(true), Command::Search(e)] if *t == wanted && e.is_empty())
         );
         assert!(typed.try_recv().is_err());
+    }
+
+    #[test]
+    fn copy_mode_prompts_and_reconnects_stay_with_the_pane_and_tab_moves_go_to_the_server() {
+        let (host, sent, mut typed) = intercepted(Some("client:mac"), true);
+        host.copy_mode("block:1", 7, crate::CopyOp::Move(crate::CopyMotion::Down, 0), Some(30));
+        host.copy_mode("block:9", 7, crate::CopyOp::End, None);
+        host.prompt_step("block:1", true);
+        host.focus_side("session:a", "block:1", Side::Up);
+        host.move_tab("session:a", "window:2", Some("window:1"));
+        host.move_tab("session:a", "window:1", None);
+        let sent: Vec<HostCommand> = sent.try_iter().collect();
+        assert!(matches!(&sent[0], HostCommand::Terminal { block, command: Command::CopyMode(i), .. }
+            if block == "block:1" && i.epoch == 7 && i.revision == 1 && i.visible_rows == Some(30)
+                && i.op == rex_rune::terminal::copy_mode::CopyModeOp::Move {
+                    motion: rex_rune::terminal::copy_mode::CopyMotion::Down, count: 1 }));
+        assert!(matches!(&sent[1], HostCommand::Terminal { command: Command::PromptStep(true), .. }), "no such pane: nothing");
+        let requests: Vec<(String, Value)> = sent[2..]
+            .iter()
+            .map(|c| match c {
+                HostCommand::Request { method, payload } => (method.clone(), payload.clone()),
+                _ => panic!("only requests after the pane's own steps"),
+            })
+            .collect();
+        assert_eq!(requests, [
+            ("session.focus_direction".into(), json!({"session_id": "session:a", "direction": "up"})),
+            (
+                "session.move_window".into(),
+                json!({"session_id": "session:a", "window_id": "window:2", "before_window_id": "window:1"})
+            ),
+            ("session.move_window".into(), json!({"session_id": "session:a", "window_id": "window:1"})),
+        ]);
+        assert!(typed.try_recv().is_err(), "none of it is typing");
+        assert_eq!(host.selection("block:1", Select::Press(1), pointer(0, 0)), Some(2), "one count for both");
     }
 
     #[test]

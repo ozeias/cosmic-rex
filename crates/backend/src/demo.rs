@@ -2,7 +2,7 @@
 //! renderer without a server.
 use crate::{AgentState, Frame, PaneLink, PaneView, Size};
 use ghostty_vt::{Terminal, terminal::Options};
-use rex_rune::terminal::{Renderer, search};
+use rex_rune::terminal::{Renderer, copy_mode, search};
 use std::{sync::Arc, time::Duration};
 
 struct Source {
@@ -11,14 +11,19 @@ struct Source {
     terminal: Terminal,
     renderer: Renderer,
     search: search::Controller,
+    copy: copy_mode::Controller,
+    revision: u64,
     frame: Frame,
     look: Look,
 }
 
 impl Source {
     fn render(&mut self) {
+        let _ = self.copy.sync(&mut self.terminal);
         let mut frame = self.renderer.frame(&self.terminal).expect("frame");
         frame.search = self.search.results(&self.terminal).ok().flatten();
+        frame.copy = self.copy.view(&self.terminal).ok().flatten();
+        frame.selection_revision = self.revision;
         self.frame = Frame(Arc::new(frame));
     }
 }
@@ -69,7 +74,8 @@ fn source(block: &'static str, rect: [f64; 4], text: &str, look: Look) -> Source
     terminal.vt_write(text.as_bytes());
     let mut renderer = Renderer::new().expect("renderer");
     let frame = Frame(Arc::new(renderer.frame(&terminal).expect("frame")));
-    Source { block, rect, terminal, renderer, search: search::Controller::default(), frame, look }
+    let (search, copy) = (search::Controller::default(), copy_mode::Controller::default());
+    Source { block, rect, terminal, renderer, search, copy, revision: 0, frame, look }
 }
 
 impl Demo {
@@ -136,9 +142,21 @@ impl Demo {
         }
     }
 
+    pub fn copy_mode(&mut self, block: &str, epoch: u64, op: crate::CopyOp) -> Option<crate::Yank> {
+        let s = self.sources.iter_mut().find(|s| s.block == block)?;
+        s.revision += 1;
+        let input = crate::copy::input(0, epoch, s.revision, None, op);
+        let yank = s.copy.apply(&mut s.terminal, Some(&s.search), input).ok().and_then(|o| o.yank);
+        s.render();
+        yank.map(|y| crate::Yank { block: block.to_owned(), epoch: y.epoch, text: y.text })
+    }
+
     pub fn search_step(&mut self, block: &str, older: bool) {
         for s in self.sources.iter_mut().filter(|s| s.block == block) {
             let _ = s.search.step(&s.terminal, older);
+            if s.copy.is_active() {
+                let _ = s.copy.move_to_match(&mut s.terminal, &s.search);
+            }
             s.render();
         }
     }
@@ -159,6 +177,7 @@ impl Demo {
                 guess: String::new(),
                 zoomed: false,
                 state: s.look.state,
+                copy_ended: s.copy.ended_epoch(),
             })
             .collect()
     }

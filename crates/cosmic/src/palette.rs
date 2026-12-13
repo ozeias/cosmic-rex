@@ -32,6 +32,8 @@ pub enum Command {
     Page(Page),
     AddHost,
     TestNotification,
+    /// Built-in shortcut exposed directly in the palette.
+    Key(Shortcut),
     /// Server action from the box's Rex config or a block kind, by name.
     Server(String),
 }
@@ -74,6 +76,10 @@ pub fn entries(cx: Context, actions: &[ServerAction]) -> Vec<Entry> {
             entry(C::NewTab, "New tab", Some(Shortcut::NewTab)),
             entry(C::RenameTab, "Rename tab…", None),
             entry(C::CloseTab, "Close tab…", None),
+            entry(C::Key(Shortcut::Tab(true)), "Next tab", Some(Shortcut::Tab(true))),
+            entry(C::Key(Shortcut::Tab(false)), "Previous tab", Some(Shortcut::Tab(false))),
+            entry(C::Key(Shortcut::MoveTab(false)), "Move tab left", Some(Shortcut::MoveTab(false))),
+            entry(C::Key(Shortcut::MoveTab(true)), "Move tab right", Some(Shortcut::MoveTab(true))),
             entry(C::SplitRight, "Split pane right", Some(Shortcut::SplitRight)),
             entry(C::SplitDown, "Split pane down", Some(Shortcut::SplitDown)),
             entry(C::Zoom, "Zoom or restore pane", Some(Shortcut::Zoom)),
@@ -87,6 +93,10 @@ pub fn entries(cx: Context, actions: &[ServerAction]) -> Vec<Entry> {
             entry(C::Find, "Find…", Some(Shortcut::Find)),
             entry(C::FindNext, "Find next", None),
             entry(C::FindPrevious, "Find previous", None),
+            entry(C::Key(Shortcut::CopyMode), "Copy mode", Some(Shortcut::CopyMode)),
+            entry(C::Key(Shortcut::Prompt(true)), "Previous prompt", Some(Shortcut::Prompt(true))),
+            entry(C::Key(Shortcut::Prompt(false)), "Next prompt", Some(Shortcut::Prompt(false))),
+            entry(C::Key(Shortcut::Reconnect), "Reconnect terminal", Some(Shortcut::Reconnect)),
         ]);
     }
     all.extend([
@@ -222,7 +232,8 @@ mod tests {
     fn typing_narrows_by_words_and_puts_the_best_start_first() {
         let all = || entries(Context { shown: true, session: true, pane: true, toolbar: Toolbar::Above }, &[]);
         assert_eq!(labels(&matching(all(), "split down")), ["Split pane down"]);
-        assert_eq!(labels(&matching(all(), "  TAB ")), ["New tab", "Rename tab…", "Close tab…"], "any case, trimmed");
+        assert_eq!(labels(&matching(all(), "  TAB ")[..3]), ["New tab", "Rename tab…", "Close tab…"], "any case, trimmed");
+        assert_eq!(labels(&matching(all(), "copy mode")), ["Copy mode"]);
         let close = matching(all(), "close");
         assert_eq!(labels(&close), ["Close session…", "Close tab…", "Close pane…"], "starts first, in order");
         let text = matching(all(), "text");
@@ -262,7 +273,8 @@ mod tests {
         assert!(!labels(&rows).contains(&"Reset Terminal"), "a pane's action needs a focused pane");
         let full = entries(Context { pane: true, ..session }, &actions);
         assert!(labels(&full).contains(&"Reset Terminal"));
-        assert_eq!(labels(&full).iter().filter(|l| l.starts_with("Copy")).count(), 1, "named like a command: left out");
+        assert_eq!(labels(&full).iter().filter(|l| l.starts_with("Copy")).count(), 2, "named like a command: left out");
+        assert!(!labels(&full).contains(&"Copy…"));
         let found = matching(entries(session, &actions), "workspace");
         assert_eq!(labels(&found), ["Open Project…"], "by its keywords");
         assert_eq!(found[0].command, Command::Server("open_project".into()));

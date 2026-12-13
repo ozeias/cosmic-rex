@@ -3,6 +3,8 @@
 //! Starts in the top-right corner and moves to the first unobstructed corner only when it
 //! would cover the selected match, resetting to top-right when closed.
 
+use std::{collections::HashMap, hash::Hash};
+
 pub const WIDTH: f32 = 320.0;
 pub const HEIGHT: f32 = 36.0;
 pub const INSET: f32 = 6.0;
@@ -88,6 +90,106 @@ impl Find {
                 Act::Search(self.last.clone())
             }
         }
+    }
+}
+
+/// Per-pane find bars and the last focused find input.
+#[derive(Debug)]
+pub struct Finds<K> {
+    bars: HashMap<K, Find>,
+    /// Remembered across unfocus so Escape still closes the bar after the field drops focus.
+    typing: Option<K>,
+}
+
+impl<K> Default for Finds<K> {
+    fn default() -> Self {
+        Self { bars: HashMap::new(), typing: None }
+    }
+}
+
+impl<K: Clone + Eq + Hash> Finds<K> {
+    pub fn bar(&self, key: &K) -> Option<&Find> {
+        self.bars.get(key).filter(|f| f.bar.is_some())
+    }
+
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut Find> {
+        self.bars.get_mut(key)
+    }
+
+    /// Open an empty focused find bar for copy-mode `/` or `?` search.
+    pub fn fresh(&mut self, key: K) -> Act {
+        let find = self.bars.entry(key.clone()).or_default();
+        find.bar = Some(String::new());
+        find.focused = true;
+        self.typing = Some(key);
+        Act::Focus
+    }
+
+    /// Reopen the last search without stealing focus (used by copy-mode `n`/`N`).
+    pub fn again(&mut self, key: &K) -> Option<Act> {
+        let find = self.bars.get_mut(key).filter(|f| !f.last.is_empty())?;
+        find.bar = Some(find.last.clone());
+        find.focused = false;
+        Some(Act::Search(find.last.clone()))
+    }
+
+    pub fn query(&self, key: &K) -> Option<&str> {
+        self.bar(key)?.bar.as_deref().filter(|t| !t.is_empty())
+    }
+
+    pub fn holding(&self, mine: impl Fn(&K) -> bool) -> Option<&K> {
+        self.bars.iter().find(|(k, f)| mine(k) && f.bar.is_some() && f.focused).map(|(k, _)| k)
+    }
+
+    pub fn typing(&self) -> Option<&K> {
+        self.typing.as_ref()
+    }
+
+    pub fn open(&mut self, key: K) -> Act {
+        let act = self.bars.entry(key.clone()).or_default().open();
+        self.typing = Some(key);
+        act
+    }
+
+    pub fn step(&mut self, key: K, older: bool) -> Act {
+        let act = self.bars.entry(key.clone()).or_default().step(older);
+        if act == Act::Focus {
+            self.typing = Some(key);
+        }
+        act
+    }
+
+    pub fn typed(&mut self, key: &K, text: String) -> Option<Act> {
+        self.bars.get_mut(key)?.typed(text)
+    }
+
+    pub fn focused(&mut self, key: K, focused: bool) {
+        let Some(find) = self.bars.get_mut(&key) else { return };
+        find.focused = focused && find.bar.is_some();
+        if find.focused {
+            self.typing = Some(key);
+        }
+    }
+
+    /// Focus an open find bar, returning false if it is closed.
+    pub fn take_keyboard(&mut self, key: K) -> bool {
+        let Some(find) = self.bars.get_mut(&key).filter(|f| f.bar.is_some()) else { return false };
+        find.focused = true;
+        self.typing = Some(key);
+        true
+    }
+
+    pub fn close(&mut self, key: &K) -> Option<Act> {
+        if self.typing.as_ref() == Some(key) {
+            self.typing = None;
+        }
+        self.bars.get_mut(key)?.close()
+    }
+
+    pub fn escape(&mut self) -> Option<(K, Act)> {
+        let key = self.typing.clone()?;
+        let act = self.close(&key)?;
+        Some((key, act))
     }
 }
 
@@ -186,6 +288,31 @@ mod tests {
         assert_eq!(find.bar.as_deref(), Some("needle"), "Find keeps the open bar's text");
         assert!(find.typed(String::new()).is_some() && find.close().is_some());
         assert_eq!(find.last, "needle", "closing an empty bar keeps the last text");
+    }
+
+    #[test]
+    fn escape_closes_the_bar_however_its_field_got_the_keyboard() {
+        let mut finds = Finds::default();
+        assert_eq!(finds.open("a"), Act::Focus, "the shortcut");
+        assert_eq!(finds.holding(|_| true), Some(&"a"));
+        finds.focused("a", false);
+        assert_eq!(finds.escape(), Some(("a", Act::Search(String::new()))), "the field let go first");
+        assert!(finds.bar(&"a").is_none() && finds.typing().is_none());
+        assert_eq!(finds.escape(), None, "nothing left to close");
+
+        assert_eq!(finds.step("b", true), Act::Focus, "Find next with nothing searched");
+        assert_eq!(finds.escape().map(|(k, _)| k), Some("b"));
+
+        assert!(!finds.take_keyboard("c"), "no bar to click");
+        finds.open("c");
+        assert_eq!(finds.typed(&"c", "x".into()), Some(Act::Search("x".into())));
+        finds.focused("c", false);
+        assert_eq!(finds.holding(|_| true), None, "the terminal has the keyboard");
+        assert!(finds.take_keyboard("c"), "a click on the bar");
+        assert_eq!(finds.escape().map(|(k, _)| k), Some("c"));
+        assert_eq!(finds.step("c", true), Act::Search("x".into()), "reopened without the keyboard");
+        assert_eq!(finds.escape(), None, "it never had the keyboard");
+        assert!(finds.bar(&"c").is_some());
     }
 
     #[test]

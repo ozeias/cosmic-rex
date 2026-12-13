@@ -7,6 +7,7 @@
 mod actions;
 mod answer;
 mod boxes;
+mod copy;
 pub mod demo;
 mod frame;
 mod host;
@@ -21,8 +22,9 @@ mod tailnet;
 pub use actions::{Answer, Asked, Prompt, PromptItem, PromptKind, Queued, ServerAction};
 pub use answer::{AnswerKey, Asker, Outcome, Question, Reply, Ticket, pause};
 pub use boxes::{BoxConfig, Boxes, LOCAL, TINTS};
+pub use copy::{CopyMotion, CopyOp, CopyUnit, CopyView, Yank};
 pub use frame::{CellRef, CursorShape, Frame, Underline};
-pub use host::{Button, Host, Key, KeyAction, Mouse, Pointer, Select, Split, Wake};
+pub use host::{Button, Host, Key, KeyAction, Mouse, Pointer, Select, Side, Split, Wake};
 pub use keys::{
     KeyCheck, KeyState, add_to_agent_program, check_key, install_key_program, key_state, keys_only_program,
     make_key_program, own_key,
