@@ -26,6 +26,7 @@ pub enum Command {
     Smaller,
     ResetSize,
     Inbox,
+    Activity,
     Toolbar(Toolbar),
     Page(Page),
     AddHost,
@@ -112,6 +113,7 @@ pub fn entries(cx: Context, actions: &[ServerAction]) -> Vec<Entry> {
         entry(C::Smaller, "Smaller text", Some(Shortcut::FontSmaller)),
         entry(C::ResetSize, "Default text size", Some(Shortcut::FontReset)),
         entry(C::Inbox, "Inbox", Some(Shortcut::Agents)),
+        entry(C::Activity, "Show activity", None),
     ]);
     let other = match cx.toolbar {
         Toolbar::Above => Toolbar::Left,

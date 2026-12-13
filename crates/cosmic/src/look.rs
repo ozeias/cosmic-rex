@@ -257,10 +257,11 @@ impl ToolbarBehavior {
 /// Which program icons are rendered in their brand color (matching rex-rune's `TabIconColor`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IconColor {
+    /// Matches Rex on macOS default.
+    #[default]
     Always,
     ActivePane,
     ActiveTab,
-    #[default]
     Never,
 }
 
@@ -306,7 +307,8 @@ impl Default for TabLook {
             last_tab: LastTab::default(),
             undo_close: UndoClose::default(),
             toolbar: ToolbarBehavior::default(),
-            icons: 1,
+            // Match Rex on macOS default.
+            icons: 3,
             icon_color: IconColor::default(),
         }
     }
@@ -465,6 +467,7 @@ mod tests {
     fn tabs_keep_their_session_and_closes_stay_undoable_for_a_minute_until_set() {
         let tabs = TabLook::default();
         assert_eq!((tabs.last_tab, tabs.undo_close.secs(), tabs.toolbar), (LastTab::KeepSession, Some(60), ToolbarBehavior::Always));
+        assert_eq!((tabs.icons, tabs.icon_color), (3, IconColor::Always), "tab icons start as on macOS");
         assert_eq!(UndoClose::Off.secs(), None, "closed for good at once");
         assert_eq!(UndoClose::TenMinutes.secs(), Some(600), "the longest a server holds a close");
     }

@@ -357,17 +357,21 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
         program: program(app),
     };
     let tab = |id: &str, runs: &[&str]| Tab { id: id.into(), label: id.into(), programs: runs.iter().map(|r| program(r)).collect() };
-    let activity = |window: &str, state, progress| TabActivity {
-        session: "api-refactor".into(),
+    // Tab in `session` running `runs` in `state` for `minutes` (live so finished tabs count as unseen).
+    let activity = |session: &str, window: &str, state, runs: &str, message: Option<&str>, minutes: u64| TabActivity {
+        session: session.into(),
         window: window.into(),
         tab: window.into(),
-        session_label: "api-refactor".into(),
+        session_label: session.into(),
         state,
         waiting_for: (state == S::Blocked).then_some(WaitingFor::Permission),
-        message: None,
-        program: None,
-        live: false,
-        progress,
+        message: message.map(Into::into),
+        program: Some(runs.into()),
+        live: true,
+        progress: None,
+        since: std::time::Instant::now().checked_sub(Duration::from_secs(60 * minutes)),
+        reported: false,
+        icon: program(runs),
     };
     let studio = Snapshot {
         connected: true,
@@ -377,7 +381,7 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
             session("docs-site", S::Idle, "node"),
         ],
         session: Some("api-refactor".into()),
-        tabs: vec![tab("tests", &["claude-code", "cargo"]), tab("server", &["python", "redis-cli"]), tab("shell", &["zsh"])],
+        tabs: vec![tab("tests", &["claude-code", "cargo"]), tab("server", &["python", "redis-cli"]), tab("shell", &["lazygit", "zsh"])],
         tab: Some("tests".into()),
         tab_panes: 2,
         agents: vec![
@@ -385,9 +389,16 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
             agent("billing-migration", "run", S::Working, None, "codex", "Updating the invoice schema"),
         ],
         activity: vec![
-            activity("tests", S::Blocked, None),
-            activity("server", S::Working, Some(Progress::Working(Some(35)))),
-            activity("shell", S::Idle, Some(Progress::Paused(Some(60)))),
+            activity("api-refactor", "tests", S::Blocked, "claude-code", Some("Run cargo test --workspace?"), 3),
+            TabActivity {
+                progress: Some(Progress::Working(Some(35))),
+                ..activity("api-refactor", "server", S::Working, "python", Some("Reading src/routes/invoice.rs"), 0)
+            },
+            TabActivity {
+                progress: Some(Progress::Paused(Some(60))),
+                ..activity("api-refactor", "shell", S::Idle, "lazygit", None, 0)
+            },
+            activity("billing-migration", "run", S::Working, "codex", Some("Updating the invoice schema"), 17),
         ],
         actions: std::sync::Arc::new(vec![crate::ServerAction {
             name: "open_project".into(),
@@ -406,6 +417,11 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
             agent("infra", "plan", S::Blocked, Some(WaitingFor::Question), "codex", "Two modules define the same bucket. Which one should own it?"),
             agent("infra", "apply", S::Error, None, "terraform", "Provider returned 403 for staging"),
             agent("nightly-evals", "run", S::Done, None, "claude-code", "412 of 412 cases passed"),
+        ],
+        activity: vec![
+            activity("infra", "plan", S::Blocked, "codex", Some("Two modules define the same bucket"), 9),
+            activity("infra", "apply", S::Error, "terraform", Some("Provider returned 403 for staging"), 64),
+            activity("nightly-evals", "run", S::Done, "claude-code", Some("412 of 412 cases passed"), 1500),
         ],
         ..Default::default()
     };

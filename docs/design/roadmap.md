@@ -157,7 +157,7 @@ Usability check: with the phone app, switch tabs while typing a long command her
 
 ## Later, unordered
 
-Theme editor (Rex's "New" theme), smooth scrolling (needs scrollback rows from the core, which sends only visible ones), key sequence hints (once there are multi-key bindings), bold as bright colors (the palette stays inside the core), Rex's Links that open apps and Trusted links, autobalancing splits or a Balance splits command (needs draggable dividers first), Rex's highlight animation, per-box "careful" mode and multi-line paste confirmation, copy mode `f`/`t` character motions (not in the core yet, while find and copy mode are built), rebinding UI, mute and mark-unread per tab, port forwarding, file drop, floating layers.
+Quick switcher (Rex's experimental "New quick switcher" combining Sessions, Blocks, and Activity views in place of the session menu, where Blocks only needs backend plumbing since the core already reads every session's layout in the background), theme editor (Rex's "New" theme), smooth scrolling (needs scrollback rows from the core, which sends only visible ones), key sequence hints (once there are multi-key bindings), bold as bright colors (the palette stays inside the core), Rex's Links that open apps and Trusted links, autobalancing splits or a Balance splits command (needs draggable dividers first), Rex's highlight animation, per-box "careful" mode and multi-line paste confirmation, copy mode `f`/`t` character motions (not in the core yet, while find and copy mode are built), rebinding UI, mute and mark-unread per tab, port forwarding, file drop, floating layers.
 
 ## Checks that can end or reshape the plan
 

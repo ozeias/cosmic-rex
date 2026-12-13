@@ -3,14 +3,14 @@
 //! Alias and script matching tables are ported from rex-rune (`src/app/program_icons.rs` and
 //! `tab_icons.rs`, MIT, Copyright (c) 2026 shuv). Icon artwork comes from Simple Icons
 //! ([`simple`]: CC0-1.0, plus credited MIT, CC BY, and CC BY-SA marks in
-//! `docs/licenses/simple-icons.txt`), with a custom Shell glyph fallback.
+//! `docs/licenses/simple-icons.txt`), plus our own stroke-drawn Shell and Git Changes glyphs.
 //! Tables preserve rex-rune slugs, falling back to Shell if a slug has no bundled mark.
 mod simple;
 
 use crate::{Message, contrast::luminance};
 use cosmic::{
     Element, Theme,
-    iced::{Color, Length, advanced::svg},
+    iced::{Background, Border, Color, Length, Padding, advanced::svg, widget::Stack},
     theme, widget,
 };
 use rex_backend::Program;
@@ -30,6 +30,8 @@ pub struct Icon {
     glyph: svg::Handle,
     /// Brand-colored tile handle.
     tile: svg::Handle,
+    /// Darkened tile variant used when stacked behind another tile.
+    shade: svg::Handle,
 }
 
 /// Process name aliases mapped to rex-rune slugs.
@@ -218,26 +220,28 @@ const SCRIPTS: &[(&str, &str)] = &[
 /// Slugs that should not match directly as command names (for example, .NET uses `dotnet`).
 const NOT_COMMANDS: &[&str] = &["shell", "net"];
 
-/// Shell fallback at index 0, followed by all bundled marks.
+/// Built-in stroke-drawn icons: `(slug, tile_color, path)`, with Shell first.
+const DRAWN: &[(&str, u32, &str)] = &[
+    ("shell", 0x4a4d55, "M5 6.5l5.5 5.5L5 17.5M12.5 18H19"),
+    ("git-changes", 0x2da44e, "M12 4.5v8M8 8.5h8M8 18h8"),
+];
+const STROKE: &str = r#"fill="none" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round""#;
+
+/// Shell at index 0, other built-in icons, then all bundled marks.
 static ICONS: LazyLock<Vec<Icon>> = LazyLock::new(|| {
-    let shell = Icon {
-        slug: "shell",
-        hex: SHELL_TILE,
-        glyph: handle(&format!(r#"<path d="{SHELL}" {SHELL_STROKE} stroke="black"/>"#)),
-        tile: tile(SHELL_TILE, &format!(r#"<path d="{SHELL}" {SHELL_STROKE} stroke="white"/>"#)),
-    };
-    let marks = simple::MARKS.iter().map(|m| Icon {
-        slug: m.slug,
-        hex: m.hex,
-        glyph: handle(&format!(r#"<path d="{}"/>"#, m.path)),
-        tile: tile(m.hex, &format!(r#"<path d="{}" fill="{}"/>"#, m.path, if luminance(m.hex) > 0.45 { "black" } else { "white" })),
+    let drawn = DRAWN.iter().map(|&(slug, hex, path)| {
+        let glyph = |ink| format!(r#"<path d="{path}" {STROKE} stroke="{ink}"/>"#);
+        Icon::new(slug, hex, &glyph("black"), &glyph("white"))
     });
-    std::iter::once(shell).chain(marks).collect()
+    let marks = simple::MARKS.iter().map(|m| {
+        let ink = if luminance(m.hex) > 0.45 { "black" } else { "white" };
+        Icon::new(m.slug, m.hex, &format!(r#"<path d="{}"/>"#, m.path), &format!(r#"<path d="{}" fill="{ink}"/>"#, m.path))
+    });
+    drawn.chain(marks).collect()
 });
 
-const SHELL: &str = "M5 6.5l5.5 5.5L5 17.5M12.5 18H19";
-const SHELL_STROKE: &str = r#"fill="none" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round""#;
-const SHELL_TILE: u32 = 0x4a4d55;
+/// Horizontal offset per stacked tile, as a fraction of tile size.
+const STACK_STEP: f32 = 0.28;
 
 static BY_COMMAND: LazyLock<HashMap<&'static str, &'static Icon>> = LazyLock::new(|| {
     let mut map: HashMap<_, _> =
@@ -254,11 +258,25 @@ fn handle(body: &str) -> svg::Handle {
     svg::Handle::from_memory(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{body}</svg>"#).into_bytes())
 }
 
-/// Rounded square tile in `hex` with the glyph centered at 5/8 scale.
-fn tile(hex: u32, glyph: &str) -> svg::Handle {
+/// Rounded square tile in `hex` with the glyph centered at 5/8 scale and `over` overlaid.
+fn tile(hex: u32, glyph: &str, over: &str) -> svg::Handle {
     handle(&format!(
-        r##"<rect width="24" height="24" rx="5.5" fill="#{hex:06x}"/><g transform="translate(4.5 4.5) scale(0.625)">{glyph}</g>"##
+        r##"<rect width="24" height="24" rx="5.5" fill="#{hex:06x}"/><g transform="translate(4.5 4.5) scale(0.625)">{glyph}</g>{over}"##
     ))
+}
+
+/// Stacked tab tiles matching Rex on macOS: focused pane in front, remaining tiles peeking right and darkened.
+pub fn stack<'a>(icons: &[(&'static Icon, bool)], size: f32, active: bool) -> Element<'a, Message> {
+    let step = (size * STACK_STEP).round();
+    let layers = icons.iter().enumerate().rev().map(|(i, &(icon, colored))| {
+        let left = Padding { left: step * i as f32, ..Padding::ZERO };
+        widget::container(icon.badge(size, colored, active, i > 0)).padding(left).into()
+    });
+    Stack::with_children(layers).width(Length::Fixed(stack_width(icons.len(), size))).height(Length::Fixed(size)).into()
+}
+
+pub fn stack_width(count: usize, size: f32) -> f32 {
+    if count == 0 { 0.0 } else { size + (size * STACK_STEP).round() * (count - 1) as f32 }
 }
 
 fn by_slug(slug: &str) -> Option<&'static Icon> {
@@ -316,6 +334,11 @@ fn command(command: &str) -> Option<&'static Icon> {
 }
 
 impl Icon {
+    fn new(slug: &'static str, hex: u32, glyph: &str, on_tile: &str) -> Self {
+        const SHADE: &str = r#"<rect width="24" height="24" rx="5.5" fill="black" fill-opacity="0.38"/>"#;
+        Self { slug, hex, glyph: handle(glyph), tile: tile(hex, on_tile, ""), shade: tile(hex, on_tile, SHADE) }
+    }
+
     /// Brand hue adjusted to rex-rune's target luminance (0.65 on dark chrome, 0.14 on light).
     pub fn tint(&self, dark: bool) -> Color {
         let rgb = toward(self.hex, if dark { 0.65 } else { 0.14 });
@@ -347,6 +370,37 @@ impl Icon {
     /// Render the full-color tile in a `size` square.
     pub fn tile<'a>(&self, size: f32) -> Element<'a, Message> {
         widget::svg(self.tile.clone()).width(Length::Fixed(size)).height(Length::Fixed(size)).into()
+    }
+
+    /// Render a tab tile in brand color if `colored` or a muted opaque tile otherwise (`behind` dims stacked tiles).
+    fn badge<'a>(&'static self, size: f32, colored: bool, active: bool, behind: bool) -> Element<'a, Message> {
+        if colored {
+            let handle = if behind { &self.shade } else { &self.tile };
+            return widget::svg(handle.clone()).width(Length::Fixed(size)).height(Length::Fixed(size)).into();
+        }
+        let ink = move |t: &Theme| {
+            let c = t.cosmic();
+            let on: Color = c.on_bg_color().into();
+            Color { a: if behind { 0.4 } else if active { 0.95 } else { 0.62 }, ..on }
+        };
+        let glyph = widget::svg(self.glyph.clone())
+            .width(Length::Fixed(size * 0.625))
+            .height(Length::Fixed(size * 0.625))
+            .class(theme::Svg::custom(move |t: &Theme| widget::svg::Style { color: Some(ink(t)) }));
+        widget::container(glyph)
+            .center(Length::Fixed(size))
+            .class(theme::Container::custom(move |t: &Theme| {
+                let c = t.cosmic();
+                let (bg, on): (Color, Color) = (c.bg_color().into(), c.on_bg_color().into());
+                let share = if behind { 0.1 } else { 0.18 };
+                let mix = |a: f32, b: f32| a + (b - a) * share;
+                widget::container::Style {
+                    background: Some(Background::Color(Color::from_rgb(mix(bg.r, on.r), mix(bg.g, on.g), mix(bg.b, on.b)))),
+                    border: Border { radius: (size * 5.5 / 24.0).into(), ..Default::default() },
+                    ..Default::default()
+                }
+            }))
+            .into()
     }
 }
 
@@ -413,6 +467,17 @@ mod tests {
         assert_eq!(slug("cargo"), "rust");
         assert_eq!(slug("nvim"), "neovim");
         assert_eq!(slug("emacs"), "shell", "its mark is GPL, so not here");
+        assert_eq!(slug("lazygit"), "git-changes", "Git Changes, our own glyph");
+        assert_eq!(slug("tig"), "git-changes");
+        assert_eq!(slug("git"), "git", "git itself keeps the Git mark");
+    }
+
+    #[test]
+    fn a_stack_widens_by_a_step_per_tile_behind() {
+        assert_eq!(stack_width(0, 18.0), 0.0);
+        assert_eq!(stack_width(1, 18.0), 18.0);
+        assert_eq!(stack_width(3, 18.0), 28.0, "two tiles behind, 5 px each");
+        assert_eq!(shell().slug, "shell");
     }
 
     #[test]

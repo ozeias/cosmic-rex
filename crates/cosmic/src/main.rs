@@ -1,6 +1,7 @@
 //! Rex for COSMIC: a libcosmic frontend over `rex-backend`.
 #![forbid(unsafe_code)]
 mod activity;
+mod activity_list;
 mod claim;
 mod contrast;
 mod copy;
@@ -76,8 +77,6 @@ const MIN_WIDTH: f32 = 640.0;
 const MIN_HEIGHT: f32 = 480.0;
 /// Window width threshold where the drawer sits beside panes instead of overlaying them.
 const DRAWER_BESIDE: f32 = 1100.0;
-/// Window width threshold below which the inbox chip displays only its count.
-const CHIP_WORDS: f32 = 1000.0;
 const PANES_KEY: &str = "pane_look";
 const TERM_KEY: &str = "terminal_look";
 const TABS_KEY: &str = "tab_look";
@@ -93,6 +92,12 @@ fn switcher_list() -> widget::Id {
 }
 fn palette_filter() -> widget::Id {
     widget::Id::new("palette-filter")
+}
+fn activity_filter() -> widget::Id {
+    widget::Id::new("activity-filter")
+}
+fn activity_list() -> widget::Id {
+    widget::Id::new("activity-list")
 }
 fn palette_list() -> widget::Id {
     widget::Id::new("palette-list")
@@ -149,6 +154,9 @@ struct Args {
     /// With --demo: open the command palette
     #[arg(long, requires = "demo")]
     palette: bool,
+    /// With --demo: open the Activity list
+    #[arg(long, requires = "demo")]
+    activity: bool,
     /// With --demo: open the palette on a sample action prompt
     #[arg(long, requires = "demo")]
     question: bool,
@@ -316,6 +324,10 @@ enum Message {
     MenuVim(isize),
     SwitcherEnter,
     Pick(switcher::Pick),
+    ToggleActivity,
+    FocusActivity,
+    ActivityFilter(String),
+    ActivityEnter,
     TogglePalette,
     FocusPalette,
     PaletteFilter(String),
@@ -455,6 +467,13 @@ struct Switcher {
     cursor: Option<switcher::Pick>,
 }
 
+/// Open Activity popover state (cursor tracks `(box_id, window_id)` across live updates).
+#[derive(Default)]
+struct Activity {
+    filter: String,
+    cursor: Option<(String, String)>,
+}
+
 #[derive(Default)]
 struct Palette {
     filter: String,
@@ -525,6 +544,7 @@ struct App {
     /// The pane whose right-click menu opened last, on the box on screen.
     menu_pane: Option<String>,
     switcher: Option<Switcher>,
+    activity: Option<Activity>,
     palette: Option<Palette>,
     /// Last prompt call_id opened per box so each prompt opens once.
     prompted: std::collections::HashMap<String, String>,
@@ -565,12 +585,9 @@ impl App {
     /// Estimated title-bar width occupied by controls outside the tab strip.
     fn title_bar_taken(&self) -> f32 {
         let menu = if self.toolbar == ui::Toolbar::Above { 260.0 } else { 80.0 };
-        let chip = match self.waiting() {
-            0 => 70.0,
-            _ if self.width < CHIP_WORDS => 56.0,
-            _ => 130.0,
-        };
-        150.0 + menu + chip
+        // Inbox, Activity and command palette buttons, plus the inbox count when nonzero.
+        let buttons = 3.0 * 36.0 + if self.waiting() > 0 { 24.0 } else { 0.0 };
+        150.0 + menu + buttons
     }
 
     fn sheet(&mut self) -> Option<&mut Answer> {
@@ -1025,6 +1042,14 @@ impl App {
         all
     }
 
+    fn activity_boxes(&self) -> Vec<(&str, &str, &Snapshot)> {
+        self.now.iter().filter_map(|(id, s)| Some((id.as_str(), self.boxes.config(id)?.label.as_str(), s))).collect()
+    }
+
+    fn activity_rows<'a>(&self, boxes: &[(&'a str, &'a str, &'a Snapshot)], filter: &str) -> Vec<activity_list::Row<'a>> {
+        activity_list::rows(boxes, |id, window| self.tracker.unseen(id, window), filter, Instant::now())
+    }
+
     fn shortcut(&mut self, shortcut: Shortcut) -> Task<Message> {
         self.shortcut_on(shortcut, None)
     }
@@ -1407,6 +1432,7 @@ impl App {
             C::Smaller => self.update(Message::View(ui::ViewCommand::Smaller)),
             C::ResetSize => self.update(Message::View(ui::ViewCommand::Reset)),
             C::Inbox => self.update(Message::ToggleInbox),
+            C::Activity => self.update(Message::ToggleActivity),
             C::Toolbar(toolbar) => self.update(Message::View(ui::ViewCommand::Toolbar(toolbar))),
             C::Page(page) => self.update(Message::View(ui::ViewCommand::Page(page))),
             C::AddHost => self.update(Message::AddBox),
@@ -1738,6 +1764,7 @@ impl Application for App {
             closing_panes: Vec::new(),
             menu_pane: None,
             switcher: None,
+            activity: None,
             palette: None,
             prompted: std::collections::HashMap::new(),
             finds: find::Finds::default(),
@@ -1789,6 +1816,15 @@ impl Application for App {
         }
         if app.args.palette {
             task = Task::batch([task, app.update(Message::TogglePalette)]);
+        }
+        if app.args.demo {
+            // Run tracker once on demo snapshots so pre-finished tabs register as unseen.
+            for (id, now) in &app.now {
+                app.tracker.track(id, now, &[], |_| false);
+            }
+        }
+        if app.args.activity {
+            task = Task::batch([task, app.update(Message::ToggleActivity)]);
         }
         if app.args.question
             && let Some(id) = app.current.clone()
@@ -1910,13 +1946,23 @@ impl Application for App {
     }
 
     fn header_end(&self) -> Vec<Element<'_, Message>> {
-        let waiting = self.waiting();
-        let button = match waiting {
-            0 => widget::button::standard("Inbox"),
-            n if self.width < CHIP_WORDS => widget::button::standard(format!("◆ {n}")).tooltip(format!("{n} need you")),
-            n => widget::button::standard(format!("◆ {n} need you")),
-        };
-        vec![button.on_press(Message::ToggleInbox).into()]
+        let inbox_open = self.core.window.show_context && self.page == pages::Page::Inbox;
+        let mut eye = widget::popover(ui::activity_button(self.activity.is_some()))
+            .position(widget::popover::Position::Bottom)
+            .on_close(Message::CloseMenu);
+        if let Some(open) = &self.activity {
+            let boxes = self.activity_boxes();
+            let rows = self.activity_rows(&boxes, &open.filter);
+            let keys: Vec<_> = rows.iter().map(activity_list::Row::key).collect();
+            let lit = palette::highlight(&keys, open.cursor.as_ref());
+            let coverage = activity_list::coverage(&boxes);
+            eye = eye.popup(ui::activity(ui::ActivityView { rows, filter: &open.filter, lit, coverage }));
+        }
+        vec![
+            ui::inbox_button(self.waiting(), inbox_open, grid::keys_for(Shortcut::Agents)),
+            eye.into(),
+            ui::palette_button(self.palette.is_some(), grid::keys_for(Shortcut::Palette)),
+        ]
     }
 
     fn context_drawer(&self) -> Option<context_drawer::ContextDrawer<'_, Message>> {
@@ -2318,7 +2364,7 @@ impl Application for App {
                 })
             }));
         }
-        if self.palette_shown() {
+        if self.palette_shown() || self.activity.is_some() {
             all.push(cosmic::iced::event::listen_with(|event, status, _| {
                 menu_key(event, status, |s| matches!(s, Shortcut::Sessions | Shortcut::Palette))
             }));
@@ -2704,6 +2750,7 @@ impl Application for App {
             }
             Message::Surface(action) => return cosmic::task::message(cosmic::Action::Surface(action)),
             Message::OpenAgent(id, session, window) => {
+                self.activity = None;
                 if let Some(host) = self.boxes.host(&id) {
                     host.open(session, Some(window));
                 }
@@ -3096,12 +3143,14 @@ impl Application for App {
                 let shown = self.current.as_deref().and_then(|id| self.boxes.config(id)).is_some();
                 if self.switcher.take().is_none() && self.dialog.is_none() && shown {
                     self.close_palette();
+                    self.activity = None;
                     self.switcher = Some(Switcher::default());
                     return widget::text_input::focus(switcher_filter());
                 }
             }
             Message::CloseMenu => {
                 self.switcher = None;
+                self.activity = None;
                 self.reveal.held = false;
                 self.close_palette();
             }
@@ -3134,6 +3183,17 @@ impl Application for App {
                     };
                     return snap_to(palette_list(), at, rows);
                 }
+                if let Some(open) = &self.activity {
+                    let boxes = self.activity_boxes();
+                    let keys: Vec<_> =
+                        self.activity_rows(&boxes, &open.filter).iter().map(activity_list::Row::key).collect();
+                    let cursor = palette::moved(&keys, open.cursor.as_ref(), step);
+                    let at = cursor.as_ref().and_then(|c| keys.iter().position(|k| k == c));
+                    if let Some(open) = &mut self.activity {
+                        open.cursor = cursor;
+                    }
+                    return snap_to(activity_list(), at, keys.len());
+                }
                 let Some(open) = &self.switcher else { return Task::none() };
                 let menu = self.menu(&open.filter);
                 let cursor = menu.moved(open.cursor.as_ref(), step);
@@ -3155,11 +3215,39 @@ impl Application for App {
                 return self.pick(pick);
             }
             Message::Pick(pick) => return self.pick(Some(pick)),
+            Message::ToggleActivity => {
+                if self.activity.take().is_none() && self.dialog.is_none() {
+                    self.switcher = None;
+                    self.close_palette();
+                    self.activity = Some(Activity::default());
+                    return widget::text_input::focus(activity_filter());
+                }
+            }
+            Message::FocusActivity => return widget::text_input::focus(activity_filter()),
+            Message::ActivityFilter(text) => {
+                if let Some(open) = &mut self.activity {
+                    *open = Activity { filter: text, cursor: None };
+                    return scrollable::snap_to(activity_list(), scrollable::RelativeOffset { x: None, y: Some(0.0) });
+                }
+            }
+            Message::ActivityEnter => {
+                let Some(open) = &self.activity else { return Task::none() };
+                let boxes = self.activity_boxes();
+                let rows = self.activity_rows(&boxes, &open.filter);
+                let keys: Vec<_> = rows.iter().map(activity_list::Row::key).collect();
+                let lit = palette::highlight(&keys, open.cursor.as_ref());
+                let row = lit.and_then(|key| rows.iter().find(|r| r.key() == key));
+                let open = row.map(|r| Message::OpenAgent(r.id.to_owned(), r.session.to_owned(), r.window.to_owned()));
+                if let Some(open) = open {
+                    return self.update(open);
+                }
+            }
             Message::TogglePalette => {
                 if self.palette_shown() {
                     self.close_palette();
                 } else if self.dialog.is_none() {
                     self.switcher = None;
+                    self.activity = None;
                     self.palette = Some(Palette::default());
                     return widget::text_input::focus(palette_filter());
                 }

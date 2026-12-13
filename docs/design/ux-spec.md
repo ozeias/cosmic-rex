@@ -101,7 +101,7 @@ Built as Toolbar layout on the Interface page (View → Interface…), saved in 
 
 ### 6.2 Tabs and panes
 - Tabs: `widget::tab_bar::horizontal` [V], one per Rex window, each with a status shape for unfocused tabs. Tab order and the active tab are the server's.
-- Program icons, matching Rex: each tab shows up to Show tab icons (0 to 5, default 1) distinct program glyphs with the focused pane first, pane headers show their pane's glyph before the title while room remains, inbox cards show the reporting pane's glyph, and session menu and sidebar rows show a full-color tile for the focused pane of this window's active tab. Use color for tab icons supports Always, Active pane (first glyph of the active tab and focused pane header), Active tab, or Never (default, chrome text ink, muted when inactive). Matching follows rex-rune (name, script path, executable, falling back to Shell). Marks come from Simple Icons (CC0 plus credited MIT, CC BY, and CC BY-SA marks) on custom tiles, and programs without a usable mark show Shell.
+- Program icons, matching Rex: each tab shows up to Show tab icons (0 to 5, default 3) distinct program tiles stacked as on macOS (focused pane in front, remaining tiles peeking out to the right and darkened), pane headers show their pane's glyph before the title while room remains, inbox cards show the reporting pane's glyph, and session menu and sidebar rows show a full-color tile for the focused pane of this window's active tab. Use color for tab icons supports Always (default, matching macOS), Active pane (first icon of the active tab and focused pane header), Active tab, or Never (muted tile with glyphs in chrome text ink, dimmed when inactive). Matching follows rex-rune (name, script path, executable, falling back to Shell). Marks come from Simple Icons (CC0 plus credited MIT, CC BY, and CC BY-SA marks) on custom tiles, Git Changes (`lazygit`, `gitui`, `tig`) uses a custom plus-over-minus glyph on a green tile, and programs without a usable mark show Shell.
 - Panes: the existing custom `Grid` widget, with a header per pane (custom drawing inside `Grid`): monogram chip, program glyph, title, status shape, and split, zoom and close buttons. Comfortable panes show it even for a single pane, and Settings → Interface can hide it, show it on hover, or switch to Compact panes without it (7.8).
 
 ### 6.3 Each device keeps its own tab
@@ -112,7 +112,7 @@ The server keeps one active tab per session, and another device can change it at
 ### 7.1 Wide, 1100 px and up (laptop full screen)
 ```
 ┌────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ [≡]            [ST] studio › api-refactor › tests  ▾            [◆ 2 need you]  [⋯]   – □ ×  │
+│ [≡]            [ST] studio › api-refactor › tests  ▾                  [⊔ 2]  [◎]  [⌘]   – □ ×  │
 ├────────────────┬───────────────────────────────────────────────────────┬───────────────────────┤
 │ [ST] studio    │ [ tests ] [◔ server ] [  shell ]                 [+]  │ Inbox             [×] │
 │ ▌◆ api-refac 2 │┌ [ST] claude-code ─────── ⊡ Sized by MacBook 142×38 ◆┐│ NEEDS YOU             │
@@ -135,7 +135,7 @@ The drawer sits beside content (`core.window.context_is_overlay = false` [V fiel
 ### 7.2 Medium, 648 to 1099 px (half of a large display)
 ```
 ┌──────────────────────────────────────────────────────────────┐
-│ [≡]   [ST] studio › api-refactor › tests ▾   [◆ 2] [⋯] – □ × │
+│ [≡]   [ST] studio › api-refactor › tests ▾ [⊔ 2][◎][⌘] – □ × │
 ├───────────────┬──────────────────────────────────────────────┤
 │ [ST] studio   │ [ tests ] [◔ server ] [ shell ]         [+]  │
 │ ▌◆ api-refac 2│┌ [ST] claude-code ──── ⊡ MacBook 142×38  ◆ ┐ │
@@ -145,13 +145,23 @@ The drawer sits beside content (`core.window.context_is_overlay = false` [V fiel
 │ [AT] attic ⦸  │└───────────────┘└───────────────────────┘   │
 └───────────────┴──────────────────────────────────────────────┘
 ```
-Below 1100 px the inbox drawer overlays the content from the right (`context_is_overlay`, tracked from the window's own resize events) instead of squeezing the panes. Below 1000 px the chip shortens to shape and number, with "2 need you" as its tooltip. Tabs narrow together in the room the title bar leaves, down to 96 px each, then the strip scrolls. The window is at least 640 by 480, the official client's minimum.
+Below 1100 px the inbox drawer overlays the content from the right (`context_is_overlay`, tracked from the window's own resize events) instead of squeezing the panes. Tabs narrow together in the room the title bar leaves, down to 96 px each, then the strip scrolls. The window is at least 640 by 480, the official client's minimum.
 
 ### 7.3 Narrow, 640 to 647 px (half of the laptop)
 The window cannot be narrower than 640 px. Between 640 and 647 px, libcosmic sets `is_condensed` and turns the nav bar into a toggled overlay [V `src/core.rs:243-251`], while everything else follows 7.2. Single-pane mode, scaling a pane down, and panning were dropped because the official client does none of them, and a pane sized by another device is letterboxed as on wider windows.
 
 ### 7.4 Header bar
-`header_start`: nav toggle (libcosmic, Left layout only), View menu (text size and settings pages in the right-hand context drawer), and the session button (monogram, session, box, ▾, Above layout only), which opens the session menu (12) and whose right-click menu acts on the active session. `header_end`: attention chip, overflow menu (New tab, Split, New session…, Reconnect box, Settings). No toolbar of icons: commands live in the switcher. Toolbar behavior (7.9) can hide this bar.
+`header_start`: nav toggle (libcosmic, Left layout only), View menu (text size and settings pages in the right-hand context drawer), and the session button (monogram, session, box, ▾, Above layout only), which opens the session menu (12) and whose right-click menu acts on the active session. `header_end`: three stroke-drawn buttons, each on a pill fill while its target is open. First our inbox tray (⊔ in the diagrams, since the inbox is unique to this app), which opens the inbox drawer (10) and carries a warning-colored count when items need attention (tooltip "Inbox: 2 need you" and its shortcut). Next is Rex's eye (◎), which opens the Activity list (7.11), and Rex's ⌘ for the command palette. New tab stays the + after the tabs. Toolbar behavior (7.9) can hide this bar.
+
+### 7.11 Activity list
+The eye popover, built from the core's list (rex-rune `app/activity_list.rs`) and laid out like the macOS popover. It lists tabs (not panes) across every connected box from views the core already caches without fetching anything extra.
+
+- **Groups, in order**: Needs you (blocked), Error, Done (finished and unseen, sharing the tab Done latch), Working. Idle and seen tabs are omitted. Within a group, tabs keep server order: sessions as listed, tabs as laid out.
+- **Row**: focused pane's program tile, tab title, and underneath the session (plus box label when multiple boxes are connected). Elapsed time sits on the right ("now", "17m", "1h", "2d", or "reported 5m" when only the server's last report time is known), while a Working row shows "•••" there with elapsed time underneath. A chip below carries the program's message, or for a blocked tab without one, its blocking reason ("Needs approval"). Done rows omit the chip.
+- **Time**: oldest report among panes in the tab's state, or omitted if any report lacks an age (matching the core). A finished tab whose program cleared its report shows no time.
+- **Filter** at the bottom, matching macOS: matches any substring of title, session, box, program, message, or state ("error", "needs").
+- **Keys**: arrows (or Ctrl+J/K with Vim motions) move, Enter opens the tab, Escape closes. It has no dedicated shortcut (matching Rex), and the command palette includes "Show activity".
+- **Empty**: "Nothing needs you." or "No matching activity." while filtering, plus a muted footer note counting disconnected boxes.
 
 ### 7.9 Toolbar behavior and closing tabs
 Built from Rex's Interface settings and the core's rules (rex-rune `app/toolbar_reveal.rs`, `settings/interface.rs`). Saved as `tab_look`.
@@ -191,7 +201,7 @@ Built from Rex's settings and the core's rules (rex-rune `settings/interface.rs`
 - **Terminal.** Font weight 100 to 900 (default 400) for variable fonts, drawn on the font's `wght` axis (grayed out for fixed-weight fonts). Font style, line height (-20% to +100%), character spacing in points or percent (widening cells while keeping font size), ligatures (off by default, matching Rex, and only active with zero spacing), and bold/italic rendering. Cursor style Block, Bar, or Underline when programs don't set one, Force style, and blink Off, Slow, Normal, or Fast. Selection foreground and background from theme or cell colors (with inverse fallback when both match), plus rounded corners.
 - **Default shell per machine** (Edit box): single program name or path without arguments, used for new sessions, tabs, and splits on that machine without affecting running terminals.
 - **Default folder per machine** (Edit box, not for This Computer's local shells): an absolute path where new sessions start (empty uses the server's default). Tabs and splits start in their pane's folder.
-- **Interface → Tab icons.** Show tab icons 0 to 5 (default 1) and Use color for tab icons (default Never), saved in `tab_look` (6.2).
+- **Interface → Tab icons.** Show tab icons 0 to 5 (default 3) and Use color for tab icons (default Always), the macOS defaults, saved in `tab_look` (6.2).
 - **Not built, with reasons:** smooth scrolling (the core sends only visible rows), key sequence hints (no multi-key bindings yet), bold as bright colors (the palette stays inside the core, Bleeding Edge in Rex).
 
 ## 8. Box identity

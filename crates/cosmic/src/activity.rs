@@ -340,6 +340,9 @@ mod tests {
             program: None,
             live,
             progress: None,
+            since: None,
+            reported: false,
+            icon: Default::default(),
         }
     }
 

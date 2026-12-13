@@ -136,6 +136,12 @@ pub struct TabActivity {
     /// True if the deciding report arrived live rather than on connect.
     pub live: bool,
     pub progress: Option<Progress>,
+    /// Earliest timestamp among reports in this state, or `None` if any report lacks an age.
+    pub since: Option<Instant>,
+    /// True when `since` reflects the server's last report time rather than state entry.
+    pub reported: bool,
+    /// Focused pane's program for the tab icon.
+    pub icon: Program,
 }
 
 /// Whose size a pane has. Everyone viewing it sees that size.
@@ -492,7 +498,12 @@ fn activity(m: &HostModel) -> Vec<TabActivity> {
         for w in &view.windows {
             let Some(window) = &w.window_id else { continue };
             let blocks = || w.layers.iter().flat_map(|l| &l.blocks).filter_map(|b| b.block_id.as_deref());
-            let top = deciding(blocks().filter_map(|b| m.activity.get(b)).flat_map(|r| r.values()));
+            let records = || blocks().filter_map(|b| m.activity.get(b)).flat_map(|r| r.values());
+            let top = deciding(records());
+            let age = top.and_then(|top| {
+                let ages = records().filter(|r| r.state == top.state).map(|r| r.age);
+                ages.collect::<Option<Vec<_>>>()?.into_iter().min_by(|a, b| a.cmp_start(*b))
+            });
             let focused = focused_block(w).and_then(|b| b.block_id.as_deref());
             let program = top.and_then(|r| r.app.as_deref()).or_else(|| m.programs.get(focused?).map(String::as_str));
             // Prefer explicit terminal progress over status-record percentages.
@@ -515,10 +526,15 @@ fn activity(m: &HostModel) -> Vec<TabActivity> {
                 program: program.map(|p| plain(p, 32)),
                 live: top.is_some_and(|r| r.live),
                 progress,
+                since: age.and_then(|a| a.observed.checked_sub(a.initial)),
+                reported: age.is_some_and(|a| a.reported),
+                icon: focused.map(|b| Program::of(m, b)).unwrap_or_default(),
             });
         }
     }
-    all.sort_by(|a, b| (&a.session, &a.window).cmp(&(&b.session, &b.window)));
+    // Preserve server order: sessions as listed, tabs as laid out (stable sort keeps each view's tab order).
+    let order = |s: &str| m.sessions.iter().position(|x| x.session_id == s).unwrap_or(usize::MAX);
+    all.sort_by(|a, b| order(&a.session).cmp(&order(&b.session)).then_with(|| a.session.cmp(&b.session)));
     all
 }
 
@@ -909,6 +925,40 @@ mod tests {
         m.activity.entry("block:1".into()).or_default().insert(String::new(), watched);
         let t = tab(&m);
         assert_eq!((t.state, t.waiting_for, t.live), (AgentState::Blocked, None, true), "reported while connected");
+    }
+
+    #[test]
+    fn a_tabs_time_is_its_oldest_report_in_that_state_and_tabs_keep_server_order() {
+        use rex_rune::connection::activity::time::Age;
+        use std::time::Duration;
+        let now = Instant::now();
+        let aged = |v, minutes: Option<u64>, reported| {
+            let mut r = StatusRecord::parse(&v);
+            r.age = minutes.map(|m| Age { observed: now, initial: Duration::from_secs(60 * m), reported });
+            r
+        };
+        let mut m = model();
+        m.activity.clear();
+        let report = |m: &mut HostModel, block: &str, r| {
+            m.activity.entry(block.into()).or_default().insert(String::new(), r);
+        };
+        report(&mut m, "block:1", aged(json!({"state": "working"}), Some(30), false));
+        report(&mut m, "block:2", aged(json!({"state": "working", "app": "claude-code"}), Some(5), true));
+        let t = Snapshot::new(&m).activity.remove(0);
+        let ago = |t: &TabActivity| t.since.map(|s| now.saturating_duration_since(s).as_secs() / 60);
+        assert_eq!((ago(&t), t.reported), (Some(30), false), "the older pane says how long the tab has worked");
+        report(&mut m, "block:1", aged(json!({"state": "working"}), None, false));
+        assert_eq!(ago(&Snapshot::new(&m).activity[0]), None, "one pane of unknown age leaves the tab's unknown");
+        report(&mut m, "block:1", aged(json!({"state": "done"}), None, false));
+        assert_eq!(ago(&Snapshot::new(&m).activity[0]), Some(5), "a pane in another state does not count");
+        assert_eq!(Snapshot::new(&m).activity[0].icon.name.as_deref(), Some("claude-code"), "the focused pane's");
+
+        // Sessions as the server lists them, not by ID.
+        let other = m.views["session:a"].clone();
+        m.views.insert("session:0".into(), other);
+        m.sessions.push(serde_json::from_value(json!({"session_id": "session:0", "label": "later"})).unwrap());
+        let order: Vec<_> = Snapshot::new(&m).activity.into_iter().map(|t| t.session).collect();
+        assert_eq!(order, ["session:a", "session:0"]);
     }
 
     #[test]

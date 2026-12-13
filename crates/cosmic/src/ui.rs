@@ -175,6 +175,103 @@ pub fn switcher_button<'a>(config: &'a BoxConfig, shown: Option<Shown<'a>>, open
         .into()
 }
 
+/// Stroke-drawn title-bar icons: inbox tray, eye (Activity), and ⌘ (command palette).
+const INBOX: &str = "M3.5 13.5 6.3 6.6A1.5 1.5 0 0 1 7.7 5.5h8.6a1.5 1.5 0 0 1 1.4 1.1l2.8 6.9V18a1.5 1.5 0 0 1-1.5 1.5h-14A1.5 1.5 0 0 1 3.5 18zM3.5 13.5H8l1.5 2.5h5l1.5-2.5h4.5";
+const EYE: &str = "M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0z";
+const COMMAND: &str = "M9 9V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V9z";
+
+fn line_icon(path: &str) -> widget::icon::Handle {
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{path}" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
+    );
+    let mut handle = widget::icon::from_svg_bytes(svg.into_bytes());
+    handle.symbolic = true;
+    handle
+}
+
+static INBOX_ICON: std::sync::LazyLock<widget::icon::Handle> = std::sync::LazyLock::new(|| line_icon(INBOX));
+static EYE_ICON: std::sync::LazyLock<widget::icon::Handle> = std::sync::LazyLock::new(|| line_icon(EYE));
+static COMMAND_ICON: std::sync::LazyLock<widget::icon::Handle> = std::sync::LazyLock::new(|| line_icon(COMMAND));
+
+pub fn inbox_button<'a>(waiting: usize, open: bool, keys: Option<String>) -> Element<'a, Message> {
+    let tip = match waiting {
+        0 => "Inbox".to_owned(),
+        1 => "Inbox: 1 needs you".to_owned(),
+        n => format!("Inbox: {n} need you"),
+    };
+    let count = (waiting > 0).then(|| {
+        widget::container(widget::text::caption(waiting.to_string()).size(11)).padding([0, 5]).class(theme::Container::custom(
+            |t: &Theme| {
+                let c = t.cosmic();
+                widget::container::Style {
+                    text_color: Some(c.warning.on.into()),
+                    background: Some(Background::Color(c.warning_color().into())),
+                    border: Border { radius: c.radius_xl().into(), ..Default::default() },
+                    ..Default::default()
+                }
+            },
+        ))
+    });
+    bar_button(&INBOX_ICON, count.map(Element::from), tip, keys, open, Message::ToggleInbox)
+}
+
+pub fn activity_button<'a>(open: bool) -> Element<'a, Message> {
+    bar_button(&EYE_ICON, None, "Activity".to_owned(), None, open, Message::ToggleActivity)
+}
+
+pub fn palette_button<'a>(open: bool, keys: Option<String>) -> Element<'a, Message> {
+    bar_button(&COMMAND_ICON, None, "Command palette".to_owned(), keys, open, Message::TogglePalette)
+}
+
+fn bar_button<'a>(
+    icon: &widget::icon::Handle,
+    extra: Option<Element<'a, Message>>,
+    tip: String,
+    keys: Option<String>,
+    open: bool,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let face = widget::row::with_capacity(2)
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .push(widget::icon(icon.clone()).size(16))
+        .push_maybe(extra);
+    let button = widget::button::custom(face).padding([7, 10]).class(bar_class(open)).on_press(on_press);
+    let tip = match keys {
+        Some(keys) => format!("{tip} ({keys})"),
+        None => tip,
+    };
+    widget::tooltip(button, widget::text::body(tip), widget::tooltip::Position::Bottom).into()
+}
+
+/// Pill-shaped title-bar icon button that highlights while its target is open.
+fn bar_class(open: bool) -> theme::Button {
+    let style = move |t: &Theme, fill: f32, ink: f32| {
+        let c = t.cosmic();
+        let on: Color = c.on_bg_color().into();
+        let mut s = widget::button::Style::new();
+        s.background = Some(Background::Color(Color { a: fill, ..on }));
+        s.border_radius = c.radius_xl().into();
+        s.text_color = Some(Color { a: ink, ..on });
+        s.icon_color = s.text_color;
+        s
+    };
+    let (rest, ink) = if open { (0.12, 1.0) } else { (0.0, 0.72) };
+    theme::Button::Custom {
+        active: Box::new(move |focused, t| {
+            let mut s = style(t, rest, ink);
+            if focused {
+                s.outline_width = 2.0;
+                s.outline_color = t.cosmic().accent_color().into();
+            }
+            s
+        }),
+        disabled: Box::new(move |t| style(t, 0.0, 0.4)),
+        hovered: Box::new(move |_, t| style(t, rest + 0.06, 1.0)),
+        pressed: Box::new(move |_, t| style(t, rest + 0.1, 1.0)),
+    }
+}
+
 pub fn switcher<'a>(
     menu: crate::switcher::Menu<'a>,
     filter: &'a str,
@@ -260,6 +357,84 @@ pub fn switcher<'a>(
             .class(theme::Container::Dropdown),
     )
     .on_press(Message::FocusSwitcher)
+    .into()
+}
+
+/// Data for the Activity list popover.
+pub struct ActivityView<'a> {
+    pub rows: Vec<crate::activity_list::Row<'a>>,
+    pub filter: &'a str,
+    /// Currently highlighted `(box_id, window_id)` row.
+    pub lit: Option<(String, String)>,
+    pub coverage: Option<String>,
+}
+
+pub fn activity(view: ActivityView<'_>) -> Element<'_, Message> {
+    use crate::activity_list::Group;
+    let mut list = widget::column::with_capacity(view.rows.len() * 2 + 1).spacing(2);
+    let mut heading = None;
+    for row in view.rows {
+        if heading != Some(row.group) {
+            heading = Some(row.group);
+            let color = tone(row.group.tone(), &theme::active());
+            let title = widget::text::caption_heading(row.group.title()).class(theme::Text::Color(color));
+            list = list.push(widget::container(title).padding([8, 8, 2, 8]));
+        }
+        let working = row.group == Group::Working;
+        // Working rows show "•••" at top right with elapsed time beneath.
+        let (corner, under) = if working { (Some("•••".to_owned()), row.age) } else { (row.age, None) };
+        let top = widget::row::with_capacity(2)
+            .spacing(8)
+            .push(one_line(widget::text::body(row.title)).width(Length::Fill))
+            .push_maybe(corner.map(faint));
+        let bottom = widget::row::with_capacity(2)
+            .spacing(8)
+            .push(one_line(faint(row.place)).width(Length::Fill))
+            .push_maybe(under.map(faint));
+        let mut text = widget::column::with_capacity(3).spacing(2).push(top).push(bottom);
+        // Frame program messages separately from app chrome (Done rows omit the chip).
+        let said = row.message.or((row.group == Group::NeedsYou).then_some(row.word));
+        if let Some(said) = said.filter(|_| row.group != Group::Done) {
+            let chip = widget::container(one_line(widget::text::caption(said))).padding([2, 6]).class(
+                theme::Container::custom(|t: &Theme| {
+                    let c = t.cosmic();
+                    widget::container::Style {
+                        background: Some(Background::Color(Color { a: 0.08, ..Color::from(c.on_bg_color()) })),
+                        border: Border { radius: c.radius_xs().into(), ..Default::default() },
+                        ..Default::default()
+                    }
+                }),
+            );
+            text = text.push(widget::container(chip).padding([2, 0, 0, 0]));
+        }
+        let line = widget::row::with_capacity(2)
+            .spacing(10)
+            .push(crate::icons::of(row.program).tile(22.0))
+            .push(text.width(Length::Fill));
+        let lit = view.lit.as_ref().is_some_and(|(id, window)| row.id == id && row.window == window);
+        let open = Message::OpenAgent(row.id.to_owned(), row.session.to_owned(), row.window.to_owned());
+        list = list.push(widget::button::custom(line.padding([6, 8])).width(Length::Fill).class(row_class(lit)).on_press(open));
+    }
+    if heading.is_none() {
+        let empty = if view.filter.trim().is_empty() { "Nothing needs you." } else { "No matching activity." };
+        list = list.push(widget::container(muted(empty)).padding([12, 8]));
+    }
+    let filter = widget::search_input("Filter", view.filter)
+        .id(crate::activity_filter())
+        .on_input(Message::ActivityFilter)
+        .on_submit(|_| Message::ActivityEnter);
+    // Cap list height so the filter input at the bottom always stays visible.
+    let list = widget::scrollable(list).id(crate::activity_list()).height(Length::Shrink);
+    let body = widget::column::with_capacity(3)
+        .spacing(8)
+        .push(widget::container(list).max_height(470.0))
+        .push_maybe(view.coverage.map(|c| widget::container(muted(c)).padding([0, 8])))
+        .push(filter);
+    // Capture clicks on empty space inside the dropdown so the popover stays open.
+    widget::mouse_area(
+        widget::container(body).padding(8).width(Length::Fixed(360.0)).class(theme::Container::Dropdown),
+    )
+    .on_press(Message::FocusActivity)
     .into()
 }
 
@@ -426,6 +601,7 @@ impl widget::menu::Action for TabCommand {
 
 /// Minimum tab width before the tab strip switches to horizontal scrolling.
 pub const NARROWEST_TAB: f32 = 96.0;
+const TAB_TILE: f32 = 18.0;
 
 pub struct TabItem<'a> {
     pub id: &'a str,
@@ -480,7 +656,11 @@ fn progress<'a>(bar: Option<(Option<u8>, Tone)>) -> Element<'a, Message> {
 /// Tabs narrow proportionally to fit `room` down to [`NARROWEST_TAB`], then scroll horizontally.
 pub fn tabs<'a>(tabs: Vec<TabItem<'a>>, hovered: Option<&str>, new_tab: Option<Message>, room: f32) -> Element<'a, Message> {
     use widget::menu;
-    let natural = |tab: &TabItem| if tab.word.is_some() { 250.0 } else { 180.0 } + 23.0 * tab.icons.len().saturating_sub(1) as f32;
+    let natural = |tab: &TabItem| {
+        let behind = (crate::icons::stack_width(tab.icons.len(), TAB_TILE) - TAB_TILE).max(0.0);
+        let base = if tab.word.is_some() { 250.0 } else { 180.0 };
+        base + behind
+    };
     let room = room - if new_tab.is_some() { 48.0 } else { 0.0 } - 8.0;
     let wanted: f32 = tabs.iter().map(natural).sum();
     let squeeze = if wanted > room { (room / wanted).max(0.0) } else { 1.0 };
@@ -498,11 +678,10 @@ pub fn tabs<'a>(tabs: Vec<TabItem<'a>>, hovered: Option<&str>, new_tab: Option<M
         } else {
             widget::space::horizontal().into()
         };
-        let glyphs = tab.icons.iter().map(|(icon, colored)| icon.glyph(15.0, *colored, tab.active));
-        let face = widget::row::with_capacity(tab.icons.len() + 3)
+        let face = widget::row::with_capacity(4)
             .spacing(8)
             .align_y(Alignment::Center)
-            .extend(glyphs)
+            .push_maybe((!tab.icons.is_empty()).then(|| crate::icons::stack(&tab.icons, TAB_TILE, tab.active)))
             .push(
                 one_line(widget::text::body(tab.label))
                     .width(Length::Fill)
