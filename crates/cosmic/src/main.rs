@@ -27,7 +27,7 @@ mod uris;
 use cosmic::cosmic_config::{ConfigGet as _, ConfigSet as _};
 use cosmic::{
     Application, ApplicationExt as _, Core, Element,
-    app::{Settings, Task, context_drawer},
+    app::{Settings, Task},
     iced::{Alignment, Length, Size, Subscription, clipboard, clipboard::dnd::DndAction, widget::scrollable},
     widget::{self, nav_bar},
 };
@@ -53,6 +53,8 @@ const FONT_STEP: f32 = 1.0;
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// Delay before Enter submits a newly opened prompt so a stray Enter doesn't accidentally answer it.
 const ENTER_GUARD: Duration = Duration::from_millis(300);
+/// Duration of libcosmic's `quick` panel slide animation (200 ms) plus one frame of margin.
+const SLIDE: Duration = Duration::from_millis(220);
 /// Lines scrolled per Shift+PageUp or Shift+PageDown.
 const PAGE: isize = 20;
 const FONT_DEFAULT: f32 = 14.0;
@@ -291,6 +293,7 @@ enum Message {
     LinkOpened(String, Result<(), String>),
     ToggleInbox,
     ClosePage,
+    SlideDone,
     /// Font dropdown index (0 selects the default font).
     Font(usize),
     AllFonts(bool),
@@ -594,6 +597,8 @@ struct App {
     reveal: toolbar::Reveal,
     themes: themes::Themes,
     started: Instant,
+    /// Hold pane resizes until this deadline while a sidebar or drawer slide finishes.
+    slide_until: Option<Instant>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1187,7 +1192,7 @@ impl App {
             // Above layout has no sidebar.
             Shortcut::Sidebar => {
                 if self.toolbar == ui::Toolbar::Left {
-                    self.core.nav_bar_toggle();
+                    return self.slide(Core::nav_bar_toggle);
                 }
                 return Task::none();
             }
@@ -1558,9 +1563,9 @@ impl App {
     }
 
     fn show_page(&mut self, page: pages::Page) -> Task<Message> {
-        let open = self.core.window.show_context && self.page == page;
+        let open = self.core.show_context() && self.page == page;
         self.page = page;
-        self.core.set_show_context(!open);
+        let slide = self.slide(|core| core.set_show_context(!open));
         match page {
             _ if open => {}
             pages::Page::Terminal => self.list_fonts(),
@@ -1568,11 +1573,23 @@ impl App {
                 let of = |t: cosmic::Theme| themes::Defaults::of(t.cosmic());
                 self.themes.defaults = Some([of(cosmic::theme::system_light()), of(cosmic::theme::system_dark())]);
                 self.themes.ghostty = rex_backend::ghostty_choice();
-                return self.read_themes();
+                return Task::batch([slide, self.read_themes()]);
             }
             _ => {}
         }
-        Task::none()
+        slide
+    }
+
+    /// Toggles the sidebar or drawer and holds pane resizes until libcosmic's slide animation finishes.
+    fn slide(&mut self, change: impl FnOnce(&mut Core)) -> Task<Message> {
+        let shown = |core: &Core| (core.show_context(), core.nav_bar_active());
+        let before = shown(&self.core);
+        change(&mut self.core);
+        if shown(&self.core) == before {
+            return Task::none();
+        }
+        self.slide_until = Some(Instant::now() + SLIDE);
+        Task::perform(rex_backend::pause(SLIDE), |()| cosmic::Action::App(Message::SlideDone))
     }
 
     fn read_themes(&self) -> Task<Message> {
@@ -1861,6 +1878,7 @@ impl Application for App {
             copy_shine,
             themes,
             started: Instant::now(),
+            slide_until: None,
             core,
             args,
         };
@@ -1954,11 +1972,8 @@ impl Application for App {
         (self.toolbar == ui::Toolbar::Left).then_some(&self.nav)
     }
 
-    fn nav_bar(&self) -> Option<Element<'_, cosmic::Action<Message>>> {
-        if self.toolbar != ui::Toolbar::Left || !self.core.nav_bar_active() {
-            return None;
-        }
-        Some(ui::sidebar(self.rows(), self.current.as_deref()).map(cosmic::Action::App))
+    fn nav_bar(&self) -> Element<'_, cosmic::Action<Message>> {
+        ui::sidebar(self.rows(), self.current.as_deref()).map(cosmic::Action::App)
     }
 
     // In the start slot: text in libcosmic's centre slot, which is laid out twice, isn't drawn.
@@ -2024,7 +2039,7 @@ impl Application for App {
     }
 
     fn header_end(&self) -> Vec<Element<'_, Message>> {
-        let inbox_open = self.core.window.show_context && self.page == pages::Page::Inbox;
+        let inbox_open = self.core.show_context() && self.page == pages::Page::Inbox;
         let mut eye = widget::popover(ui::activity_button(self.activity.is_some()))
             .position(widget::popover::Position::Bottom)
             .on_close(Message::CloseMenu);
@@ -2048,11 +2063,8 @@ impl Application for App {
         ]
     }
 
-    fn context_drawer(&self) -> Option<context_drawer::ContextDrawer<'_, Message>> {
+    fn context_drawer(&self) -> widget::ContextDrawer<'_, Message> {
         use pages::Page;
-        if !self.core.window.show_context {
-            return None;
-        }
         let content = match self.page {
             Page::Inbox => ui::inbox(self.inbox()),
             Page::Server => {
@@ -2078,7 +2090,7 @@ impl Application for App {
             }),
             Page::Shortcuts => pages::shortcuts(),
         };
-        Some(context_drawer::context_drawer(content, Message::ClosePage).title(self.page.title()))
+        widget::context_drawer(content, Message::ClosePage).title(self.page.title())
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
@@ -2665,10 +2677,12 @@ impl Application for App {
             Message::View(ui::ViewCommand::Toolbar(toolbar)) => {
                 self.toolbar = toolbar;
                 self.switcher = None;
-                if toolbar == ui::Toolbar::Left {
-                    self.core.nav_bar_set_toggled(true);
-                }
+                let slide = match toolbar {
+                    ui::Toolbar::Left => self.slide(|core| core.nav_bar_set_toggled(true)),
+                    ui::Toolbar::Above => Task::none(),
+                };
                 self.save("the toolbar layout", |s| s.set(TOOLBAR_KEY, toolbar.key()));
+                return slide;
             }
             Message::View(ui::ViewCommand::Page(page)) => {
                 self.switcher = None;
@@ -2856,7 +2870,12 @@ impl Application for App {
                 return self.show_box(&id);
             }
             Message::ToggleInbox => return self.show_page(pages::Page::Inbox),
-            Message::ClosePage => self.core.set_show_context(false),
+            Message::ClosePage => return self.slide(|core| core.set_show_context(false)),
+            Message::SlideDone => {
+                if self.slide_until.is_some_and(|until| until <= Instant::now()) {
+                    self.slide_until = None;
+                }
+            }
             Message::Resized(window, size) => {
                 if self.core.main_window_is(window) {
                     let width = size.width;
@@ -2865,7 +2884,7 @@ impl Application for App {
                     let overlay = width < DRAWER_BESIDE;
                     if overlay != self.core.window.context_is_overlay {
                         self.core.window.context_is_overlay = overlay;
-                        self.core.set_show_context(self.core.window.show_context);
+                        self.core.set_show_context(self.core.show_context());
                     }
                 }
             }
@@ -2956,6 +2975,7 @@ impl Application for App {
             Message::RevealTick => {
                 self.reveal.poll(Instant::now());
             }
+            Message::Window(cosmic::app::Action::ToggleNavBar) => return self.slide(Core::nav_bar_toggle),
             Message::Window(action) => return Task::done(cosmic::Action::Cosmic(action)),
             Message::Theme(dark, id) => {
                 self.themes.pair.set(dark, id);
@@ -3927,7 +3947,8 @@ impl App {
             .shine(shine)
             .held_link(self.args.url.then(|| (rex_backend::demo::URLS.to_owned(), rex_backend::demo::URL_AT)));
         let zone = self.takes_drops().then_some(u128::from(DROP_ZONE));
-        let grid = widget::context_menu(grid.drops(zone), Some(menu)).on_surface_action(Message::Surface);
+        let grid = grid.drops(zone).hold_sizes(self.slide_until.is_some());
+        let grid = widget::context_menu(grid, Some(menu)).on_surface_action(Message::Surface);
         // Request Copy rather than Move so file managers never delete originals after a drop.
         let grid = widget::dnd_destination(grid, vec![uris::URI_LIST.into()])
             .drag_id(DROP_ZONE)

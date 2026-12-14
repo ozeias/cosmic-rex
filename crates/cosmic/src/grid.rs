@@ -778,6 +778,9 @@ pub struct Grid<'a, M> {
     held_link: Option<(String, (u16, u16))>,
     /// Fixed drop-zone drag ID while file drops are accepted (`None` while overlays or copy mode are open).
     drops: Option<u128>,
+    /// Hold pane resizes while the sidebar or drawer animates so the server gets one resize
+    /// at the end instead of one per frame.
+    hold: bool,
     on: Box<dyn Fn(Action) -> M + 'a>,
 }
 
@@ -875,7 +878,13 @@ impl<'a, M> Grid<'a, M> {
         on: impl Fn(Action) -> M + 'a,
     ) -> Self {
         let (finds, drops) = (Vec::new(), None);
-        Self { panes, identity, tab, cache, metrics, finds, copy: None, shine: None, held_link: None, drops, on: Box::new(on) }
+        let (copy, shine, held_link) = (None, None, None);
+        Self { panes, identity, tab, cache, metrics, finds, copy, shine, held_link, drops, hold: false, on: Box::new(on) }
+    }
+
+    pub fn hold_sizes(mut self, hold: bool) -> Self {
+        self.hold = hold;
+        self
     }
 
     pub fn drops(mut self, drops: Option<u128>) -> Self {
@@ -965,6 +974,24 @@ impl<'a, M> Grid<'a, M> {
     /// Where the header's own text and chips must end.
     fn header_end(&self, rect: Rectangle) -> f32 {
         self.buttons(rect).first().map_or(rect.x + rect.width - 8.0, |(b, _)| b.x - 4.0)
+    }
+
+    /// Computes new grid sizes for panes this client owns. Unowned panes are dropped from
+    /// `state.sizes` so a pane is resized as soon as it becomes ours.
+    fn resized(&self, state: &mut State, bounds: Rectangle) -> Vec<(String, (u16, u16))> {
+        if self.hold {
+            return Vec::new();
+        }
+        let (inset, mut changed, mut sizes) = (self.inset(), Vec::new(), HashMap::new());
+        for pane in self.panes.iter().filter(|p| p.live() && p.size == Owner::Here) {
+            let grid = self.metrics.grid(self.rect(pane, bounds).size(), inset);
+            if state.sizes.get(&pane.block) != Some(&grid) {
+                changed.push((pane.block.clone(), grid));
+            }
+            sizes.insert(pane.block.clone(), grid);
+        }
+        state.sizes = sizes;
+        changed
     }
 
     /// Highlight the hovered pane during a file drag and return its block ID on drop.
@@ -1213,18 +1240,9 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
     ) {
         let state = tree.state.downcast_mut::<State>();
         let bounds = layout.bounds();
-        // Only for panes this client owns. Forgetting the rest means a pane is sized as soon as
-        // it becomes ours.
-        let mut sizes = HashMap::new();
-        let inset = self.inset();
-        for pane in self.panes.iter().filter(|p| p.live() && p.size == Owner::Here) {
-            let grid = self.metrics.grid(self.rect(pane, bounds).size(), inset);
-            if state.sizes.get(&pane.block) != Some(&grid) {
-                shell.publish((self.on)(Action::Resize(pane.block.clone(), grid.0, grid.1)));
-            }
-            sizes.insert(pane.block.clone(), grid);
+        for (block, (cols, rows)) in self.resized(state, bounds) {
+            shell.publish((self.on)(Action::Resize(block, cols, rows)));
         }
-        state.sizes = sizes;
         state.corners.retain(|block, _| self.finds.iter().any(|(b, _)| b == block));
         for (block, corner) in &self.finds {
             let Some(pane) = self.panes.iter().find(|p| &p.block == block) else { continue };
@@ -2681,6 +2699,30 @@ mod tests {
         let closed = Grid { drops: None, ..grid };
         closed.drag(&mut state, Some(7), &over, bounds);
         assert_eq!(state.drop, None, "nothing rings while a popup or copy mode covers the panes");
+    }
+
+    #[test]
+    fn panes_keep_their_size_while_the_sidebar_or_drawer_slides() {
+        let mut panes = rex_backend::demo::Demo::new().panes();
+        panes.iter_mut().for_each(|p| p.size = Owner::Here);
+        let cache = Cache::default();
+        let m = Metrics { size: 14.0, cell: Size::new(8.0, 18.0), scale: 1.0, line: 1.0, icon: 12.0, letter: 0.0, term: TermLook::default(), weights: None };
+        let tab = Tab { keyboard: true, closing: false, closing_panes: Vec::new(), panes: 2, last: false, active: true };
+        let grid = Grid::new(panes, Identity { monogram: "AB".into(), tint: Color::BLACK }, tab, &cache, m, |a| a);
+        let live = grid.panes.iter().filter(|p| p.live()).count();
+        let (wide, narrow) = (Rectangle::new(Point::ORIGIN, Size::new(1200.0, 800.0)), Rectangle::new(Point::ORIGIN, Size::new(900.0, 800.0)));
+        let mut state = State::default();
+        assert_eq!(grid.resized(&mut state, wide).len(), live, "every pane this client sizes, once");
+        assert!(grid.resized(&mut state, wide).is_empty());
+        let sliding = grid.hold_sizes(true);
+        let before = state.sizes.clone();
+        assert!(sliding.resized(&mut state, narrow).is_empty(), "nothing is sent while the panes slide");
+        assert_eq!(state.sizes, before, "and the old sizes are kept");
+        let still = sliding.hold_sizes(false);
+        let after = still.resized(&mut state, narrow);
+        assert_eq!(after.len(), live, "one resize for each pane once it stops");
+        assert!(after.iter().all(|(block, (cols, _))| *cols < before[block].0), "to the narrower width");
+        assert!(still.resized(&mut state, narrow).is_empty());
     }
 
     #[test]

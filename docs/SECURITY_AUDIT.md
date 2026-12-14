@@ -1,8 +1,8 @@
 # Security audit
 
-December 2026, audited at rex-rune `b38f257b` (then `f0147521`) and libcosmic `009fb9d4`. Covered this repo's code, the pinned core (rex-rune, rexrs, ghostty-vt, ghostty-vt-sys), all build scripts and git dependencies, the Zig download, and CI.
+December 2026, audited at rex-rune `b38f257b` (then `f0147521` and `7262bd8f`) and libcosmic `009fb9d4` (then `3df407f4`). Covered this repo's code, the pinned core (rex-rune, rexrs, ghostty-vt, ghostty-vt-sys), all build scripts and git dependencies, the Zig download, and CI.
 
-Nothing malicious or tampered with was found, and there are no argument injection, shell injection, or host-key bypass issues. The medium bug found in the core is now fixed in rex-rune `f0147521`, and its diff was reviewed as well (see "Core upgrade review").
+Nothing malicious or tampered with was found, and there are no argument injection, shell injection, or host-key bypass issues. The medium bug found in the core was fixed in rex-rune `f0147521`, and both core upgrades are reviewed below (see "Core upgrade review").
 
 ## Re-run
 
@@ -37,7 +37,7 @@ CI runs both tools on every push and pull request in the `deps` job of `.github/
 
 ## Accepted risks
 
-- **Unsound or unmaintained crates under libcosmic:** `lru` 0.16 (RUSTSEC-2026-0253, unsound only if a key's `Hash` or `Eq` panics), `memmap2` 0.8 (RUSTSEC-2026-0186, maps the compositor's keymap), and unmaintained `basic-toml`, `rustybuzz`, and `ttf-parser`. None parse remote input. Revisit when upgrading libcosmic.
+- **Unsound or unmaintained crates under libcosmic:** `lru` 0.16 (RUSTSEC-2026-0253, unsound only if a key's `Hash` or `Eq` panics), `memmap2` 0.8 (RUSTSEC-2026-0186, maps the compositor's keymap), and unmaintained `basic-toml`, `rustybuzz`, and `ttf-parser`. None parse remote input. Still present at libcosmic `3df407f4`. Revisit when upgrading libcosmic.
 - **Plain `http` to 100.64.0.0/10:** This range covers both Tailscale and carrier-grade NAT, so off a tailnet traffic can cross an ISP network in cleartext. The app cannot tell them apart. Use `https://` or `ssh://` to avoid this.
 - **Interrupted "keys only" step:** If the SSH session drops between writing the config file and running `sshd -t`, the file remains on disk. Its contents are static and valid, and key login is verified beforehand.
 - **Pasting without bracketed paste:** In a local shell without bracketed paste enabled, newlines act as Enter (standard terminal behavior). Control characters are still stripped.
@@ -55,11 +55,25 @@ CI runs both tools on every push and pull request in the `deps` job of `.github/
 
 Upstream `libghostty-vt` has tagged `vt-1.1.0` and crates.io has `ghostty-vt` 0.9.0 (`libghostty-vt` 1.0.1), but neither can be bumped independently because `rex-rune` pins `ghostty-vt = "=0.8.0"` and relies on a custom image iterator in its patched copy. Similarly, `a10y/rexrs` has newer commits (`a1210c6`), but `rex-rune` depends on its own copy regenerated for API 37 (Rex 1.0.2-preview.1), so both stay patched to `rex-rune`.
 
+## Core upgrade review (rex-rune `f0147521` to `7262bd8f`)
+
+26 commits, alongside libcosmic `009fb9d4` to `3df407f4` and a `cargo update`. With default features off we compile all of rex-rune's `src/` except `src/app`. Most of this diff is in `src/app` and `vendor/rune`, which we do not build.
+
+- **Unchanged:** `build.rs`, `vendor/ghostty-vt` and `ghostty-vt-sys` 0.8.0 (same checksum and Zig 0.17.1), `tokio-tungstenite` 0.30, TLS setup (`ring` is installed as the provider before every connection, `transport.rs:79`), endpoint parsing, remote-control refusal (`perform::receive`), uploads, and the hand-written `rexrs` protocol code. The event draining from finding 1 is intact.
+- **SSH (`f1582f5`, Rex-only gateways):** A new first probe runs the fixed command `rex server status --json --autostart=false` through the same `run()`, which keeps `BatchMode=yes`, `StrictHostKeyChecking=yes`, and `--` before the destination. The socket it accepts must be an absolute path with no `:`, whitespace, or control characters. The tunnel retries once with `-N` only when the gateway refuses the command. Host-key checks changed in tests only.
+- **API:** The core advertises revisions 0 to 41 and still negotiates 31 with `rex 1.0.1`. The regenerated `rexrs` adds schema fields only (audio, device policy, and `program_path`, which the core ignores), leaving framing and limits unchanged.
+- **Commands:** Close behavior is unchanged. The core now treats 0 seconds as "no undo hold" and caps holds at 600. We send 60, 300, or 600, or a plain request when Undo Close is off.
+- **New model state:** Keymap merge maps are populated only from `HostCommand::MergedKeymap`, which we never send. Pending tab changes store attached session IDs only and are cleared.
+- **Updater:** `src/update.rs` and `ureq` are compiled but never called from our code.
+- **Dependencies:** `ureq` 3.6 switches its `rustls` feature to `aws-lc-rs`, which adds `aws-lc-rs`, `aws-lc-sys` (bundled C built with `cc`, no network or CMake needed), `cmake`, and `dunce`. `zbus` 6.6 adds `zocket`. Connections still use `ring`. `cargo deny check` passes and `cargo audit` shows the same allowed warnings as before.
+- **Live test:** `examples/live.rs` passes (86 checks) against `rex 1.0.1`.
+- **Lifecycle (not security):** A `-N` gateway forward no longer ends when its stdin closes. The core's `shut_down_hosts` interrupts it, but this app exits through `wait_for_hosts` only, so a stalled gateway worker can leave `ssh -N` running after exit. Its socket sits in a private per-process directory that the next launch cleans up.
+
 ## Upstream (rex-rune, ghostty-vt), low or info
 
-Still present at `f0147521`. Re-check or report these when upgrading the core:
+Still present at `7262bd8f`. Re-check or report these when upgrading the core:
 
-- The `ssh` probe and remote `rex version --json` read unbounded stdout for up to 30s and 45s. A compromised remote host could send gigabytes of output.
+- The `ssh` probes (now `rex server status --json`, then the shell lookup) and remote `rex version --json` read unbounded stdout for up to 30s and 45s. A compromised remote host could send gigabytes of output.
 - `rexrs` queues incoming events without a bound while an RPC call waits (`protocol.rs`), bounded only by bandwidth times the timeout.
 - Resize metadata accepts dimensions up to 65535 x 65535 (server-originated only).
 - `libghostty-vt` is built with `ReleaseFast` in `ghostty-vt-sys`, disabling Zig bounds and overflow checks while parsing untrusted terminal output. `ReleaseSafe` would keep those checks.

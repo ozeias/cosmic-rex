@@ -32,6 +32,8 @@ Activity: the eye button opens `ui::activity`, populated by `activity_list::sect
 
 Narrow windows: minimum size is 640 by 480. `App::width` tracks main-window `Resized` events: below 1100 px the context drawer becomes an overlay (`core.window.context_is_overlay`), and `ui::tabs` shrinks tabs proportionally to remaining title-bar width (`App::title_bar_taken`) down to 96 px before scrolling horizontally. Offscreen `--screenshot` captures in iced can omit some title-bar and drawer text depending on geometry, so verify these layouts on screen.
 
+Sliding panels: libcosmic animates the sidebar and context drawer over 200 ms, changing pane width every frame. Every toggle goes through `App::slide`, and `Grid::hold_sizes` holds pane resizes until `Message::SlideDone`, sending one resize once the animation finishes instead of triggering a server reflow and redraw on every frame.
+
 Toolbar and tabs: `crates/cosmic/src/toolbar.rs` holds the On hover reveal timing (adapted from rex-rune `app/toolbar_reveal.rs`), and `look::TabLook` stores Toolbar behavior, Closing last tab, and Undo Close settings (saved as `tab_look`). When hidden, libcosmic's header bar is turned off (`core.window.show_headerbar`) and `App::floating_toolbar` stacks a matching `header_bar` over the page whose window buttons emit `cosmic::app::Action`s. Undo close goes through the core (`HostCommand::UndoClose` with the connection epoch), and `Host::set_undo_close` controls whether closes are sent as undoable (`HostCommand::Close`) or immediate (`HostCommand::Request`).
 
 Links: `crates/backend/src/links.rs` exposes the core's link finder as `Frame::link_at` and opens links with `open_link`. The grid only detects links under the pointer while Ctrl is held.
