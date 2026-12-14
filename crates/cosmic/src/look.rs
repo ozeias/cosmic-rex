@@ -25,6 +25,7 @@ pub enum Fill {
     Off,
     /// Extend nearest cell backgrounds, skipping rows where Ghostty avoids extending.
     Automatic,
+    /// Extend every edge row except rows with Powerline glyphs (stretching them notches status lines).
     Always,
 }
 
@@ -200,7 +201,8 @@ impl BoldItalic {
     pub const LABELS: [&'static str; 4] = ["Both", "Bold only", "Italic only", "Neither"];
 }
 
-pub const LINE_HEIGHT: (i16, i16, i16) = (-20, 100, 5);
+/// Line height range and step in percent (1% steps matching macOS, while rex-rune steps by 5).
+pub const LINE_HEIGHT: (i16, i16, i16) = (-20, 100, 1);
 
 /// Behavior when closing a session's last tab (or when its last program exits). Unlike the core,
 /// this client defaults to closing the session.

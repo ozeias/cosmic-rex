@@ -84,10 +84,11 @@ impl Metrics {
         let width = ((face.advance + extra) * scale).round().max(1.0) / scale;
         let (size, letter) = if extra == 0.0 { (wanted * width / face.advance, 0.0) } else { (wanted, (width - face.advance) / wanted) };
         let grow = size / wanted;
-        let row = 1.45 * (1.0 + f32::from(term.line_height) / 100.0);
+        // Start from the font's natural line height (matching Ghostty and Rex on macOS), then apply the setting.
+        let row = face.height * (1.0 + f32::from(term.line_height) / 100.0);
         Self {
             size,
-            cell: Size::new(width, (wanted * row * scale).round().max(1.0) / scale),
+            cell: Size::new(width, (row * scale).round().max(1.0) / scale),
             scale,
             // Round up underline thickness (matching Ghostty, with epsilon to avoid float noise).
             line: (face.underline * grow * scale - 1e-3).ceil().max(1.0),
@@ -134,6 +135,8 @@ impl Metrics {
 
 struct Face {
     advance: f32,
+    /// Natural line height from font metrics (ascent, descent, and line gap).
+    height: f32,
     underline: f32,
     /// Ghostty single-cell icon height: `(2 * cap_height + line_height) / 3`.
     icon: f32,
@@ -162,7 +165,7 @@ fn face(fonts: &mut ct::FontSystem, size: f32) -> Face {
     });
     let metrics = font.map(|f| f.metrics(Size::unscaled(), LocationRef::default()));
     let Some(m) = metrics.filter(|m| m.units_per_em > 0 && m.ascent > 0.0) else {
-        return Face { advance, underline: size * 0.08, icon: size * 0.85, weights };
+        return Face { advance, height: size * 1.2, underline: size * 0.08, icon: size * 0.85, weights };
     };
     let px = size / f32::from(m.units_per_em);
     // Match Ghostty fallback: 75% of ascent when cap height is missing.
@@ -171,7 +174,7 @@ fn face(fonts: &mut ct::FontSystem, size: f32) -> Face {
     // Fallback underline: 15% of x-height (or 75% of cap height).
     let fallback = 0.15 * m.x_height.filter(|x| *x > 0.0).unwrap_or(0.75 * cap);
     let underline = m.underline.map(|u| u.thickness).filter(|t| *t > 0.0).unwrap_or(fallback);
-    Face { advance, underline: underline * px, icon: (2.0 * cap + height) / 3.0 * px, weights }
+    Face { advance, height: height * px, underline: underline * px, icon: (2.0 * cap + height) / 3.0 * px, weights }
 }
 
 /// Nerd Fonts' icons, which prompts and status lines use and few installed fonts have. Each is
@@ -594,6 +597,15 @@ fn on_grid(text: &str) -> bool {
     }
 }
 
+/// Box drawing, block elements, legacy computing symbols, and Powerline glyphs keep their color
+/// under minimum contrast (matching Ghostty's `noMinContrast`), since programs intentionally
+/// draw borders and split lines close to the background.
+fn keeps_colour(text: &str) -> bool {
+    text.chars().next().is_some_and(|c| {
+        matches!(c, '\u{2500}'..='\u{259f}' | '\u{1fb00}'..='\u{1fbff}' | '\u{1cc00}'..='\u{1cebf}' | '\u{e0b0}'..='\u{e0d7}')
+    })
+}
+
 /// `ground` is the drawn pane background used when computing minimum contrast.
 #[allow(clippy::too_many_arguments)]
 fn shape(fonts: &mut ct::FontSystem, frame: &Frame, y: usize, m: Metrics, contrast: f32, ground: u32, ink: Ink) -> Shaped {
@@ -612,7 +624,7 @@ fn shape(fonts: &mut ct::FontSystem, frame: &Frame, y: usize, m: Metrics, contra
         let bg = if c.bg() == frame.bg() { ground } else { c.bg() };
         let fg = match (inked, last) {
             (Some(fg), _) => fg,
-            _ if contrast <= 1.0 => c.fg(),
+            _ if contrast <= 1.0 || keeps_colour(c.text()) => c.fg(),
             (_, Some((pair, fg))) if pair == (c.fg(), bg) => fg,
             _ => {
                 let fg = contrast::adjust(c.fg(), bg, contrast);
@@ -2190,6 +2202,11 @@ struct Edges {
     bottom: Vec<Option<u32>>,
 }
 
+/// Ghostty's Powerline glyphs for padding (`neverExtendBg`).
+fn is_powerline(c: char) -> bool {
+    matches!(c, '\u{e0b0}'..='\u{e0c8}' | '\u{e0ca}' | '\u{e0cc}'..='\u{e0d2}' | '\u{e0d4}')
+}
+
 fn edges(frame: &Frame, first: usize, shown: usize, fill: Fill) -> Edges {
     if fill == Fill::Off || shown == 0 {
         return Edges::default();
@@ -2198,12 +2215,13 @@ fn edges(frame: &Frame, first: usize, shown: usize, fill: Fill) -> Edges {
     let rows = first..first + shown;
     let left = rows.clone().map(|y| frame.row(y).next().and_then(own)).collect();
     let right = rows.map(|y| frame.row(y).next_back().and_then(own)).collect();
-    // On the main screen Ghostty leaves the top and bottom alone where the nearest row has the
-    // terminal's own background anywhere, or a powerline glyph: neither looks right stretched.
+    // Automatic skips top/bottom extension when the edge row contains the default background
+    // (matching Ghostty's `neverExtendBg` on both screens). Even Always skips rows with Powerline
+    // glyphs (matching Rex on macOS), since stretching around them notches status lines.
     let across = |y: usize| -> Vec<Option<u32>> {
-        let powerline = |c: CellRef| c.text().chars().next().is_some_and(|ch| ('\u{e0b0}'..='\u{e0bf}').contains(&ch));
-        let plain = frame.row(y).any(|c| c.bg() == frame.bg() || powerline(c));
-        if fill == Fill::Automatic && !frame.alt_screen() && plain {
+        let powerline = frame.row(y).any(|c| c.text().chars().next().is_some_and(is_powerline));
+        let plain = frame.row(y).any(|c| c.bg() == frame.bg());
+        if powerline || (fill == Fill::Automatic && plain) {
             return Vec::new();
         }
         frame.row(y).map(own).collect()
@@ -2964,6 +2982,30 @@ mod tests {
     }
 
     #[test]
+    fn rows_are_the_fonts_own_line_as_in_ghostty_with_the_line_height_on_top() {
+        use ct::skrifa::{FontRef, MetadataProvider, instance::{LocationRef, Size as Scale}};
+        load_fonts();
+        let line = {
+            let mut fonts = font_system().write().unwrap();
+            let fonts = fonts.raw();
+            let mut buffer = ct::Buffer::new(fonts, ct::Metrics::new(14.0, 20.0));
+            buffer.set_text("M", &attrs(), ct::Shaping::Basic, None);
+            buffer.shape_until_scroll(fonts, false);
+            let id = buffer.layout_runs().next().unwrap().glyphs[0].font_id;
+            let index = fonts.db().face(id).unwrap().index;
+            let font = fonts.get_font(id, ct::Weight::NORMAL).unwrap();
+            let m = FontRef::from_index(font.data(), index).unwrap().metrics(Scale::unscaled(), LocationRef::default());
+            (m.ascent - m.descent + m.leading) / f32::from(m.units_per_em)
+        };
+        for scale in [1.0, 1.5, 2.0] {
+            let m = Metrics::measure(14.0, scale, TermLook::default());
+            assert_eq!(m.cell.height, (14.0 * line * scale).round() / scale, "{scale}x: the font's line, in whole pixels");
+            let taller = Metrics::measure(14.0, scale, TermLook { line_height: 10, ..TermLook::default() });
+            assert_eq!(taller.cell.height, (14.0 * line * 1.1 * scale).round() / scale, "{scale}x: 10% more");
+        }
+    }
+
+    #[test]
     fn lines_are_whole_pixels_and_icons_shorter_than_a_line() {
         for scale in [1.0, 1.25, 1.5, 2.0] {
             let m = Metrics::measure(14.0, scale, TermLook::default());
@@ -2994,6 +3036,26 @@ mod tests {
         let frame = demo.panes()[1].frame.clone().unwrap();
         let braille = (0..frame.row_count()).flat_map(|y| shape(fonts.raw(), &frame, y, m, 1.0, frame.bg(), Ink::default()).sprites.to_vec());
         assert!(braille.into_iter().any(|s| ('\u{2800}'..='\u{28ff}').contains(&s.1)));
+    }
+
+    #[test]
+    fn split_lines_and_blocks_keep_their_colour_under_minimum_contrast_as_in_ghostty() {
+        load_fonts();
+        // nvim draws its split line in a color close to the background.
+        let frame = rex_backend::demo::Demo::text("\x1b[38;2;30;32;48m│x▌\x1b[0m").panes()[0].frame.clone().unwrap();
+        let m = Metrics::measure(14.0, 1.0, TermLook::default());
+        let mut fonts = font_system().write().unwrap();
+        let (dark, ground) = (0x1e2030, 0x222436);
+        let shaped = shape(fonts.raw(), &frame, 0, m, 3.0, ground, Ink::default());
+        let kept: Vec<(char, u32)> = shaped.sprites.iter().map(|s| (s.1, s.2)).collect();
+        assert_eq!(kept, [('│', dark), ('▌', dark)]);
+        let x = (shaped.pieces.iter())
+            .flat_map(|p| p.buffer.layout_runs().flat_map(|r| r.glyphs.iter().filter(|g| &r.text[g.start..g.end] == "x").map(|g| g.color_opt)))
+            .next()
+            .flatten()
+            .expect("x has a color");
+        let x = u32::from_be_bytes([0, x.r(), x.g(), x.b()]);
+        assert!(contrast::ratio(x, ground) >= 2.99, "text still reaches the ratio: {x:06x}");
     }
 
     #[test]
@@ -3064,14 +3126,22 @@ mod tests {
         let always = edges(&frame, 1, 2, Fill::Always);
         assert_eq!(always.top.len(), 80);
         assert_eq!((always.top[0], always.top[5]), (Some(ground), None));
-        // A powerline glyph is left alone on the main screen, but not in a full-screen program.
-        let powerline = blue(&format!("\u{e0b0}{}", " ".repeat(79)));
-        let frame = rex_backend::demo::Demo::text(&powerline).panes()[0].frame.clone().unwrap();
-        assert!(edges(&frame, 0, 1, Fill::Automatic).top.is_empty());
-        let full = format!("\x1b[?1049h{} cd", blue("ab"));
+        // A full-screen program's rows follow the same rule, as in Ghostty.
+        let full = format!("\x1b[?1049h{}\r\n{} cd", blue(&" ".repeat(80)), blue("ab"));
         let frame = rex_backend::demo::Demo::text(&full).panes()[0].frame.clone().unwrap();
         assert!(frame.alt_screen());
-        assert_eq!(edges(&frame, 0, 1, Fill::Automatic).top[..3], [Some(ground), Some(ground), None]);
+        assert_eq!(edges(&frame, 0, 1, Fill::Automatic).top, vec![Some(ground); 80]);
+        assert!(edges(&frame, 0, 2, Fill::Automatic).bottom.is_empty());
+        // A status line's Powerline arrows are never stretched, even on Always.
+        let bar = format!("\x1b[?1049h\x1b[2;1H{}", blue(&format!("NORMAL\u{e0b0}{}", " ".repeat(73))));
+        let frame = rex_backend::demo::Demo::text(&bar).panes()[0].frame.clone().unwrap();
+        for fill in [Fill::Automatic, Fill::Always] {
+            let e = edges(&frame, 1, 1, fill);
+            assert!(e.top.is_empty() && e.bottom.is_empty(), "{fill:?}");
+            assert_eq!((e.left[0], e.right[0]), (Some(ground), Some(ground)), "{fill:?} still fills the sides");
+        }
+        assert!(["\u{e0b0}", "\u{e0b6}", "\u{e0c8}", "\u{e0d4}"].iter().all(|t| is_powerline(t.chars().next().unwrap())));
+        assert!(!is_powerline('\u{e0c9}') && !is_powerline('\u{e0d5}') && !is_powerline('a'));
     }
 
     #[test]

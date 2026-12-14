@@ -10,7 +10,7 @@ use rex_rune::{
     connection::{
         ActionWindow, Command, Connection, DEFAULT_TAB_LABEL, DEFAULT_UNDO_CLOSE_SECS, HostCommand, HostConnection,
         HostModel, HumanClose, LayoutDrop, NewSession, OwnMode, TRANSFER_WINDOW_MIN_API_REVISION,
-        UNDO_CLOSE_MIN_API_REVISION,
+        UNDO_CLOSE_MIN_API_REVISION, clipboard,
         keymap,
         perform::Outcome,
         prompt::PromptAnswer,
@@ -632,8 +632,10 @@ impl Remote {
             let mut prompts = self.prompts.lock().expect("prompts");
             prompts.apply(live.prompt_events.drain(..));
             let (notices, bells) = (std::mem::take(&mut live.notices), std::mem::take(&mut live.bells));
-            live.clipboard = None;
+            // Re-check focus/visibility in case the active pane or session changed since the core queued it.
+            let copy = live.clipboard.take().filter(|c| clipboard::accepts(&live, &c.session, &c.block));
             let mut snapshot = Snapshot::new(&live);
+            snapshot.copied = copy.map(|c| c.text);
             snapshot.bells = crate::model::bells(&live, bells);
             snapshot.notices = crate::model::notices(&live, notices);
             snapshot.queued = crate::actions::queued(queued);
@@ -1059,8 +1061,10 @@ impl Remote {
     /// Moves a session to `slot` in the box's list, as last seen: 0 is the top, the list's
     /// length the end. The order is the server's, so every device sees it.
     pub fn move_session(&self, session: &str, slot: usize) {
-        let sessions = self.snapshot().sessions;
-        let order: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
+        // Read directly from the core so we don't drain pending snapshot events (like clipboard copies).
+        let sessions: Vec<String> =
+            self.core.model.lock().expect("host model").sessions.iter().map(|s| s.session_id.clone()).collect();
+        let order: Vec<&str> = sessions.iter().map(String::as_str).collect();
         let Some(from) = order.iter().position(|id| *id == session) else { return };
         let Some(before) = move_before(&order, from, slot) else { return };
         let mut payload = json!({"session_id": session});
@@ -1670,5 +1674,29 @@ mod tests {
         host.key("block:1", &press());
         assert!(sent.try_recv().is_err() && typed.try_recv().is_err());
         assert!(!host.snapshot().panes[0].live(), "and the pane says so");
+    }
+
+    #[test]
+    fn a_programs_copy_reaches_the_screen_once_and_only_from_the_pane_in_use() {
+        let (host, _, _) = intercepted(Some("client:me"), true);
+        let offer = |block: &str, visible: bool| {
+            let mut m = host.core.model.lock().unwrap();
+            m.visible = visible;
+            m.clipboard = Some(clipboard::ClipboardCopy {
+                session: "session:a".into(),
+                block: block.into(),
+                text: "copied".into(),
+            });
+        };
+        offer("block:1", true);
+        assert_eq!(host.snapshot().copied.as_deref(), Some("copied"));
+        assert_eq!(host.snapshot().copied, None, "once");
+        offer("block:1", true);
+        host.move_session("session:a", 0);
+        assert_eq!(host.snapshot().copied.as_deref(), Some("copied"), "reordering sessions leaves it for the screen");
+        offer("block:2", true);
+        assert_eq!(host.snapshot().copied, None, "not from a pane without focus");
+        offer("block:1", false);
+        assert_eq!(host.snapshot().copied, None, "not from a box out of sight");
     }
 }

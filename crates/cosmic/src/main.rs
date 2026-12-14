@@ -44,12 +44,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How long a confirmed tab close hides the tab while the server drops it. If it is still there
-/// after this, it shows again as it is.
-/// The terminal font sizes allowed, and one step of the View menu's.
+/// Allowed terminal font size range (in points) and the View menu zoom step.
 const FONT_MIN: f32 = 6.0;
 const FONT_MAX: f32 = 72.0;
 const FONT_STEP: f32 = 1.0;
+/// Default font size in points (matching Rex on Linux).
+const FONT_DEFAULT: f32 = 11.0;
+/// Conversion from points to logical pixels at 96 DPI (matching Ghostty and Rex on Linux).
+const PT_TO_PX: f32 = 4.0 / 3.0;
+/// How long a confirmed tab close hides the tab while the server drops it. If it is still there
+/// after this, it shows again as it is.
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// Delay before Enter submits a newly opened prompt so a stray Enter doesn't accidentally answer it.
 const ENTER_GUARD: Duration = Duration::from_millis(300);
@@ -57,7 +61,6 @@ const ENTER_GUARD: Duration = Duration::from_millis(300);
 const SLIDE: Duration = Duration::from_millis(220);
 /// Lines scrolled per Shift+PageUp or Shift+PageDown.
 const PAGE: isize = 20;
-const FONT_DEFAULT: f32 = 14.0;
 /// cosmic-config schema version and keys for persisted settings.
 const SETTINGS_VERSION: u64 = 1;
 const CONTRAST_KEY: &str = "minimum_contrast";
@@ -65,7 +68,9 @@ const LAST_SESSION_KEY: &str = "last_session";
 const TOOLBAR_KEY: &str = "toolbar_layout";
 /// Saved font family (empty means COSMIC's default monospace font).
 const FONT_KEY: &str = "terminal_font";
-const FONT_SIZE_KEY: &str = "font_size";
+/// Saved font size in points (migrates legacy pixel values from `font_size` on first load).
+const FONT_POINTS_KEY: &str = "font_points";
+const FONT_PIXELS_KEY: &str = "font_size";
 const ALL_FONTS_KEY: &str = "all_fonts";
 const VIM_KEY: &str = "vim_motions";
 const COPY_ON_SELECT_KEY: &str = "copy_on_selection";
@@ -133,7 +138,7 @@ struct Args {
     /// Session to open there, by ID or exact label
     #[arg(long, requires = "endpoint")]
     session: Option<String>,
-    /// Terminal font size in pixels for this run (overrides saved setting)
+    /// Terminal font size in points for this run (overrides saved setting)
     #[arg(long)]
     font_size: Option<f32>,
     /// Draw local synthetic terminals; connects to nothing
@@ -233,6 +238,16 @@ fn size_allowed(size: f32) -> bool {
     size.is_finite() && (FONT_MIN..=FONT_MAX).contains(&size)
 }
 
+/// Returns the saved font size in points, converting a legacy pixel value if needed.
+fn saved_points(points: Option<f32>, pixels: Option<f32>) -> Option<f32> {
+    points.or(pixels.map(|px| px / PT_TO_PX)).filter(|s| size_allowed(*s))
+}
+
+/// Cell metrics for a font size in points.
+fn measure(points: f32, scale: f32, term: look::TermLook) -> Metrics {
+    Metrics::measure(points * PT_TO_PX, scale, term)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use clap::Parser as _;
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn"))
@@ -241,7 +256,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
     let args = Args::parse();
     if args.font_size.is_some_and(|size| !size_allowed(size)) {
-        return Err("--font-size must be between 6 and 72".into());
+        return Err("--font-size must be between 6 and 72 points".into());
     }
     rex_backend::init();
     rex_backend::set_local_echo(!args.no_local_echo);
@@ -1119,11 +1134,12 @@ impl App {
 
     /// Whether file drops and file/image pastes are accepted (no dialog, popup, or copy mode active).
     fn takes_drops(&self) -> bool {
-        self.dialog.is_none()
-            && self.switcher.is_none()
-            && self.palette.is_none()
-            && self.activity.is_none()
-            && self.copy.is_none()
+        !self.covered() && self.copy.is_none()
+    }
+
+    /// True when a dialog or popup covers the panes.
+    fn covered(&self) -> bool {
+        self.dialog.is_some() || self.switcher.is_some() || self.palette.is_some() || self.activity.is_some()
     }
 
     fn send_files(&mut self, id: &str, block: &str, paths: Result<Vec<std::path::PathBuf>, String>) {
@@ -1427,8 +1443,17 @@ impl App {
         let Some(at) = self.now.iter().position(|(b, _)| b == id) else { return Task::none() };
         let queued = std::mem::take(&mut self.now[at].1.queued);
         let yanks = std::mem::take(&mut self.now[at].1.yanks);
+        let copied = self.now[at].1.copied.take();
         let prompt = self.now[at].1.prompt.as_ref().map(|a| a.prompt.clone());
         let mut tasks: Vec<_> = yanks.into_iter().map(|yank| self.yanked(id, yank)).collect();
+        // Only honor program clipboard writes while this window is focused, showing this box, and uncovered.
+        if let Some(text) = copied
+            && !self.focus.is_empty()
+            && self.current.as_deref() == Some(id)
+            && !self.covered()
+        {
+            tasks.push(clipboard::write(text));
+        }
         tasks.push(self.reconcile_copy());
         // Ignore queued client actions from background boxes.
         if self.current.as_deref() == Some(id) {
@@ -1560,7 +1585,7 @@ impl App {
         self.font_missing = !self.font.is_empty() && !chosen;
         grid::use_font(if chosen { &self.font } else { &self.default_font });
         self.cache.reset();
-        self.metrics = Metrics::measure(self.font_size, self.metrics.scale, self.metrics.term);
+        self.metrics = measure(self.font_size, self.metrics.scale, self.metrics.term);
     }
 
     /// Refresh available font families (re-read when opening the Terminal page).
@@ -1843,7 +1868,8 @@ impl Application for App {
         let activity_options = activity_options.unwrap_or_default().normalize(&known);
         let all_fonts = settings.as_ref().and_then(|s| s.get::<bool>(ALL_FONTS_KEY).ok()).unwrap_or(false);
         let font = settings.as_ref().and_then(|s| s.get::<String>(FONT_KEY).ok()).filter(|f| f.len() <= FAMILY_MAX).unwrap_or_default();
-        let saved_size = settings.as_ref().and_then(|s| s.get::<f32>(FONT_SIZE_KEY).ok()).filter(|s| size_allowed(*s));
+        let saved = |key| settings.as_ref().and_then(|s| s.get::<f32>(key).ok());
+        let saved_size = saved_points(saved(FONT_POINTS_KEY), saved(FONT_PIXELS_KEY));
         let base_size = args.font_size.or(saved_size).unwrap_or(FONT_DEFAULT);
         // Use the engine default font in demo mode so screenshots don't depend on desktop config.
         let engine = grid::engine_font();
@@ -1856,7 +1882,7 @@ impl Application for App {
         let mut app = Self {
             contrast,
             settings,
-            metrics: Metrics::measure(base_size, 1.0, term),
+            metrics: measure(base_size, 1.0, term),
             panes,
             tabs,
             reveal: toolbar::Reveal::default(),
@@ -2748,7 +2774,7 @@ impl Application for App {
                 .clamp(FONT_MIN, FONT_MAX);
                 if size != self.font_size {
                     self.font_size = size;
-                    self.metrics = Metrics::measure(size, self.metrics.scale, self.metrics.term);
+                    self.metrics = measure(size, self.metrics.scale, self.metrics.term);
                 }
             }
             Message::PaneCommand(command) => {
@@ -2960,8 +2986,8 @@ impl Application for App {
                 }
                 self.base_size = size;
                 self.font_size = size;
-                self.metrics = Metrics::measure(size, self.metrics.scale, self.metrics.term);
-                self.save("the font size", |s| s.set(FONT_SIZE_KEY, size));
+                self.metrics = measure(size, self.metrics.scale, self.metrics.term);
+                self.save("the font size", |s| s.set(FONT_POINTS_KEY, size));
             }
             Message::Vim(on) => {
                 self.vim = on;
@@ -2997,7 +3023,7 @@ impl Application for App {
                         }
                     }
                     self.cache.reset();
-                    self.metrics = Metrics::measure(self.font_size, self.metrics.scale, look);
+                    self.metrics = measure(self.font_size, self.metrics.scale, look);
                     self.save("the terminal settings", |s| s.set(TERM_KEY, look));
                 }
             }
@@ -3673,7 +3699,7 @@ impl Application for App {
                 // COSMIC's own interface scale multiplies the compositor's.
                 let scale = f * self.core.scale_factor();
                 if (scale - self.metrics.scale).abs() > 1e-3 {
-                    self.metrics = Metrics::measure(self.font_size, scale, self.metrics.term);
+                    self.metrics = measure(self.font_size, scale, self.metrics.term);
                 }
             }
             Message::DemoTick => {
@@ -4167,4 +4193,19 @@ fn fix<'a>(config: &BoxConfig, problem: Option<&Problem>) -> Option<Element<'a, 
         Problem::ChangedHostKey | Problem::NoServer { .. } => return None,
     };
     Some(widget::button::suggested(label).on_press(message).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn font_sizes_are_points_and_a_size_saved_in_pixels_keeps_its_look() {
+        assert_eq!(saved_points(None, Some(14.0)), Some(10.5), "14 px is 10.5 pt");
+        assert_eq!(saved_points(Some(11.5), Some(14.0)), Some(11.5), "points win once saved");
+        assert_eq!(saved_points(None, Some(6.0)), None, "4.5 pt is too small");
+        assert_eq!(saved_points(Some(f32::NAN), None), None);
+        let term = look::TermLook::default();
+        assert_eq!(measure(10.5, 1.0, term), Metrics::measure(14.0, 1.0, term), "the same cell as before");
+    }
 }

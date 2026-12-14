@@ -458,6 +458,8 @@ impl Local {
             queued: Vec::new(),
             server: None,
             yanks,
+            // Programs here cannot write to the clipboard.
+            copied: None,
         }
     }
 

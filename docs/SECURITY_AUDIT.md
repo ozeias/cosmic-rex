@@ -90,6 +90,7 @@ Still present at `7262bd8f`. Re-check or report these when upgrading the core:
 - **Server text:** All UI labels, titles, statuses, agent messages, and screen excerpts pass through `plain()`. Inbox replies are limited to one line with no control characters (max 2000 chars) and only send if the question's timestamp is unchanged.
 - **Input connection:** `client.kind` is `"other"`, so prompts never route to it. Outgoing frames respect `max_message_bytes`, and input while disconnected or stalled is dropped instead of queued.
 - **Local shells:** Output flows through a bounded channel, programs cannot write to the clipboard, and title reports (`CSI 21 t`) stay disabled.
+- **Program copies (Rex panes):** A copy (OSC 52 or a server-side selection) is accepted by the core only from the focused pane of the session on screen, up to 8 MiB, checked again in `Remote::snapshot`, and written to the clipboard only while this window is focused, its box is active, and nothing covers the panes. The text is never logged. Clipboard reads are not supported.
 - **Paste:** Bound to the box and pane focused when paste was triggered.
 - **Settings:** Values loaded from cosmic-config are validated against fixed options.
 - **Credentials:** Tokens stay in memory only, and holding types do not log or print them.

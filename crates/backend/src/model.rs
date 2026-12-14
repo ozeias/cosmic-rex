@@ -242,6 +242,9 @@ pub struct Snapshot {
     pub server: Option<ServerView>,
     /// Copy-mode yanks produced since the last snapshot, drained once.
     pub yanks: Vec<crate::Yank>,
+    /// Text copied by the focused pane's program (OSC 52 or server-side selection), drained once.
+    /// Never log this value, as it may contain secrets.
+    pub copied: Option<String>,
 }
 
 /// Sanitized metadata reported by a Rex server. Fields may be None on older servers.
@@ -437,6 +440,7 @@ impl Snapshot {
             queued: Vec::new(),
             server: ServerView::new(m),
             yanks: Vec::new(),
+            copied: None,
         }
     }
 }

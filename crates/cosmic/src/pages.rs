@@ -110,13 +110,19 @@ pub struct TerminalPage<'a> {
     pub weights: Option<(u16, u16)>,
 }
 
+/// Formats a font size in points without trailing zeros (e.g. "11 pt", "10.5 pt").
+fn points(size: f32) -> String {
+    let number = format!("{size:.2}");
+    format!("{} pt", number.trim_end_matches('0').trim_end_matches('.'))
+}
+
 pub fn terminal(p: TerminalPage<'_>) -> Element<'_, Message> {
     let t = p.look;
     let mut font = settings::item::builder("Font");
     if let Some(name) = p.missing {
         font = font.description(format!("{name} isn't installed, so the default font is used."));
     }
-    let size = if p.size.fract() == 0.0 { format!("{:.0} px", p.size) } else { format!("{:.1} px", p.size) };
+    let size = points(p.size);
     let typography = settings::section()
         .title("Typography")
         .add(font.control(widget::dropdown(p.fonts, Some(p.font), Message::Font)))
@@ -127,8 +133,8 @@ pub fn terminal(p: TerminalPage<'_>) -> Element<'_, Message> {
         )
         .add(
             settings::item::builder("Font size")
-                .description("Larger and Smaller text in the View menu change it for this run only.")
-                .control(widget::spin_button(size, p.size, 1.0, p.sizes.0, p.sizes.1, Message::FontSize)),
+                .description("In points (matching Ghostty). Larger and Smaller text in the View menu zoom for this run only.")
+                .control(widget::spin_button(size, p.size, 0.5, p.sizes.0, p.sizes.1, Message::FontSize)),
         )
         .add(match p.weights {
             Some((least, most)) => {
@@ -717,6 +723,11 @@ pub fn shortcuts<'a>() -> Element<'a, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_sizes_read_as_points_without_trailing_zeros() {
+        assert_eq!([points(11.0), points(10.5), points(9.75), points(72.0)], ["11 pt", "10.5 pt", "9.75 pt", "72 pt"]);
+    }
 
     #[test]
     fn the_server_page_says_how_long_and_in_what_state() {

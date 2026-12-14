@@ -390,6 +390,10 @@ fn copied(host: &Host, block: &str) -> Check {
     until("the search to stop", 15, || frame().is_some_and(|f| f.search_count().is_none()).then_some(()))?;
     pass("leaving copy mode takes its cursor away");
 
+    run(host, block, r"printf '\033]52;c;%s\a' $(printf live-copy-$((6*7)) | base64)");
+    let text = until("the program's copy", 15, || host.snapshot().copied)?;
+    ensure(text == "live-copy-42" && host.snapshot().copied.is_none(), "a program's copy (OSC 52) reaches this client, once")?;
+
     // Emit OSC 133 prompt marks explicitly since plain bash does not emit them.
     let mark = |name: &str| format!(r"printf '\033]133;A\033\\'; echo {name}; seq 1 300; echo after-{name}");
     run(host, block, &mark("prompt-one"));
@@ -776,6 +780,7 @@ fn transferred() -> Check {
         host.set_shell(Some("/bin/sh".into()));
         until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
         ensure(host.can_transfer_tab(), "this server can move a tab to another session")?;
+        host.set_in_front(true);
         host.new_session(Some("live-from"));
         let from = until("the first session", 20, || host.snapshot().session)?;
         let (tab, block) = until("its tab", 20, || {
@@ -795,6 +800,10 @@ fn transferred() -> Check {
         host.open(to.clone(), Some(tab.clone()));
         until("the moved tab's program", 20, || screen(&host.snapshot()).contains("live-moved-42").then_some(()))?;
         pass("a tab moves to the end of another session with its program still running");
+        let sizes = || host.snapshot().panes.iter().map(|p| (p.block.clone(), p.size)).collect::<Vec<_>>();
+        until("the moved pane sized by this window", 20, || sizes().iter().any(|(b, s)| *b == block && *s == Size::Here).then_some(()))
+            .inspect_err(|_| println!("      panes: {:?}", sizes()))?;
+        pass("this window still sizes the moved pane");
         host.select(from.clone());
         until("the first session with no tabs", 20, || {
             let s = host.snapshot();
