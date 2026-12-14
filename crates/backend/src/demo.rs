@@ -357,7 +357,7 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
         program: program(app),
     };
     let tab = |id: &str, runs: &[&str]| Tab { id: id.into(), label: id.into(), programs: runs.iter().map(|r| program(r)).collect() };
-    // Tab in `session` running `runs` in `state` for `minutes` (live so finished tabs count as unseen).
+    // Tab in `session` running `runs` in `state` for `minutes`.
     let activity = |session: &str, window: &str, state, runs: &str, message: Option<&str>, minutes: u64| TabActivity {
         session: session.into(),
         window: window.into(),
@@ -368,9 +368,10 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
         message: message.map(Into::into),
         program: Some(runs.into()),
         live: true,
+        // Keep the demo's idle shell silent (its idle agent sets reporting = true below).
+        reporting: state != S::Idle,
         progress: None,
         since: std::time::Instant::now().checked_sub(Duration::from_secs(60 * minutes)),
-        reported: false,
         icon: program(runs),
     };
     let studio = Snapshot {
@@ -399,6 +400,8 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
                 ..activity("api-refactor", "shell", S::Idle, "lazygit", None, 0)
             },
             activity("billing-migration", "run", S::Working, "codex", Some("Updating the invoice schema"), 17),
+            activity("docs-site", "build", S::Done, "node", Some("Built in 41 s"), 45),
+            TabActivity { reporting: true, ..activity("docs-site", "review", S::Idle, "claude-code", None, 120) },
         ],
         actions: std::sync::Arc::new(vec![crate::ServerAction {
             name: "open_project".into(),

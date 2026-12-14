@@ -13,6 +13,7 @@ use cosmic::{
             renderer::Renderer as _,
             widget::{Tree, tree},
         },
+        clipboard::dnd::{DndEvent, DndSurface, OfferEvent},
         keyboard, mouse,
     },
 };
@@ -664,6 +665,8 @@ pub enum Action {
     /// Copy-mode key event with the pane's visible row count.
     CopyKey(String, copy::Key, Option<u16>),
     OpenLink(String),
+    /// Files dropped on this pane (URI list arrives from the surrounding `dnd_destination`).
+    Drop(String),
 }
 
 /// Copy confirmation highlight animation across copied cell spans.
@@ -773,6 +776,8 @@ pub struct Grid<'a, M> {
     shine: Option<Shine>,
     /// Demo-only pre-hovered link cell for screenshots.
     held_link: Option<(String, (u16, u16))>,
+    /// Fixed drop-zone drag ID while file drops are accepted (`None` while overlays or copy mode are open).
+    drops: Option<u128>,
     on: Box<dyn Fn(Action) -> M + 'a>,
 }
 
@@ -869,7 +874,13 @@ impl<'a, M> Grid<'a, M> {
         metrics: Metrics,
         on: impl Fn(Action) -> M + 'a,
     ) -> Self {
-        Self { panes, identity, tab, cache, metrics, finds: Vec::new(), copy: None, shine: None, held_link: None, on: Box::new(on) }
+        let (finds, drops) = (Vec::new(), None);
+        Self { panes, identity, tab, cache, metrics, finds, copy: None, shine: None, held_link: None, drops, on: Box::new(on) }
+    }
+
+    pub fn drops(mut self, drops: Option<u128>) -> Self {
+        self.drops = drops;
+        self
     }
 
     pub fn held_link(mut self, at: Option<(String, (u16, u16))>) -> Self {
@@ -954,6 +965,26 @@ impl<'a, M> Grid<'a, M> {
     /// Where the header's own text and chips must end.
     fn header_end(&self, rect: Rectangle) -> f32 {
         self.buttons(rect).first().map_or(rect.x + rect.width - 8.0, |(b, _)| b.x - 4.0)
+    }
+
+    /// Highlight the hovered pane during a file drag and return its block ID on drop.
+    /// Matches by drop-zone ID rather than MIME types because smithay-clipboard sends a second Enter
+    /// with empty types and other widgets (such as text inputs) have their own IDs.
+    fn drag(&self, state: &mut State, id: Option<u128>, offer: &OfferEvent<DndSurface>, bounds: Rectangle) -> Option<String> {
+        let ours = self.drops.is_some() && id == self.drops;
+        match offer {
+            OfferEvent::Enter { x, y, .. } | OfferEvent::Motion { x, y } => {
+                let p = Point::new(*x as f32, *y as f32);
+                state.drop = self.at(p, bounds).filter(|_| ours).map(|pane| pane.block.clone());
+                None
+            }
+            OfferEvent::Drop => state.drop.take().filter(|_| ours),
+            OfferEvent::Leave | OfferEvent::LeaveDestination => {
+                state.drop = None;
+                None
+            }
+            _ => None,
+        }
     }
 
     /// Topmost pane first: floating layers come after the tiled one.
@@ -1079,6 +1110,8 @@ struct State {
     link: Option<Hovered>,
     /// Link pressed with Ctrl+click as `(pane, uri)`, opened if released on the same link.
     pressed_link: Option<(String, String)>,
+    /// Pane currently highlighted as the active drop target.
+    drop: Option<String>,
 }
 
 #[derive(Clone)]
@@ -1232,6 +1265,15 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
         }
 
         match event {
+            Event::Dnd(DndEvent::Offer(id, offer)) => {
+                let before = state.drop.clone();
+                if let Some(block) = self.drag(state, *id, offer, bounds) {
+                    shell.publish((self.on)(Action::Drop(block)));
+                }
+                if state.drop != before {
+                    shell.request_redraw();
+                }
+            }
             Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
                 state.modifiers = *m;
                 self.hover_link(state, cursor.position_over(bounds), bounds, now, shell);
@@ -1501,6 +1543,12 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
             let link = state.link.as_ref().filter(|h| h.block == pane.block).map(|h| &h.link);
             // A layer per pane keeps a wider server-sized grid from spilling into neighbours.
             renderer.with_layer(clip, |r| self.draw_pane(r, pane, rect, clip, theme, hover, notice, floating, cursor_on, link));
+            if state.drop.as_ref() == Some(&pane.block) {
+                let c = theme.cosmic();
+                let radius = if self.cache.look.get().compact { [0.0; 4] } else { c.radius_m() };
+                let border = Border { color: c.accent_color().into(), width: 2.0, radius: radius.into() };
+                renderer.fill_quad(renderer::Quad { bounds: rect, border, ..Default::default() }, Background::Color(Color::TRANSPARENT));
+            }
         }
         if let Some(h) = state.link.as_ref().filter(|h| h.tip(now)) {
             self.draw_link_tip(renderer, theme, h, bounds);
@@ -2607,6 +2655,32 @@ mod tests {
         let below = at(1e4, 1e4).cell;
         assert_eq!(below.0, frame.cols() - 1);
         assert!(below.1 < frame.rows() && usize::from(below.1 - first) < visible);
+    }
+
+    #[test]
+    fn a_drag_rings_the_pane_under_it_only_while_the_drop_zone_holds_it() {
+        let panes = rex_backend::demo::Demo::new().panes();
+        let cache = Cache::default();
+        let m = Metrics { size: 14.0, cell: Size::new(8.0, 18.0), scale: 1.0, line: 1.0, icon: 12.0, letter: 0.0, term: TermLook::default(), weights: None };
+        let tab = Tab { keyboard: true, closing: false, closing_panes: Vec::new(), panes: 2, last: false, active: true };
+        let grid = Grid::new(panes, Identity { monogram: "AB".into(), tint: Color::BLACK }, tab, &cache, m, |a| a).drops(Some(7));
+        let bounds = Rectangle { x: 0.0, y: 0.0, width: 1200.0, height: 800.0 };
+        let first = grid.panes.first().map(|p| p.block.clone());
+        let over = OfferEvent::Motion { x: 20.0, y: 40.0 };
+        let mut state = State::default();
+        assert_eq!(grid.drag(&mut state, Some(7), &over, bounds), None);
+        assert_eq!(state.drop, first, "the zone's offer rings the pane under it");
+        assert_eq!(grid.drag(&mut state, Some(7), &OfferEvent::Drop, bounds), first, "and the drop names it");
+        assert_eq!(state.drop, None);
+        grid.drag(&mut state, Some(3), &over, bounds);
+        assert_eq!(state.drop, None, "another target's offer");
+        assert_eq!(grid.drag(&mut state, Some(3), &OfferEvent::Drop, bounds), None);
+        grid.drag(&mut state, Some(7), &over, bounds);
+        grid.drag(&mut state, Some(7), &OfferEvent::LeaveDestination, bounds);
+        assert_eq!((state.drop.clone(), grid.drag(&mut state, Some(7), &OfferEvent::Drop, bounds)), (None, None));
+        let closed = Grid { drops: None, ..grid };
+        closed.drag(&mut state, Some(7), &over, bounds);
+        assert_eq!(state.drop, None, "nothing rings while a popup or copy mode covers the panes");
     }
 
     #[test]

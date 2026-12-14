@@ -135,11 +135,11 @@ pub struct TabActivity {
     pub program: Option<String>,
     /// True if the deciding report arrived live rather than on connect.
     pub live: bool,
+    /// True when a program in the tab actively reports status (so Idle is explicit, not silence).
+    pub reporting: bool,
     pub progress: Option<Progress>,
     /// Earliest timestamp among reports in this state, or `None` if any report lacks an age.
     pub since: Option<Instant>,
-    /// True when `since` reflects the server's last report time rather than state entry.
-    pub reported: bool,
     /// Focused pane's program for the tab icon.
     pub icon: Program,
 }
@@ -525,9 +525,9 @@ fn activity(m: &HostModel) -> Vec<TabActivity> {
                 message: top.and_then(|r| r.msg.as_deref().or(r.title.as_deref())).map(|t| plain(t, 200)),
                 program: program.map(|p| plain(p, 32)),
                 live: top.is_some_and(|r| r.live),
+                reporting: top.is_some(),
                 progress,
                 since: age.and_then(|a| a.observed.checked_sub(a.initial)),
-                reported: age.is_some_and(|a| a.reported),
                 icon: focused.map(|b| Program::of(m, b)).unwrap_or_default(),
             });
         }
@@ -920,6 +920,11 @@ mod tests {
         m.programs.insert("block:2".into(), "htop".into());
         let t = tab(&m);
         assert_eq!((t.state, t.program.as_deref(), t.progress, t.live), (AgentState::Idle, Some("htop"), None, false));
+        assert!(!t.reporting, "a program that says nothing is not an idle report");
+        report(&mut m, "block:2", json!({"state": "idle", "app": "dzo"}));
+        let t = tab(&m);
+        assert_eq!((t.state, t.reporting), (AgentState::Idle, true), "a program that says it is idle");
+        m.activity.clear();
         let mut watched = record(json!({"state": "blocked"}));
         watched.live = true;
         m.activity.entry("block:1".into()).or_default().insert(String::new(), watched);
@@ -932,9 +937,9 @@ mod tests {
         use rex_rune::connection::activity::time::Age;
         use std::time::Duration;
         let now = Instant::now();
-        let aged = |v, minutes: Option<u64>, reported| {
+        let aged = |v, minutes: Option<u64>| {
             let mut r = StatusRecord::parse(&v);
-            r.age = minutes.map(|m| Age { observed: now, initial: Duration::from_secs(60 * m), reported });
+            r.age = minutes.map(|m| Age { observed: now, initial: Duration::from_secs(60 * m), reported: false });
             r
         };
         let mut m = model();
@@ -942,14 +947,14 @@ mod tests {
         let report = |m: &mut HostModel, block: &str, r| {
             m.activity.entry(block.into()).or_default().insert(String::new(), r);
         };
-        report(&mut m, "block:1", aged(json!({"state": "working"}), Some(30), false));
-        report(&mut m, "block:2", aged(json!({"state": "working", "app": "claude-code"}), Some(5), true));
+        report(&mut m, "block:1", aged(json!({"state": "working"}), Some(30)));
+        report(&mut m, "block:2", aged(json!({"state": "working", "app": "claude-code"}), Some(5)));
         let t = Snapshot::new(&m).activity.remove(0);
         let ago = |t: &TabActivity| t.since.map(|s| now.saturating_duration_since(s).as_secs() / 60);
-        assert_eq!((ago(&t), t.reported), (Some(30), false), "the older pane says how long the tab has worked");
-        report(&mut m, "block:1", aged(json!({"state": "working"}), None, false));
+        assert_eq!(ago(&t), Some(30), "the older pane says how long the tab has worked");
+        report(&mut m, "block:1", aged(json!({"state": "working"}), None));
         assert_eq!(ago(&Snapshot::new(&m).activity[0]), None, "one pane of unknown age leaves the tab's unknown");
-        report(&mut m, "block:1", aged(json!({"state": "done"}), None, false));
+        report(&mut m, "block:1", aged(json!({"state": "done"}), None));
         assert_eq!(ago(&Snapshot::new(&m).activity[0]), Some(5), "a pane in another state does not count");
         assert_eq!(Snapshot::new(&m).activity[0].icon.name.as_deref(), Some("claude-code"), "the focused pane's");
 

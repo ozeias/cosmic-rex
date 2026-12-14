@@ -339,9 +339,9 @@ mod tests {
             message: None,
             program: None,
             live,
+            reporting: false,
             progress: None,
             since: None,
-            reported: false,
             icon: Default::default(),
         }
     }

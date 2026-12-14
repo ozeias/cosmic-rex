@@ -14,6 +14,7 @@ mod nav;
 mod notify;
 mod pages;
 mod palette;
+mod pasted;
 mod reorder;
 mod sleep;
 mod sprite;
@@ -21,12 +22,13 @@ mod switcher;
 mod themes;
 mod toolbar;
 mod ui;
+mod uris;
 
 use cosmic::cosmic_config::{ConfigGet as _, ConfigSet as _};
 use cosmic::{
     Application, ApplicationExt as _, Core, Element,
     app::{Settings, Task, context_drawer},
-    iced::{Alignment, Length, Size, Subscription, clipboard, widget::scrollable},
+    iced::{Alignment, Length, Size, Subscription, clipboard, clipboard::dnd::DndAction, widget::scrollable},
     widget::{self, nav_bar},
 };
 use futures_util::StreamExt as _;
@@ -80,6 +82,11 @@ const DRAWER_BESIDE: f32 = 1100.0;
 const PANES_KEY: &str = "pane_look";
 const TERM_KEY: &str = "terminal_look";
 const TABS_KEY: &str = "tab_look";
+const ACTIVITY_KEY: &str = "activity_list";
+const NOT_LIVE: &str = "Files can be uploaded only to a live terminal.";
+/// Fixed drag ID for the pane drop zone so libcosmic does not regenerate it on each view
+/// (above libcosmic's sequential target IDs and below its internal drag IDs past `u64::MAX`).
+const DROP_ZONE: u64 = 0x5245_5844_524f_5053;
 /// Sanity bound for persisted font family names.
 const FAMILY_MAX: usize = 200;
 /// Sanity bound for persisted theme IDs.
@@ -157,6 +164,9 @@ struct Args {
     /// With --demo: open the Activity list
     #[arg(long, requires = "demo")]
     activity: bool,
+    /// With --demo: open the Activity list on its filter menu
+    #[arg(long, requires = "demo")]
+    activity_menu: bool,
     /// With --demo: open the palette on a sample action prompt
     #[arg(long, requires = "demo")]
     question: bool,
@@ -276,6 +286,8 @@ enum Message {
     RenameSession,
     OpenAgent(String, String, String),
     Pasted(String, String, Option<String>),
+    /// Next step in Ctrl+Shift+V clipboard read chain for `(box_id, block_id)`.
+    Paste(String, String, Clip),
     LinkOpened(String, Result<(), String>),
     ToggleInbox,
     ClosePage,
@@ -328,6 +340,10 @@ enum Message {
     FocusActivity,
     ActivityFilter(String),
     ActivityEnter,
+    ActivityMenu,
+    ActivityChoose(activity_list::Choice),
+    /// Dropped `text/uri-list` payload for the pane recorded by `Action::Drop`.
+    Dropped(Vec<u8>),
     TogglePalette,
     FocusPalette,
     PaletteFilter(String),
@@ -398,7 +414,7 @@ enum Message {
     Resumed,
     /// The window's screen pixels per layout pixel, from the compositor.
     Scale(f32),
-    Resized(cosmic::iced::window::Id, f32),
+    Resized(cosmic::iced::window::Id, cosmic::iced::Size),
     DemoTick,
     BenchDone,
     Captured(cosmic::iced::window::Screenshot),
@@ -472,6 +488,8 @@ struct Switcher {
 struct Activity {
     filter: String,
     cursor: Option<(String, String)>,
+    /// True while the filter options menu overlays the list.
+    menu: bool,
 }
 
 #[derive(Default)]
@@ -519,6 +537,7 @@ struct App {
     vim: bool,
     notifications: activity::Settings,
     tracker: activity::Tracker,
+    activity_options: activity_list::Options,
     notifier: (flume::Sender<notify::Command>, flume::Receiver<notify::Command>),
     notified: std::collections::HashSet<notify::Target>,
     tested: Option<Result<(), String>>,
@@ -534,6 +553,8 @@ struct App {
     hovered_tab: Option<String>,
     /// Main window width in layout pixels, used for responsive title bar and drawer layout.
     width: f32,
+    /// Main window height in layout pixels, used to bound Activity popover height.
+    height: f32,
     /// The box and session whose right-click menu opened last.
     menu_session: Option<(String, String)>,
     /// Tabs whose close was confirmed and sent, by box, until the server drops them: their
@@ -545,6 +566,8 @@ struct App {
     menu_pane: Option<String>,
     switcher: Option<Switcher>,
     activity: Option<Activity>,
+    /// Target `(box_id, block_id)` recorded on `Action::Drop` until the dropped URI list arrives.
+    drop_target: Option<(String, String)>,
     palette: Option<Palette>,
     /// Last prompt call_id opened per box so each prompt opens once.
     prompted: std::collections::HashMap<String, String>,
@@ -1046,12 +1069,68 @@ impl App {
         self.now.iter().filter_map(|(id, s)| Some((id.as_str(), self.boxes.config(id)?.label.as_str(), s))).collect()
     }
 
-    fn activity_rows<'a>(&self, boxes: &[(&'a str, &'a str, &'a Snapshot)], filter: &str) -> Vec<activity_list::Row<'a>> {
-        activity_list::rows(boxes, |id, window| self.tracker.unseen(id, window), filter, Instant::now())
+    fn activity_sections<'a>(
+        &self,
+        boxes: &[(&'a str, &'a str, &'a Snapshot)],
+        filter: &str,
+    ) -> Vec<activity_list::Section<'a>> {
+        let unseen = |id: &str, window: &str| self.tracker.unseen(id, window);
+        activity_list::sections(boxes, unseen, &self.activity_options, filter, Instant::now())
     }
 
     fn shortcut(&mut self, shortcut: Shortcut) -> Task<Message> {
         self.shortcut_on(shortcut, None)
+    }
+
+    /// Handle one step of Ctrl+Shift+V in Rex's priority order: copied files, then text, then image.
+    /// File and image uploads only run while nothing covers the panes.
+    fn paste(&mut self, id: String, block: String, clip: Clip) -> Task<Message> {
+        let Some(host) = self.boxes.host(&id) else { return Task::none() };
+        match clip {
+            Clip::Files(Some(list)) => match uris::paths(&list) {
+                Ok(paths) if paths.is_empty() => return read_clip(id, block, Clip::Text(None)),
+                found if self.takes_drops() => self.send_files(&id, &block, found),
+                _ => {}
+            },
+            Clip::Files(None) => return read_clip(id, block, Clip::Text(None)),
+            Clip::Text(Some(text)) if !text.is_empty() => host.paste(&block, text),
+            Clip::Text(_) => return read_clip(id, block, Clip::Image(None)),
+            Clip::Image(Some(offered)) if self.takes_drops() => {
+                let refused = match Arc::unwrap_or_clone(offered).image() {
+                    Ok((name, bytes)) => (!host.upload_bytes(&block, name, bytes)).then(|| {
+                        let why = if host.is_local() { "Pasting an image needs a Rex server." } else { NOT_LIVE };
+                        why.to_owned()
+                    }),
+                    Err(why) => Some(why),
+                };
+                if refused.is_some() {
+                    self.pane_problem = refused;
+                }
+            }
+            Clip::Image(_) => {}
+        }
+        Task::none()
+    }
+
+    /// Whether file drops and file/image pastes are accepted (no dialog, popup, or copy mode active).
+    fn takes_drops(&self) -> bool {
+        self.dialog.is_none()
+            && self.switcher.is_none()
+            && self.palette.is_none()
+            && self.activity.is_none()
+            && self.copy.is_none()
+    }
+
+    fn send_files(&mut self, id: &str, block: &str, paths: Result<Vec<std::path::PathBuf>, String>) {
+        match paths {
+            Ok(paths) if paths.is_empty() => {}
+            Ok(paths) => {
+                if !self.boxes.host(id).is_some_and(|host| host.upload(block, paths)) {
+                    self.pane_problem = Some(NOT_LIVE.to_owned());
+                }
+            }
+            Err(why) => self.pane_problem = Some(why),
+        }
     }
 
     /// On `pane` if given, else on the pane with the keyboard.
@@ -1128,13 +1207,8 @@ impl App {
                 let block = block.to_owned();
                 return self.copy(&block);
             }
-            Shortcut::Paste => {
-                // Bound to the box and pane focused now, not whichever is when the read returns.
-                let (id, block) = (config.id.clone(), block.to_owned());
-                return clipboard::read().map(move |t| {
-                    cosmic::Action::App(Message::Pasted(id.clone(), block.clone(), t))
-                });
-            }
+            // Bound to the box and pane focused now, not whichever is when the read returns.
+            Shortcut::Paste => return read_clip(config.id.clone(), block.to_owned(), Clip::Files(None)),
             Shortcut::Zoom => host.zoom(session, block),
             Shortcut::ClosePane => {
                 // The session's only pane is closed with its tab or the session, never here.
@@ -1707,6 +1781,10 @@ impl Application for App {
         let copy_on_select = settings.as_ref().and_then(|s| s.get::<bool>(COPY_ON_SELECT_KEY).ok()).unwrap_or(true);
         let copy_shine = settings.as_ref().and_then(|s| s.get::<bool>(COPY_SHINE_KEY).ok()).unwrap_or(true);
         let notifications = activity::Settings::load(|key| settings.as_ref()?.get::<bool>(key).ok());
+        let configs = boxes.configs();
+        let known: Vec<&str> = configs.iter().map(|c| c.id.as_str()).collect();
+        let activity_options = settings.as_ref().and_then(|s| s.get::<activity_list::Options>(ACTIVITY_KEY).ok());
+        let activity_options = activity_options.unwrap_or_default().normalize(&known);
         let all_fonts = settings.as_ref().and_then(|s| s.get::<bool>(ALL_FONTS_KEY).ok()).unwrap_or(false);
         let font = settings.as_ref().and_then(|s| s.get::<String>(FONT_KEY).ok()).filter(|f| f.len() <= FAMILY_MAX).unwrap_or_default();
         let saved_size = settings.as_ref().and_then(|s| s.get::<f32>(FONT_SIZE_KEY).ok()).filter(|s| size_allowed(*s));
@@ -1737,6 +1815,7 @@ impl Application for App {
             vim,
             notifications,
             tracker: activity::Tracker::default(),
+            activity_options,
             notifier: flume::unbounded(),
             notified: std::collections::HashSet::new(),
             tested: None,
@@ -1759,12 +1838,14 @@ impl Application for App {
             menu_tab: None,
             hovered_tab: None,
             width: args.size.map_or(1280.0, |s| s.0),
+            height: args.size.map_or(800.0, |s| s.1),
             menu_session: None,
             closing: Vec::new(),
             closing_panes: Vec::new(),
             menu_pane: None,
             switcher: None,
             activity: None,
+            drop_target: None,
             palette: None,
             prompted: std::collections::HashMap::new(),
             finds: find::Finds::default(),
@@ -1817,14 +1898,11 @@ impl Application for App {
         if app.args.palette {
             task = Task::batch([task, app.update(Message::TogglePalette)]);
         }
-        if app.args.demo {
-            // Run tracker once on demo snapshots so pre-finished tabs register as unseen.
-            for (id, now) in &app.now {
-                app.tracker.track(id, now, &[], |_| false);
-            }
-        }
-        if app.args.activity {
+        if app.args.activity || app.args.activity_menu {
             task = Task::batch([task, app.update(Message::ToggleActivity)]);
+        }
+        if app.args.activity_menu {
+            task = Task::batch([task, app.update(Message::ActivityMenu)]);
         }
         if app.args.question
             && let Some(id) = app.current.clone()
@@ -1952,11 +2030,16 @@ impl Application for App {
             .on_close(Message::CloseMenu);
         if let Some(open) = &self.activity {
             let boxes = self.activity_boxes();
-            let rows = self.activity_rows(&boxes, &open.filter);
-            let keys: Vec<_> = rows.iter().map(activity_list::Row::key).collect();
-            let lit = palette::highlight(&keys, open.cursor.as_ref());
-            let coverage = activity_list::coverage(&boxes);
-            eye = eye.popup(ui::activity(ui::ActivityView { rows, filter: &open.filter, lit, coverage }));
+            let sections = self.activity_sections(&boxes, &open.filter);
+            let lit = palette::highlight(&activity_list::keys(&sections), open.cursor.as_ref());
+            let coverage = activity_list::coverage(&boxes, &self.activity_options.hosts);
+            let hosts = open.menu.then(|| {
+                boxes.iter().filter_map(|(id, _, s)| Some((self.boxes.config(id)?, s.connected))).collect()
+            });
+            // Leave room for the title bar, bottom filter input, and popover chrome.
+            let room = (self.height - 160.0).max(160.0);
+            let options = &self.activity_options;
+            eye = eye.popup(ui::activity(ui::ActivityView { sections, filter: &open.filter, lit, coverage, room, options, hosts }));
         }
         vec![
             ui::inbox_button(self.waiting(), inbox_open, grid::keys_for(Shortcut::Agents)),
@@ -2322,7 +2405,7 @@ impl Application for App {
             use cosmic::iced::{Event, event::Status, keyboard};
             match event {
                 Event::Window(cosmic::iced::window::Event::Rescaled(f)) => Some(Message::Scale(f)),
-                Event::Window(cosmic::iced::window::Event::Resized(size)) => Some(Message::Resized(window, size.width)),
+                Event::Window(cosmic::iced::window::Event::Resized(size)) => Some(Message::Resized(window, size)),
                 Event::Window(cosmic::iced::window::Event::Focused) => Some(Message::WindowFocus(window, true)),
                 Event::Window(cosmic::iced::window::Event::Unfocused) => Some(Message::WindowFocus(window, false)),
                 Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) => {
@@ -2470,6 +2553,20 @@ impl Application for App {
                     find.corner = corner;
                 }
             }
+            Message::Grid(Action::Drop(block)) => {
+                // Focus the pane that received the drop before its URI list arrives.
+                if let Some(id) = self.current.clone().filter(|_| self.takes_drops()) {
+                    if let Some(host) = self.boxes.host(&id) {
+                        host.focus(&block);
+                    }
+                    self.drop_target = Some((id, block));
+                }
+            }
+            Message::Dropped(data) => {
+                if let Some((id, block)) = self.drop_target.take().filter(|_| self.takes_drops()) {
+                    self.send_files(&id, &block, uris::paths(&data));
+                }
+            }
             Message::Grid(action) => {
                 let (Some(host), Some((_, now))) = (self.host(), self.here()) else {
                     return Task::none();
@@ -2509,11 +2606,13 @@ impl Application for App {
                     | Action::Pane(..)
                     | Action::FindCorner(..)
                     | Action::CopyKey(..)
-                    | Action::OpenLink(_) => {}
+                    | Action::OpenLink(_)
+                    | Action::Drop(_) => {}
                 }
             }
             // Drop clipboard reads that complete after entering copy mode.
-            Message::Pasted(..) if self.copy.is_some() => {}
+            Message::Pasted(..) | Message::Paste(..) if self.copy.is_some() => {}
+            Message::Paste(id, block, clip) => return self.paste(id, block, clip),
             Message::Pasted(id, block, text) => {
                 if let (Some(host), Some(text)) =
                     (self.boxes.host(&id), text.filter(|t| !t.is_empty()))
@@ -2758,9 +2857,10 @@ impl Application for App {
             }
             Message::ToggleInbox => return self.show_page(pages::Page::Inbox),
             Message::ClosePage => self.core.set_show_context(false),
-            Message::Resized(window, width) => {
+            Message::Resized(window, size) => {
                 if self.core.main_window_is(window) {
-                    self.width = width;
+                    let width = size.width;
+                    (self.width, self.height) = (width, size.height);
                     // Switch the context drawer to an overlay below the width threshold so panes are not squeezed.
                     let overlay = width < DRAWER_BESIDE;
                     if overlay != self.core.window.context_is_overlay {
@@ -3148,6 +3248,13 @@ impl Application for App {
                     return widget::text_input::focus(switcher_filter());
                 }
             }
+            // Close the filter menu first on Escape or outside click without closing the Activity popover.
+            Message::CloseMenu if self.activity.as_ref().is_some_and(|open| open.menu) => {
+                if let Some(open) = &mut self.activity {
+                    open.menu = false;
+                }
+                return widget::text_input::focus(activity_filter());
+            }
             Message::CloseMenu => {
                 self.switcher = None;
                 self.activity = None;
@@ -3184,9 +3291,11 @@ impl Application for App {
                     return snap_to(palette_list(), at, rows);
                 }
                 if let Some(open) = &self.activity {
+                    if open.menu {
+                        return Task::none();
+                    }
                     let boxes = self.activity_boxes();
-                    let keys: Vec<_> =
-                        self.activity_rows(&boxes, &open.filter).iter().map(activity_list::Row::key).collect();
+                    let keys = activity_list::keys(&self.activity_sections(&boxes, &open.filter));
                     let cursor = palette::moved(&keys, open.cursor.as_ref(), step);
                     let at = cursor.as_ref().and_then(|c| keys.iter().position(|k| k == c));
                     if let Some(open) = &mut self.activity {
@@ -3226,20 +3335,39 @@ impl Application for App {
             Message::FocusActivity => return widget::text_input::focus(activity_filter()),
             Message::ActivityFilter(text) => {
                 if let Some(open) = &mut self.activity {
-                    *open = Activity { filter: text, cursor: None };
+                    *open = Activity { filter: text, ..Activity::default() };
                     return scrollable::snap_to(activity_list(), scrollable::RelativeOffset { x: None, y: Some(0.0) });
                 }
             }
             Message::ActivityEnter => {
-                let Some(open) = &self.activity else { return Task::none() };
+                let Some(open) = self.activity.as_ref().filter(|open| !open.menu) else { return Task::none() };
                 let boxes = self.activity_boxes();
-                let rows = self.activity_rows(&boxes, &open.filter);
-                let keys: Vec<_> = rows.iter().map(activity_list::Row::key).collect();
-                let lit = palette::highlight(&keys, open.cursor.as_ref());
-                let row = lit.and_then(|key| rows.iter().find(|r| r.key() == key));
+                let sections = self.activity_sections(&boxes, &open.filter);
+                let lit = palette::highlight(&activity_list::keys(&sections), open.cursor.as_ref());
+                let row = lit.and_then(|key| sections.iter().flat_map(|s| &s.rows).find(|r| r.key() == key));
                 let open = row.map(|r| Message::OpenAgent(r.id.to_owned(), r.session.to_owned(), r.window.to_owned()));
                 if let Some(open) = open {
                     return self.update(open);
+                }
+            }
+            Message::ActivityMenu => {
+                if let Some(open) = &mut self.activity {
+                    open.menu = !open.menu;
+                    open.cursor = None;
+                }
+            }
+            Message::ActivityChoose(choice) => {
+                let closes = choice.closes();
+                let boxes: Vec<(&str, bool)> = self.now.iter().map(|(id, s)| (id.as_str(), s.connected)).collect();
+                let mut options = self.activity_options.clone();
+                options.choose(choice, &boxes);
+                if options != self.activity_options {
+                    self.activity_options = options;
+                    self.save("activity list", |s| s.set(ACTIVITY_KEY, &self.activity_options));
+                }
+                if let Some(open) = &mut self.activity {
+                    open.cursor = None;
+                    open.menu &= !closes;
                 }
             }
             Message::TogglePalette => {
@@ -3798,7 +3926,14 @@ impl App {
             .copy(copy)
             .shine(shine)
             .held_link(self.args.url.then(|| (rex_backend::demo::URLS.to_owned(), rex_backend::demo::URL_AT)));
-        let grid = widget::context_menu(grid, Some(menu)).on_surface_action(Message::Surface);
+        let zone = self.takes_drops().then_some(u128::from(DROP_ZONE));
+        let grid = widget::context_menu(grid.drops(zone), Some(menu)).on_surface_action(Message::Surface);
+        // Request Copy rather than Move so file managers never delete originals after a drop.
+        let grid = widget::dnd_destination(grid, vec![uris::URI_LIST.into()])
+            .drag_id(DROP_ZONE)
+            .action(DndAction::Copy)
+            .preferred_action(DndAction::Copy)
+            .on_finish(|_, data, _, _, _| Message::Dropped(data));
         // Card margin around Comfortable panes (Compact panes run edge to edge).
         // Keep the same top card margin when the toolbar has no dedicated row.
         let top = if self.tabs.toolbar == look::ToolbarBehavior::Always { 0 } else { 12 };
@@ -3889,6 +4024,33 @@ fn find_key(event: cosmic::iced::Event, status: cosmic::iced::event::Status) -> 
             .filter(|s| !matches!(s, Shortcut::Copy | Shortcut::Paste))
             .map(Message::Key),
         _ => None,
+    }
+}
+
+/// Clipboard probe step and result for Ctrl+Shift+V (files, then text, then image).
+#[derive(Clone)]
+enum Clip {
+    Files(Option<Vec<u8>>),
+    Text(Option<String>),
+    Image(Option<Arc<pasted::Offered>>),
+}
+
+impl std::fmt::Debug for Clip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Files(_) => "Clip::Files",
+            Self::Text(_) => "Clip::Text",
+            Self::Image(_) => "Clip::Image",
+        })
+    }
+}
+
+fn read_clip(id: String, block: String, clip: Clip) -> Task<Message> {
+    let done = move |clip| cosmic::Action::App(Message::Paste(id.clone(), block.clone(), clip));
+    match clip {
+        Clip::Files(_) => clipboard::read_data::<uris::Copied>().map(move |c| done(Clip::Files(c.map(|c| c.0)))),
+        Clip::Text(_) => clipboard::read().map(move |t| done(Clip::Text(t))),
+        Clip::Image(_) => clipboard::read_data::<pasted::Offered>().map(move |i| done(Clip::Image(i.map(Arc::new)))),
     }
 }
 

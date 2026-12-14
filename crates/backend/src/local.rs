@@ -475,6 +475,16 @@ impl Local {
             self.send(Op::Paste(block.to_owned(), text));
         }
     }
+    /// Local shells have no Rex server to store pasted images.
+    pub(crate) fn upload_bytes(&self, _: &str, _: &str, _: Vec<u8>) -> bool {
+        false
+    }
+    /// Paste shell-quoted local paths into a live pane.
+    pub(crate) fn upload(&self, block: &str, paths: Vec<PathBuf>) -> bool {
+        let Some(text) = shell_words(&paths).filter(|_| self.live(block)) else { return false };
+        self.send(Op::Paste(block.to_owned(), text));
+        true
+    }
     pub(crate) fn mouse(&self, block: &str, report: Mouse, cell: (u16, u16), mods: &str) {
         let (action, button) = match report {
             Mouse::Press(b) => (mouse::Action::Press, b),
@@ -1302,10 +1312,31 @@ fn key_event(k: &Key) -> Option<key::Event> {
     Some(event)
 }
 
+/// Format paths as space-separated shell words (bare if safe, otherwise single-quoted).
+/// Returns `None` if empty or if any path is non-UTF-8 or contains control characters.
+pub(crate) fn shell_words(paths: &[PathBuf]) -> Option<String> {
+    let word = |path: &PathBuf| {
+        let path = path.to_str().filter(|p| !p.is_empty() && !p.chars().any(char::is_control))?;
+        let bare = path.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+,:@%=".contains(c));
+        Some(if bare { path.to_owned() } else { format!("'{}'", path.replace('\'', r"'\''")) })
+    };
+    let words = paths.iter().map(word).collect::<Option<Vec<_>>>()?;
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::CopyOp;
+
+    #[test]
+    fn dropped_paths_are_typed_as_shell_words() {
+        let words = |paths: &[&str]| shell_words(&paths.iter().map(PathBuf::from).collect::<Vec<_>>());
+        assert_eq!(words(&["/tmp/a.png", "/tmp/b c.txt"]).as_deref(), Some("/tmp/a.png '/tmp/b c.txt'"));
+        assert_eq!(words(&["/tmp/it's $HOME"]).as_deref(), Some(r"'/tmp/it'\''s $HOME'"));
+        assert_eq!(words(&["/tmp/a\nrm -rf ~"]), None, "a newline would run a command");
+        assert_eq!(words(&[]), None);
+    }
 
     fn press(name: &str, mods: &str, text: &str) -> Key {
         Key {

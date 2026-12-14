@@ -347,6 +347,12 @@ impl Host {
         /// Empties a live pane's screen and scrollback, keeping the current line. The program
         /// keeps running.
         fn clear(&self, block: &str);
+        /// Upload dropped or pasted files to a live pane (remote Rex servers upload and paste stored paths,
+        /// while this computer's own Rex server and local shells paste shell-quoted paths directly).
+        /// Returns `false` if the pane is not live or paths cannot be typed.
+        fn upload(&self, block: &str, paths: Vec<std::path::PathBuf>) -> bool;
+        /// Upload a pasted image to a live Rex pane (returns `false` for local shells or non-live panes).
+        fn upload_bytes(&self, block: &str, name: &str, bytes: Vec<u8>) -> bool;
         /// Draw this box's terminals, or only keep its sessions and statuses current.
         fn set_visible(&self, visible: bool);
         /// Default local cursor shape when a program doesn't set its own.
@@ -464,6 +470,8 @@ struct Remote {
     serial: u64,
     /// Where an `ssh://` box points, to tell what its setup problems allow.
     target: Option<Box<rex_rune::ssh::Target>>,
+    /// True for this computer's local Rex server, where dropped files already live on disk.
+    here: bool,
     core: HostConnection,
     input: Input,
     /// Live panes as of the last snapshot.
@@ -515,10 +523,12 @@ impl Remote {
         let declaration = keymap::Declaration { generation: 0, request, overrides: Default::default() };
         let _ = core.commands.send(HostCommand::Keymap(Box::new(declaration)));
         let target = rex_rune::ssh::Target::parse(&endpoint).ok().flatten().map(Box::new);
+        let here = endpoint == crate::local_endpoint();
         let input = Input::spawn(endpoint, core.model.clone());
         Self {
             serial: next_serial(),
             target,
+            here,
             core,
             input,
             terminals: Mutex::default(),
@@ -785,10 +795,16 @@ impl Remote {
         }
     }
     pub fn paste(&self, block: &str, text: String) {
+        self.paste_text(block, text);
+    }
+    /// Paste `text` into a live pane, returning `false` if the pane is not live.
+    fn paste_text(&self, block: &str, text: String) -> bool {
         let event = json!({"event": {"type": "paste", "payload": {"text": text}}});
-        if self.type_into(block, "block.event", event, true) {
+        let typed = self.type_into(block, "block.event", event, true);
+        if typed {
             self.predict(block, Predictor::reset);
         }
+        typed
     }
     /// Report the pointer to a program that tracks the mouse. Only a press takes the pane's
     /// size, as typing does.
@@ -823,17 +839,39 @@ impl Remote {
     /// Clears a live pane's screen and scrollback for every device, keeping the current line.
     /// The program keeps running. Not input: it takes no size. Dropped if the pane is not live.
     pub fn clear(&self, block: &str) {
-        let live = {
-            let m = self.core.model.lock().expect("host model");
-            m.connected
-                && m.terminals.get(block).is_some_and(|c| {
-                    let t = c.model.lock().expect("terminal model");
-                    t.connected && t.control_connected
-                })
-        };
-        if live && self.input.state.live() {
+        if self.live(block).is_some() && self.input.state.live() {
             self.terminal(block, Command::Clear);
         }
+    }
+    /// Upload files to a live pane's machine so the server pastes their stored paths once all arrive.
+    /// On this computer's own Rex server, paste shell-quoted paths directly (including folders) unless
+    /// a path cannot be typed safely, in which case upload it. Returns `false` if the pane is not live.
+    pub fn upload(&self, block: &str, paths: Vec<std::path::PathBuf>) -> bool {
+        if self.here
+            && let Some(text) = crate::local::shell_words(&paths)
+        {
+            return self.paste_text(block, text);
+        }
+        self.upload_files(block, paths.into_iter().map(rex_rune::upload::File::path).collect())
+    }
+    /// Upload an in-memory image file to a live pane.
+    pub fn upload_bytes(&self, block: &str, name: &str, bytes: Vec<u8>) -> bool {
+        self.upload_files(block, vec![rex_rune::upload::File::bytes(name, bytes)])
+    }
+    fn upload_files(&self, block: &str, files: Vec<rex_rune::upload::File>) -> bool {
+        let Some(session) = self.live(block) else { return false };
+        self.send(HostCommand::Upload { session, block: block.to_owned(), files });
+        true
+    }
+    /// Active session ID if `block` is live on this connected host.
+    fn live(&self, block: &str) -> Option<String> {
+        let m = self.core.model.lock().expect("host model");
+        let live = m.connected
+            && m.terminals.get(block).is_some_and(|c| {
+                let t = c.model.lock().expect("terminal model");
+                t.connected && t.control_connected
+            });
+        m.selected.clone().filter(|_| live)
     }
     fn predict(&self, block: &str, act: impl FnOnce(&mut Predictor)) {
         act(self.predictors.lock().expect("predictors").entry(block.to_owned()).or_default());
@@ -1130,6 +1168,7 @@ mod tests {
         let host = Remote {
             serial: next_serial(),
             target: None,
+            here: false,
             core,
             input,
             terminals: Mutex::default(),
@@ -1533,6 +1572,40 @@ mod tests {
         assert!(sent.try_recv().is_err(), "motion asks for nothing");
         host.mouse("block:1", Mouse::Press(Button::Left), (4, 3), "");
         assert_eq!(takes(&sent), [["block:1"]], "a press takes it");
+    }
+
+    #[test]
+    fn files_go_to_a_live_pane_of_the_session_on_screen() {
+        let (host, sent, _typed) = intercepted(None, false);
+        assert!(!host.upload("block:1", vec!["/tmp/a.png".into()]), "not live");
+        assert!(sent.try_recv().is_err());
+        let (host, sent, _typed) = intercepted(None, true);
+        assert!(host.upload("block:1", vec!["/tmp/a.png".into(), "/tmp/b c.txt".into()]));
+        let HostCommand::Upload { session, block, files } = sent.try_recv().unwrap() else { panic!("an upload") };
+        let names: Vec<_> = files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!((session.as_str(), block.as_str(), names), ("session:a", "block:1", vec!["a.png", "b c.txt"]));
+        assert!(sent.try_recv().is_err(), "it takes no size");
+        assert!(host.upload_bytes("block:1", "clipboard.png", b"\x89PNG".to_vec()));
+        let HostCommand::Upload { files, .. } = sent.try_recv().unwrap() else { panic!("an upload") };
+        assert_eq!((files.len(), files[0].name.as_str(), files[0].size().unwrap()), (1, "clipboard.png", 4));
+    }
+
+    #[test]
+    fn this_computers_server_types_dropped_paths_instead_of_uploading_copies() {
+        let (mut host, sent, mut typed) = intercepted(Some("client:me"), true);
+        host.here = true;
+        assert!(host.upload("block:1", vec!["/tmp/a.png".into(), "/tmp/My Shot.png".into(), "/tmp/dir".into()]));
+        let pasted = std::iter::from_fn(|| typed.try_recv().ok()).find(|o| o.method == "block.event");
+        let text = pasted.map(|o| o.payload["event"]["payload"]["text"].clone());
+        assert_eq!(text, Some(json!("/tmp/a.png '/tmp/My Shot.png' /tmp/dir")), "folders too, quoted as a shell reads them");
+        assert!(!std::iter::from_fn(|| sent.try_recv().ok()).any(|c| matches!(c, HostCommand::Upload { .. })), "no copy");
+        let (mut host, sent, _typed) = intercepted(Some("client:me"), true);
+        host.here = true;
+        assert!(host.upload("block:1", vec!["/tmp/line\nbreak".into()]));
+        assert!(matches!(sent.try_recv().unwrap(), HostCommand::Upload { .. }), "a name it cannot type still uploads");
+        let (mut host, _sent, _typed) = intercepted(None, false);
+        host.here = true;
+        assert!(!host.upload("block:1", vec!["/tmp/a.png".into()]), "not live");
     }
 
     #[test]

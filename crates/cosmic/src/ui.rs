@@ -179,6 +179,13 @@ pub fn switcher_button<'a>(config: &'a BoxConfig, shown: Option<Shown<'a>>, open
 const INBOX: &str = "M3.5 13.5 6.3 6.6A1.5 1.5 0 0 1 7.7 5.5h8.6a1.5 1.5 0 0 1 1.4 1.1l2.8 6.9V18a1.5 1.5 0 0 1-1.5 1.5h-14A1.5 1.5 0 0 1 3.5 18zM3.5 13.5H8l1.5 2.5h5l1.5-2.5h4.5";
 const EYE: &str = "M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0z";
 const COMMAND: &str = "M9 9V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V9z";
+/// Stroke-drawn icons for the Activity filter button and menu.
+const FILTER: &str = "M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 0 1 19 0zM7.5 9h9M9 12h6M10.5 15h3";
+const LAYERS: &str = "M12 4 3 8.5l9 4.5 9-4.5zM3 12.5l9 4.5 9-4.5M3 16.5l9 4.5 9-4.5";
+const WAVE: &str = "M2.5 15.5c2-4.5 4-6 6-3s3.5 4.5 6 1 4-5.5 7-3";
+const SLEEP: &str = "M3.5 12h6l-6 7.5h6M12 6h4.5L12 11.5h4.5M18 3h3l-3 3.5h3";
+const SESSIONS: &str = "M5 10.5h14v9H5zM7 7.5h10M9 4.5h6";
+const FLAG: &str = "M5.5 21V4.5h12l-2.5 4 2.5 4h-12";
 
 fn line_icon(path: &str) -> widget::icon::Handle {
     let svg = format!(
@@ -192,6 +199,12 @@ fn line_icon(path: &str) -> widget::icon::Handle {
 static INBOX_ICON: std::sync::LazyLock<widget::icon::Handle> = std::sync::LazyLock::new(|| line_icon(INBOX));
 static EYE_ICON: std::sync::LazyLock<widget::icon::Handle> = std::sync::LazyLock::new(|| line_icon(EYE));
 static COMMAND_ICON: std::sync::LazyLock<widget::icon::Handle> = std::sync::LazyLock::new(|| line_icon(COMMAND));
+static FILTER_ICON: std::sync::LazyLock<widget::icon::Handle> = std::sync::LazyLock::new(|| line_icon(FILTER));
+static LAYERS_ICON: std::sync::LazyLock<widget::icon::Handle> = std::sync::LazyLock::new(|| line_icon(LAYERS));
+static WAVE_ICON: std::sync::LazyLock<widget::icon::Handle> = std::sync::LazyLock::new(|| line_icon(WAVE));
+static SLEEP_ICON: std::sync::LazyLock<widget::icon::Handle> = std::sync::LazyLock::new(|| line_icon(SLEEP));
+static SESSIONS_ICON: std::sync::LazyLock<widget::icon::Handle> = std::sync::LazyLock::new(|| line_icon(SESSIONS));
+static FLAG_ICON: std::sync::LazyLock<widget::icon::Handle> = std::sync::LazyLock::new(|| line_icon(FLAG));
 
 pub fn inbox_button<'a>(waiting: usize, open: bool, keys: Option<String>) -> Element<'a, Message> {
     let tip = match waiting {
@@ -362,80 +375,154 @@ pub fn switcher<'a>(
 
 /// Data for the Activity list popover.
 pub struct ActivityView<'a> {
-    pub rows: Vec<crate::activity_list::Row<'a>>,
+    pub sections: Vec<crate::activity_list::Section<'a>>,
     pub filter: &'a str,
     /// Currently highlighted `(box_id, window_id)` row.
     pub lit: Option<(String, String)>,
     pub coverage: Option<String>,
+    /// Maximum list height before scrolling.
+    pub room: f32,
+    pub options: &'a crate::activity_list::Options,
+    /// All boxes paired with connection status when the filter menu is open.
+    pub hosts: Option<Vec<(&'a BoxConfig, bool)>>,
 }
 
 pub fn activity(view: ActivityView<'_>) -> Element<'_, Message> {
-    use crate::activity_list::Group;
-    let mut list = widget::column::with_capacity(view.rows.len() * 2 + 1).spacing(2);
-    let mut heading = None;
-    for row in view.rows {
-        if heading != Some(row.group) {
-            heading = Some(row.group);
-            let color = tone(row.group.tone(), &theme::active());
-            let title = widget::text::caption_heading(row.group.title()).class(theme::Text::Color(color));
-            list = list.push(widget::container(title).padding([8, 8, 2, 8]));
-        }
-        let working = row.group == Group::Working;
-        // Working rows show "•••" at top right with elapsed time beneath.
-        let (corner, under) = if working { (Some("•••".to_owned()), row.age) } else { (row.age, None) };
-        let top = widget::row::with_capacity(2)
-            .spacing(8)
-            .push(one_line(widget::text::body(row.title)).width(Length::Fill))
-            .push_maybe(corner.map(faint));
-        let bottom = widget::row::with_capacity(2)
-            .spacing(8)
-            .push(one_line(faint(row.place)).width(Length::Fill))
-            .push_maybe(under.map(faint));
-        let mut text = widget::column::with_capacity(3).spacing(2).push(top).push(bottom);
-        // Frame program messages separately from app chrome (Done rows omit the chip).
-        let said = row.message.or((row.group == Group::NeedsYou).then_some(row.word));
-        if let Some(said) = said.filter(|_| row.group != Group::Done) {
-            let chip = widget::container(one_line(widget::text::caption(said))).padding([2, 6]).class(
-                theme::Container::custom(|t: &Theme| {
-                    let c = t.cosmic();
-                    widget::container::Style {
-                        background: Some(Background::Color(Color { a: 0.08, ..Color::from(c.on_bg_color()) })),
-                        border: Border { radius: c.radius_xs().into(), ..Default::default() },
-                        ..Default::default()
-                    }
-                }),
-            );
-            text = text.push(widget::container(chip).padding([2, 0, 0, 0]));
-        }
-        let line = widget::row::with_capacity(2)
-            .spacing(10)
-            .push(crate::icons::of(row.program).tile(22.0))
-            .push(text.width(Length::Fill));
-        let lit = view.lit.as_ref().is_some_and(|(id, window)| row.id == id && row.window == window);
-        let open = Message::OpenAgent(row.id.to_owned(), row.session.to_owned(), row.window.to_owned());
-        list = list.push(widget::button::custom(line.padding([6, 8])).width(Length::Fill).class(row_class(lit)).on_press(open));
-    }
-    if heading.is_none() {
-        let empty = if view.filter.trim().is_empty() { "Nothing needs you." } else { "No matching activity." };
-        list = list.push(widget::container(muted(empty)).padding([12, 8]));
-    }
-    let filter = widget::search_input("Filter", view.filter)
+    let menu = view.hosts.is_some();
+    let top = match view.hosts {
+        Some(hosts) => activity_menu(view.options, hosts),
+        None => activity_list(view.sections, view.lit, view.filter, view.options),
+    };
+    // Layer the filter menu button over a blank leading icon since libcosmic only handles clicks on trailing icons.
+    let field = widget::text_input("Filter", view.filter)
         .id(crate::activity_filter())
+        .style(theme::TextInput::Search)
+        .padding([0, 4])
+        .leading_icon(widget::space::horizontal().width(32).height(32).into())
         .on_input(Message::ActivityFilter)
         .on_submit(|_| Message::ActivityEnter);
-    // Cap list height so the filter input at the bottom always stays visible.
-    let list = widget::scrollable(list).id(crate::activity_list()).height(Length::Shrink);
+    let button = widget::button::custom(widget::icon(FILTER_ICON.clone()).size(16))
+        .padding(8)
+        .class(bar_class(menu))
+        .on_press(Message::ActivityMenu);
+    let button = widget::tooltip(button, widget::text::body("Filter options"), widget::tooltip::Position::Top);
+    let layer = widget::container(button).padding([0, 4]).height(Length::Fill).align_y(Alignment::Center);
+    let field = cosmic::iced::widget::Stack::with_children(vec![field.into(), layer.into()]);
     let body = widget::column::with_capacity(3)
         .spacing(8)
-        .push(widget::container(list).max_height(470.0))
-        .push_maybe(view.coverage.map(|c| widget::container(muted(c)).padding([0, 8])))
-        .push(filter);
+        .push(widget::container(top).max_height(view.room))
+        .push_maybe(view.coverage.filter(|_| !menu).map(|c| widget::container(muted(c)).padding([0, 8])))
+        .push(field);
     // Capture clicks on empty space inside the dropdown so the popover stays open.
     widget::mouse_area(
-        widget::container(body).padding(8).width(Length::Fixed(360.0)).class(theme::Container::Dropdown),
+        widget::container(body).padding(8).width(Length::Fixed(340.0)).class(theme::Container::Dropdown),
     )
     .on_press(Message::FocusActivity)
     .into()
+}
+
+fn activity_list<'a>(
+    sections: Vec<crate::activity_list::Section<'a>>,
+    lit: Option<(String, String)>,
+    filter: &str,
+    options: &crate::activity_list::Options,
+) -> Element<'a, Message> {
+    use crate::activity_list::{Group, Grouping};
+    let by_session = options.grouping == Grouping::Session;
+    let mut list = widget::column::with_capacity(sections.iter().map(|s| s.rows.len() + 1).sum::<usize>() + 1).spacing(2);
+    let empty = sections.is_empty();
+    for section in sections {
+        let color = tone(section.tone, &theme::active());
+        let title = widget::text::caption_heading(section.title).class(theme::Text::Color(color));
+        list = list.push(widget::container(title).padding([8, 8, 2, 8]));
+        for row in section.rows {
+            // Match macOS layout: elapsed time beside the session line, with "•••" above it for Working rows.
+            let top = widget::row::with_capacity(2)
+                .spacing(8)
+                .push(one_line(widget::text::body(row.title)).width(Length::Fill))
+                .push_maybe((row.group == Group::Working).then(|| faint("•••")));
+            // Under session grouping the section heading shows the place, so show the state word here instead.
+            let detail = if by_session {
+                let color = tone(row.group.tone(), &theme::active());
+                one_line(widget::text::caption(row.word).class(theme::Text::Color(color)))
+            } else {
+                one_line(faint(row.place))
+            };
+            let bottom =
+                widget::row::with_capacity(2).spacing(8).push(detail.width(Length::Fill)).push_maybe(row.age.map(faint));
+            let mut text = widget::column::with_capacity(3).spacing(2).push(top).push(bottom);
+            // Frame program messages separately from app chrome (Done and Idle rows omit the chip).
+            let said = row.message.or((row.group == Group::NeedsYou).then_some(row.word));
+            if let Some(said) = said.filter(|_| row.group < Group::Done) {
+                let chip = widget::container(one_line(widget::text::caption(said))).padding([2, 6]).class(
+                    theme::Container::custom(|t: &Theme| {
+                        let c = t.cosmic();
+                        widget::container::Style {
+                            background: Some(Background::Color(Color { a: 0.08, ..Color::from(c.on_bg_color()) })),
+                            border: Border { radius: c.radius_xs().into(), ..Default::default() },
+                            ..Default::default()
+                        }
+                    }),
+                );
+                text = text.push(widget::container(chip).padding([2, 0, 0, 0]));
+            }
+            let line = widget::row::with_capacity(2)
+                .spacing(10)
+                .push(crate::icons::of(row.program).tile(22.0))
+                .push(text.width(Length::Fill));
+            let lit = lit.as_ref().is_some_and(|(id, window)| row.id == id && row.window == window);
+            let open = Message::OpenAgent(row.id.to_owned(), row.session.to_owned(), row.window.to_owned());
+            list = list.push(widget::button::custom(line.padding([6, 8])).width(Length::Fill).class(row_class(lit)).on_press(open));
+        }
+    }
+    if empty {
+        let empty = if filter.trim().is_empty() { "Nothing needs you." } else { "No matching activity." };
+        list = list.push(widget::container(muted(empty)).padding([12, 8]));
+    }
+    // Cap list height so the filter input at the bottom always stays visible.
+    widget::scrollable(list).id(crate::activity_list()).height(Length::Shrink).into()
+}
+
+/// Activity filter menu overlaid on the popover: host filter, idle toggle, and grouping.
+fn activity_menu<'a>(options: &crate::activity_list::Options, hosts: Vec<(&'a BoxConfig, bool)>) -> Element<'a, Message> {
+    use crate::activity_list::{Choice, Grouping, Hosts};
+    let item = |icon: &widget::icon::Handle, label: &'static str, ticked: bool, choice: Choice| {
+        let line = widget::row::with_capacity(3)
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .push(widget::icon(icon.clone()).size(16))
+            .push(one_line(widget::text::body(label)).width(Length::Fill))
+            .push(widget::text::body(if ticked { "✓" } else { "" }));
+        widget::button::custom(line.padding([6, 8]))
+            .width(Length::Fill)
+            .class(row_class(false))
+            .on_press(Message::ActivityChoose(choice))
+    };
+    let divider = || widget::container(widget::divider::horizontal::default()).padding([4, 8]);
+    let mut menu = widget::column::with_capacity(hosts.len() + 9)
+        .spacing(2)
+        .push(item(&LAYERS_ICON, "All Hosts", options.hosts == Hosts::All, Choice::AllHosts))
+        .push(item(&WAVE_ICON, "Online Hosts", options.hosts == Hosts::Online, Choice::OnlineHosts))
+        .push(divider());
+    for (config, connected) in hosts {
+        let pick = move || Message::ActivityChoose(Choice::Host(config.id.clone()));
+        let ticked = options.hosts.covers(&config.id, connected);
+        let line = widget::row::with_capacity(4)
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .push(monogram(config))
+            .push(one_line(widget::text::body(config.label.as_str())).width(Length::Fill))
+            .push_maybe((!connected).then(|| faint("Offline")))
+            .push(widget::checkbox(ticked).on_toggle(move |_| pick()));
+        menu = menu.push(widget::button::custom(line.padding([4, 8])).width(Length::Fill).class(row_class(false)).on_press(pick()));
+    }
+    menu = menu
+        .push(divider())
+        .push(item(&SLEEP_ICON, "Show Idle Processes", options.idle, Choice::Idle))
+        .push(divider())
+        .push(item(&SESSIONS_ICON, "Group by Session", options.grouping == Grouping::Session, Choice::Grouping(Grouping::Session)))
+        .push(item(&FLAG_ICON, "Group by Priority", options.grouping == Grouping::Priority, Choice::Grouping(Grouping::Priority)));
+    widget::scrollable(menu).height(Length::Shrink).into()
 }
 
 pub struct PaletteView<'a> {
