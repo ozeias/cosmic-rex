@@ -53,8 +53,10 @@ pub fn local_endpoint() -> String {
     rex_rune::transport::local_endpoint()
 }
 
-/// Wait for host workers to close their connections, so servers drop this client at once.
+/// Signal every host worker to close its connection and wait for shutdown so servers drop this
+/// client immediately and any stalled SSH gateway forward is terminated.
 pub fn shutdown(timeout: std::time::Duration) -> bool {
+    rex_rune::connection::shut_down_hosts();
     rex_rune::connection::wait_for_hosts(timeout) & input::finished(timeout)
 }
 

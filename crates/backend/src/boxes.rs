@@ -240,12 +240,12 @@ pub struct Boxes {
 #[derive(Clone, Copy)]
 struct Prefs {
     cursor: crate::CursorShape,
-    undo: Option<u32>,
+    undo: u32,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Self { cursor: crate::CursorShape::Block, undo: Some(rex_rune::connection::DEFAULT_UNDO_CLOSE_SECS) }
+        Self { cursor: crate::CursorShape::Block, undo: rex_rune::connection::DEFAULT_UNDO_CLOSE_SECS }
     }
 }
 
@@ -425,8 +425,8 @@ impl Boxes {
             host.set_cursor_style(shape);
         }
     }
-    /// Set how long servers hold closed items for Undo close (`None` closes immediately).
-    pub fn set_undo_close(&mut self, secs: Option<u32>) {
+    /// Set how long servers hold closed items for Undo close, in seconds (0 disables undo).
+    pub fn set_undo_close(&mut self, secs: u32) {
         self.prefs.undo = secs;
         for host in self.boxes.iter().filter_map(|(_, h)| h.as_ref()) {
             host.set_undo_close(secs);

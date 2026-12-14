@@ -9,7 +9,8 @@ use crate::{
 use rex_rune::{
     connection::{
         ActionWindow, Command, Connection, DEFAULT_TAB_LABEL, DEFAULT_UNDO_CLOSE_SECS, HostCommand, HostConnection,
-        HostModel, HumanClose, NewSession, OwnMode, UNDO_CLOSE_MIN_API_REVISION,
+        HostModel, HumanClose, LayoutDrop, NewSession, OwnMode, TRANSFER_WINDOW_MIN_API_REVISION,
+        UNDO_CLOSE_MIN_API_REVISION,
         keymap,
         perform::Outcome,
         prompt::PromptAnswer,
@@ -289,9 +290,9 @@ impl Host {
             *h.folder.lock().expect("folder") = folder;
         }
     }
-    /// Set how long the server holds closed items for Undo close (`None` closes immediately,
-    /// servers before API 33 always hold for 1 minute).
-    pub fn set_undo_close(&self, secs: Option<u32>) {
+    /// Set how long the server holds closed items for Undo close, in seconds (0 disables undo,
+    /// while servers before API 33 always hold enabled closes for 1 minute).
+    pub fn set_undo_close(&self, secs: u32) {
         if let Kind::Rex(h) = &self.0 {
             *h.undo_for.lock().expect("undo") = secs;
         }
@@ -309,7 +310,23 @@ impl Host {
         let m = h.core.model.lock().expect("host model");
         m.connected && m.protocol.api_revision_at_least(UNDO_CLOSE_MIN_API_REVISION)
     }
-    /// Destroy an empty session whose last program exited ([`Snapshot::ended`]), with nothing left to undo.
+    /// Whether this connected Rex host supports moving a tab to another session (API 22+).
+    pub fn can_transfer_tab(&self) -> bool {
+        let Kind::Rex(h) = &self.0 else { return false };
+        let m = h.core.model.lock().expect("host model");
+        m.connected && m.protocol.api_revision_at_least(TRANSFER_WINDOW_MIN_API_REVISION)
+    }
+    /// Move a tab (with its running programs) to the end of another session on this host.
+    /// The source session stays open with no tabs if this was its last tab.
+    pub fn transfer_tab(&self, session: &str, window: &str, to: &str) {
+        if let Kind::Rex(h) = &self.0 {
+            let epoch = h.core.model.lock().expect("host model").connection_epoch;
+            let request = rexrs::api::session::TransferWindow::new(session, window, to);
+            h.send(HostCommand::LayoutDrop { epoch, operation: LayoutDrop::TransferWindow(request) });
+        }
+    }
+    /// Destroy a session left empty, with nothing to undo: its last program exited ([`Snapshot::ended`])
+    /// or its last tab moved to another session.
     pub fn end_empty_session(&self, session: &str) {
         if let Kind::Rex(h) = &self.0 {
             h.send(HostCommand::Request { method: HumanClose::Session.method().into(), payload: json!({"session_id": session}) });
@@ -485,8 +502,8 @@ struct Remote {
     shell: Mutex<Option<String>>,
     /// Default working directory for new sessions, or the server's default if `None`.
     folder: Mutex<Option<String>>,
-    /// Undo close hold duration in seconds (`None` closes immediately).
-    undo_for: Mutex<Option<u32>>,
+    /// Undo close hold duration in seconds (0 disables undo).
+    undo_for: Mutex<u32>,
     /// Theme colors declared to the server, attached to sessions created directly here.
     theme: Mutex<Option<rexrs::api::terminal::SetTheme>>,
     /// Currently selected session ID and the block IDs it last contained.
@@ -538,7 +555,7 @@ impl Remote {
             cursor: Mutex::default(),
             shell: Mutex::default(),
             folder: Mutex::default(),
-            undo_for: Mutex::new(Some(DEFAULT_UNDO_CLOSE_SECS)),
+            undo_for: Mutex::new(DEFAULT_UNDO_CLOSE_SECS),
             theme: Mutex::new(theme),
             shown: Mutex::default(),
             predictors: Mutex::default(),
@@ -1016,12 +1033,10 @@ impl Remote {
     pub fn close_pane(&self, session: &str, block: &str) {
         self.close(HumanClose::Pane, json!({"session_id": session, "block_id": block}));
     }
-    /// Send a user-initiated close, held for Undo close when enabled or immediate when off.
+    /// Send a user-initiated close with the configured Undo close hold duration (0 disables undo).
     fn close(&self, kind: HumanClose, payload: Value) {
-        match *self.undo_for.lock().expect("undo") {
-            Some(secs) => self.send(HostCommand::Close { kind, payload, epoch: None, undo_for_secs: Some(secs) }),
-            None => self.send(HostCommand::Request { method: kind.method().into(), payload }),
-        }
+        let secs = *self.undo_for.lock().expect("undo");
+        self.send(HostCommand::Close { kind, payload, epoch: None, undo_for_secs: Some(secs) });
     }
     /// Names a tab for every device; an empty name gives it its default title back.
     pub fn rename_tab(&self, session: &str, window: &str, label: &str) {
@@ -1178,7 +1193,7 @@ mod tests {
             cursor: Mutex::default(),
             shell: Mutex::default(),
             folder: Mutex::default(),
-            undo_for: Mutex::new(Some(DEFAULT_UNDO_CLOSE_SECS)),
+            undo_for: Mutex::new(DEFAULT_UNDO_CLOSE_SECS),
             theme: Mutex::default(),
             shown: Mutex::default(),
             predictors: Mutex::default(),
@@ -1449,13 +1464,13 @@ mod tests {
         let host = Host(Kind::Rex(Box::new(remote)));
         host.close_tab("session:a", "window:1");
         assert!(matches!(sent.try_recv(), Ok(HostCommand::Close { undo_for_secs: Some(60), .. })), "a minute until set");
-        host.set_undo_close(Some(300));
+        host.set_undo_close(300);
         host.close_pane("session:a", "block:1");
         assert!(matches!(sent.try_recv(), Ok(HostCommand::Close { kind: HumanClose::Pane, undo_for_secs: Some(300), .. })));
-        host.set_undo_close(None);
+        host.set_undo_close(0);
         host.close_session("session:a");
-        let Ok(HostCommand::Request { method, payload }) = sent.try_recv() else { panic!("closed for good") };
-        assert_eq!((method.as_str(), payload), ("session.destroy", json!({"session_id": "session:a"})), "no undo flag");
+        let closed = sent.try_recv();
+        assert!(matches!(closed, Ok(HostCommand::Close { kind: HumanClose::Session, undo_for_secs: Some(0), .. })), "for good");
         host.undo_close();
         assert!(matches!(sent.try_recv(), Ok(HostCommand::UndoClose { epoch: 7 })), "only on the connection asked on");
         assert!(!host.can_undo_close(), "the core refuses it until the server says its API revision");
@@ -1465,6 +1480,28 @@ mod tests {
         assert!(host.can_undo_close());
         host.end_empty_session("session:b");
         assert!(matches!(sent.try_recv(), Ok(HostCommand::Request { method, .. }) if method == "session.destroy"));
+    }
+
+    #[test]
+    fn a_tab_moves_to_another_session_only_where_the_server_can_and_on_this_connection() {
+        let (remote, sent, _typed) = intercepted(None, true);
+        remote.core.model.lock().unwrap().connection_epoch = 4;
+        let host = Host(Kind::Rex(Box::new(remote)));
+        assert!(!host.can_transfer_tab(), "the core refuses it until the server says its API revision");
+        if let Kind::Rex(h) = &host.0 {
+            h.core.model.lock().unwrap().protocol.api_revision = Some(TRANSFER_WINDOW_MIN_API_REVISION);
+        }
+        assert!(host.can_transfer_tab());
+        host.transfer_tab("session:a", "window:2", "session:b");
+        let Ok(HostCommand::LayoutDrop { epoch: 4, operation: LayoutDrop::TransferWindow(request) }) = sent.try_recv() else {
+            panic!("a transfer on this connection");
+        };
+        assert_eq!(
+            (request.session_id.as_str(), request.window_id.as_str(), request.to_session_id.as_str()),
+            ("session:a", "window:2", "session:b")
+        );
+        assert_eq!(request.before_window_id, None, "to the end");
+        assert!(!Host::connect(crate::boxes::LOCAL.into(), None).can_transfer_tab(), "shells here stay where they are");
     }
 
     fn pointer(x: u16, y: u16) -> Pointer {

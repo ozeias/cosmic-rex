@@ -291,8 +291,13 @@ pub fn interface<'a>(toolbar: Toolbar, vim: bool, p: PaneLook, tabs: TabLook) ->
     let closing = settings::section()
         .title("Closing tabs")
         .add(
+            settings::item::builder("Ask before closing")
+                .description("Confirm before closing a pane, tab, or session. When off, closes happen immediately and can be restored with Undo close.")
+                .toggler(tabs.confirm_close, move |confirm_close| Message::TabLook(TabLook { confirm_close, ..tabs })),
+        )
+        .add(
             settings::item::builder("Closing last tab")
-                .description("Keep session leaves the session open with no tabs. Applies when closing the last tab or when its last program exits.")
+                .description("Close session ends the session with its last tab and opens the next one. Keep session leaves it open with no tabs. Applies when closing the last tab or when its last program exits.")
                 .control(choice(&LastTab::LABELS, &LastTab::ALL, tabs.last_tab, move |last_tab| {
                     Message::TabLook(TabLook { last_tab, ..tabs })
                 })),

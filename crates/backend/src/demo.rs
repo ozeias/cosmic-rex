@@ -59,7 +59,7 @@ impl Default for Demo {
 const STYLES: &str = "\x1b[1mbold\x1b[0m \x1b[3mitalic\x1b[0m \x1b[4munderline\x1b[0m \
     \x1b[9mstrike\x1b[0m \x1b[7minverse\x1b[0m \x1b[2mfaint\x1b[0m\r\n\
     \x1b[38;2;255;120;0mtrue colour\x1b[0m \x1b[44;97m background \x1b[0m\r\n\
-    |日本語|wide|\r\n|abcdef|ascii|\r\n\
+    |日本語|wide|\r\n|abcdef|ascii|\r\n|✅🚀✨|emoji|\r\n\
     ┌──────┬──────┐\r\n│ box  │ draw │\r\n└──────┴──────┘\r\n\
     => != -> :: |> fi fl\r\n$ ";
 
@@ -153,6 +153,7 @@ const LIVE_MINE: Look =
 fn source(block: &'static str, rect: [f64; 4], text: &str, look: Look) -> Source {
     let mut terminal =
         Terminal::new(Options { cols: 80, rows: 24, max_scrollback: 1 << 20 }).expect("terminal");
+    rex_rune::terminal::read_steady_requests(&mut terminal).expect("steady requests");
     terminal.vt_write(text.as_bytes());
     let mut renderer = Renderer::new().expect("renderer");
     let frame = Frame(Arc::new(renderer.frame(&terminal).expect("frame")));

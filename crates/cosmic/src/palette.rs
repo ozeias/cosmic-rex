@@ -11,6 +11,8 @@ pub enum Command {
     NewTab,
     RenameTab,
     CloseTab,
+    /// Move the active tab to the next (`true`) or previous (`false`) session.
+    MoveTabToSession(bool),
     SplitRight,
     SplitDown,
     Zoom,
@@ -48,6 +50,10 @@ pub struct Context {
     pub undo: bool,
     /// Toolbar has no fixed row, so Reveal toolbar can float it.
     pub reveal: bool,
+    /// A previous session on this box can accept the active tab.
+    pub earlier: bool,
+    /// A next session on this box can accept the active tab.
+    pub later: bool,
 }
 
 pub struct Entry {
@@ -75,7 +81,7 @@ pub fn entries(cx: Context, actions: &[ServerAction]) -> Vec<Entry> {
     if cx.session {
         all.extend([
             entry(C::RenameSession, "Rename session…", None),
-            entry(C::CloseSession, "Close session…", None),
+            entry(C::CloseSession, "Close session", None),
             // Also available when a session is kept open with no tabs.
             entry(C::NewTab, "New tab", Some(Shortcut::NewTab)),
         ]);
@@ -86,15 +92,23 @@ pub fn entries(cx: Context, actions: &[ServerAction]) -> Vec<Entry> {
     if cx.session && cx.pane {
         all.extend([
             entry(C::RenameTab, "Rename tab…", None),
-            entry(C::CloseTab, "Close tab…", None),
+            entry(C::CloseTab, "Close tab", None),
             entry(C::Key(Shortcut::Tab(true)), "Next tab", Some(Shortcut::Tab(true))),
             entry(C::Key(Shortcut::Tab(false)), "Previous tab", Some(Shortcut::Tab(false))),
             entry(C::Key(Shortcut::MoveTab(false)), "Move tab left", Some(Shortcut::MoveTab(false))),
             entry(C::Key(Shortcut::MoveTab(true)), "Move tab right", Some(Shortcut::MoveTab(true))),
+        ]);
+        if cx.earlier {
+            all.push(entry(C::MoveTabToSession(false), "Move tab to previous session", None));
+        }
+        if cx.later {
+            all.push(entry(C::MoveTabToSession(true), "Move tab to next session", None));
+        }
+        all.extend([
             entry(C::SplitRight, "Split pane right", Some(Shortcut::SplitRight)),
             entry(C::SplitDown, "Split pane down", Some(Shortcut::SplitDown)),
             entry(C::Zoom, "Zoom or restore pane", Some(Shortcut::Zoom)),
-            entry(C::ClosePane, "Close pane…", Some(Shortcut::ClosePane)),
+            entry(C::ClosePane, "Close pane", Some(Shortcut::ClosePane)),
             entry(C::Copy, "Copy", Some(Shortcut::Copy)),
             entry(C::Paste, "Paste", Some(Shortcut::Paste)),
             entry(C::SelectAll, "Select all", None),
@@ -231,7 +245,7 @@ mod tests {
         assert!(!labels(&bare).contains(&"New tab") && !labels(&bare).contains(&"Change session…"), "no box on screen");
         assert!(labels(&bare).contains(&"Notifications…") && labels(&bare).contains(&"Toolbar layout: Left (sidebar)"));
         let session = entries(Context { shown: true, session: true, pane: false, toolbar: Toolbar::Above, ..Context::default() }, &[]);
-        assert!(labels(&session).contains(&"Close session…") && !labels(&session).contains(&"Close tab…"), "no pane");
+        assert!(labels(&session).contains(&"Close session") && !labels(&session).contains(&"Close tab"), "no pane");
         assert!(labels(&session).contains(&"New tab"), "a session kept with no tabs gets one");
         assert!(!labels(&session).contains(&"Undo close") && !labels(&session).contains(&"Reveal toolbar"));
         let full = entries(Context { shown: true, session: true, pane: true, toolbar: Toolbar::Left, ..Context::default() }, &[]);
@@ -240,8 +254,12 @@ mod tests {
         assert_eq!(keys("Split pane right").as_deref(), Some("Ctrl+Shift+D"));
         assert_eq!(keys("Larger text").as_deref(), Some("Ctrl+="));
         assert_eq!(keys("Rename tab…"), None);
-        let more = entries(Context { shown: true, session: true, pane: true, toolbar: Toolbar::Left, undo: true, reveal: true }, &[]);
+        assert!(!labels(&full).iter().any(|l| l.starts_with("Move tab to")), "no session beside it can take the tab");
+        let cx = Context { shown: true, session: true, pane: true, toolbar: Toolbar::Left, undo: true, reveal: true, earlier: true, later: false };
+        let more = entries(cx, &[]);
         let more_keys = |label: &str| more.iter().find(|r| r.label == label).map(|r| r.hint.clone());
+        assert_eq!(more_keys("Move tab to previous session"), Some(None), "unbound, as in Rex");
+        assert_eq!(more_keys("Move tab to next session"), None, "the last session");
         assert_eq!(more_keys("Undo close"), Some(None), "no key: Ctrl+Shift+T is New tab");
         assert_eq!(more_keys("Reveal toolbar"), Some(Some("Ctrl+Alt+Shift+T".to_owned())));
         assert!(full.iter().enumerate().all(|(i, r)| full[..i].iter().all(|o| o.command != r.command)), "each once");
@@ -251,10 +269,10 @@ mod tests {
     fn typing_narrows_by_words_and_puts_the_best_start_first() {
         let all = || entries(Context { shown: true, session: true, pane: true, toolbar: Toolbar::Above, ..Context::default() }, &[]);
         assert_eq!(labels(&matching(all(), "split down")), ["Split pane down"]);
-        assert_eq!(labels(&matching(all(), "  TAB ")[..3]), ["New tab", "Rename tab…", "Close tab…"], "any case, trimmed");
+        assert_eq!(labels(&matching(all(), "  TAB ")[..3]), ["New tab", "Rename tab…", "Close tab"], "any case, trimmed");
         assert_eq!(labels(&matching(all(), "copy mode")), ["Copy mode"]);
         let close = matching(all(), "close");
-        assert_eq!(labels(&close), ["Close session…", "Close tab…", "Close pane…"], "starts first, in order");
+        assert_eq!(labels(&close), ["Close session", "Close tab", "Close pane"], "starts first, in order");
         let text = matching(all(), "text");
         assert_eq!(labels(&text)[..3], ["Larger text", "Smaller text", "Default text size"], "a word that starts with it");
         assert!(matching(all(), "zzz").is_empty());

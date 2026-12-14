@@ -122,6 +122,10 @@ impl Frame {
     pub fn alt_screen(&self) -> bool {
         self.0.alt_screen
     }
+    /// True when the program requested a non-blinking cursor (DECSCUSR 2, 4, or 6, or mode 12 off).
+    pub fn cursor_steady(&self) -> bool {
+        self.0.cursor_steady
+    }
     pub fn cursor_shape(&self) -> CursorShape {
         match self.0.cursor_shape {
             core::CursorShape::Block => CursorShape::Block,

@@ -676,6 +676,8 @@ pub fn find_bar<'a>(bar: FindBar) -> Element<'a, Message> {
 pub(crate) enum TabCommand {
     New,
     Rename,
+    /// Move to the next (`true`) or previous (`false`) session.
+    MoveToSession(bool),
     Close,
 }
 
@@ -736,12 +738,19 @@ fn progress<'a>(bar: Option<(Option<u8>, Tone)>) -> Element<'a, Message> {
     }
 }
 
-/// The tab strip, as in Rex: one tray across the title bar, the open tab a raised pill, the others
-/// plain, with a hairline between two that are both closed. Each tab has its own right-click menu
-/// and closes with a middle click or its ×, all asking first; none reaches the window menu behind.
-/// The × shows on the open tab and the one under the pointer; `new_tab` follows the last tab.
-/// Tabs narrow proportionally to fit `room` down to [`NARROWEST_TAB`], then scroll horizontally.
-pub fn tabs<'a>(tabs: Vec<TabItem<'a>>, hovered: Option<&str>, new_tab: Option<Message>, room: f32) -> Element<'a, Message> {
+/// The tab strip, matching Rex: one tray across the title bar, the open tab a raised pill, the
+/// others plain with a hairline between inactive tabs. Each tab has its own right-click menu and
+/// closes via middle click or its × without reaching the window menu behind. The × shows on the
+/// open tab and the hovered tab, and `new_tab` follows the last tab. `moves` indicates whether the
+/// previous and next sessions can accept a tab. Tabs narrow proportionally to fit `room` down to
+/// [`NARROWEST_TAB`], then scroll horizontally.
+pub fn tabs<'a>(
+    tabs: Vec<TabItem<'a>>,
+    hovered: Option<&str>,
+    new_tab: Option<Message>,
+    moves: (bool, bool),
+    room: f32,
+) -> Element<'a, Message> {
     use widget::menu;
     let natural = |tab: &TabItem| {
         let behind = (crate::icons::stack_width(tab.icons.len(), TAB_TILE) - TAB_TILE).max(0.0);
@@ -759,7 +768,7 @@ pub fn tabs<'a>(tabs: Vec<TabItem<'a>>, hovered: Option<&str>, new_tab: Option<M
         let close: Element<'a, Message> = if tab.active || hovered == Some(tab.id) {
             widget::button::icon(widget::icon::from_name("window-close-symbolic").size(12))
                 .padding(2)
-                .tooltip("Close tab…")
+                .tooltip("Close tab")
                 .on_press(Message::AskCloseTab(tab.id.to_owned()))
                 .into()
         } else {
@@ -783,13 +792,19 @@ pub fn tabs<'a>(tabs: Vec<TabItem<'a>>, hovered: Option<&str>, new_tab: Option<M
             .width(Length::Fixed((natural(tab) * squeeze).max(NARROWEST_TAB).floor()))
             .class(tab_class(tab.active))
             .on_press(Message::Tab(tab.id.to_owned()));
+        let step = |can: bool, label, command| {
+            if can { menu::Item::Button(label, None, command) } else { menu::Item::ButtonDisabled(label, None, command) }
+        };
         let items = menu::items(
             &std::collections::HashMap::new(),
             vec![
                 menu::Item::Button("New tab", None, TabCommand::New),
                 menu::Item::Button("Rename…", None, TabCommand::Rename),
                 menu::Item::Divider,
-                menu::Item::Button("Close tab…", None, TabCommand::Close),
+                step(moves.0, "Move to previous session", TabCommand::MoveToSession(false)),
+                step(moves.1, "Move to next session", TabCommand::MoveToSession(true)),
+                menu::Item::Divider,
+                menu::Item::Button("Close tab", None, TabCommand::Close),
             ],
         );
         let watched = widget::mouse_area(button)
@@ -929,7 +944,7 @@ fn session_menu(index: usize, count: usize, open: bool) -> Vec<widget::menu::Tre
                 step(index > 0, "Move up", SessionCommand::MoveUp),
                 step(index + 1 < count, "Move down", SessionCommand::MoveDown),
                 Item::Divider,
-                Item::Button("Close session…", None, SessionCommand::Close),
+                Item::Button("Close session", None, SessionCommand::Close),
             ])
             .collect(),
     )
@@ -1316,8 +1331,8 @@ pub fn pane_menu(p: PaneMenu) -> Vec<widget::menu::Tree<Message>> {
             Item::Button("Split down", None, PaneCommand::SplitDown),
             when(can_zoom, if zoomed { "Restore" } else { "Zoom" }, PaneCommand::Zoom),
             Item::Divider,
-            when(can_close, "Close pane…", PaneCommand::ClosePane),
-            Item::Button("Close tab…", None, PaneCommand::CloseTab),
+            when(can_close, "Close pane", PaneCommand::ClosePane),
+            Item::Button("Close tab", None, PaneCommand::CloseTab),
         ],
     )
 }

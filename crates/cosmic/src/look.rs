@@ -202,11 +202,12 @@ impl BoldItalic {
 
 pub const LINE_HEIGHT: (i16, i16, i16) = (-20, 100, 5);
 
-/// Behavior when closing a session's last tab (or when its last program exits).
+/// Behavior when closing a session's last tab (or when its last program exits). Unlike the core,
+/// this client defaults to closing the session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LastTab {
-    CloseSession,
     #[default]
+    CloseSession,
     KeepSession,
 }
 
@@ -229,13 +230,13 @@ impl UndoClose {
     pub const ALL: [Self; 4] = [Self::Off, Self::OneMinute, Self::FiveMinutes, Self::TenMinutes];
     pub const LABELS: [&'static str; 4] = ["Off", "1 minute", "5 minutes", "10 minutes"];
 
-    /// Hold duration in seconds, or `None` when closes are immediate.
-    pub fn secs(self) -> Option<u32> {
+    /// Hold duration in seconds (0 when closes are final).
+    pub fn secs(self) -> u32 {
         match self {
-            Self::Off => None,
-            Self::OneMinute => Some(60),
-            Self::FiveMinutes => Some(300),
-            Self::TenMinutes => Some(600),
+            Self::Off => 0,
+            Self::OneMinute => 60,
+            Self::FiveMinutes => 300,
+            Self::TenMinutes => 600,
         }
     }
 }
@@ -286,6 +287,9 @@ impl IconColor {
 pub struct TabLook {
     pub last_tab: LastTab,
     pub undo_close: UndoClose,
+    /// Confirm before closing a pane, tab, or session. When off, closes happen immediately and can
+    /// be restored with Undo close.
+    pub confirm_close: bool,
     pub toolbar: ToolbarBehavior,
     /// Maximum distinct program icons per tab (focused pane first).
     pub icons: u8,
@@ -306,6 +310,7 @@ impl Default for TabLook {
         Self {
             last_tab: LastTab::default(),
             undo_close: UndoClose::default(),
+            confirm_close: false,
             toolbar: ToolbarBehavior::default(),
             // Match Rex on macOS default.
             icons: 3,
@@ -464,12 +469,20 @@ mod tests {
     }
 
     #[test]
-    fn tabs_keep_their_session_and_closes_stay_undoable_for_a_minute_until_set() {
+    fn the_last_tab_closes_its_session_without_asking_and_closes_stay_undoable_for_a_minute_until_set() {
         let tabs = TabLook::default();
-        assert_eq!((tabs.last_tab, tabs.undo_close.secs(), tabs.toolbar), (LastTab::KeepSession, Some(60), ToolbarBehavior::Always));
+        assert_eq!((tabs.last_tab, tabs.undo_close.secs(), tabs.toolbar), (LastTab::CloseSession, 60, ToolbarBehavior::Always));
+        assert!(!tabs.confirm_close, "closes happen at once");
         assert_eq!((tabs.icons, tabs.icon_color), (3, IconColor::Always), "tab icons start as on macOS");
-        assert_eq!(UndoClose::Off.secs(), None, "closed for good at once");
-        assert_eq!(UndoClose::TenMinutes.secs(), Some(600), "the longest a server holds a close");
+        assert_eq!(UndoClose::Off.secs(), 0, "closed for good at once");
+        assert_eq!(UndoClose::TenMinutes.secs(), 600, "the longest a server holds a close");
+        use cosmic::cosmic_config::ConfigGet as _;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-config");
+        let config = cosmic::cosmic_config::Config::with_custom_path("tab-look-test", 1, dir.clone()).unwrap();
+        std::fs::create_dir_all(dir.join("cosmic/tab-look-test/v1")).unwrap();
+        std::fs::write(dir.join("cosmic/tab-look-test/v1/tab_look"), "(last_tab: KeepSession)").unwrap();
+        let older = config.get::<TabLook>("tab_look").unwrap();
+        assert_eq!((older.last_tab, older.confirm_close), (LastTab::KeepSession, false), "a saved choice stays");
     }
 
     #[test]

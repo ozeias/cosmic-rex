@@ -839,6 +839,8 @@ fn spawn(
         Terminal::new(Options { cols, rows, max_scrollback: SCROLLBACK_BYTES }).map_err(ghostty)?;
     graphics::install_decoder().map_err(|e| format!("{e:#}"))?;
     graphics::configure(&mut terminal).map_err(|e| format!("{e:#}"))?;
+    // Distinguish an explicit steady-cursor request from no request, matching Rex panes.
+    rex_rune::terminal::read_steady_requests(&mut terminal).map_err(|e| format!("{e:#}"))?;
     let pane = Pane {
         terminal,
         renderer: Renderer::new().map_err(|e| format!("{e:#}"))?,

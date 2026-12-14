@@ -188,36 +188,113 @@ fn is_icon(text: &str) -> bool {
     text.chars().next().is_some_and(|c| matches!(c, '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}'))
 }
 
-/// Compute font size and centering offset to fit a bundled Nerd Font icon inside one cell.
-fn fit_icon(fonts: &mut ct::FontSystem, c: char, m: Metrics) -> Option<(f32, Vector)> {
-    use ct::skrifa::{
-        FontRef, MetadataProvider,
-        instance::{LocationRef, Size},
-    };
-    let font = FontRef::new(SYMBOLS).ok()?;
-    let glyph = font.charmap().map(c)?;
-    let b = font.glyph_metrics(Size::unscaled(), LocationRef::default()).bounds(glyph)?;
-    let em = f32::from(font.metrics(Size::unscaled(), LocationRef::default()).units_per_em);
-    let (w, h) = (b.x_max - b.x_min, b.y_max - b.y_min);
-    if w <= 0.0 || h <= 0.0 || em <= 0.0 {
+/// Glyph bounding box in font units (y-up origin), plus units per em.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GlyphBox {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    em: f32,
+}
+
+/// Shapes `text` alone with `a` scaled so `b` fits inside `limit`, returning the buffer and
+/// offset that centers it in `area`.
+fn fit(fonts: &mut ct::FontSystem, text: &str, a: &ct::Attrs, b: GlyphBox, limit: Size, area: Size) -> Option<(ct::Buffer, Vector)> {
+    if b.width <= 0.0 || b.height <= 0.0 || b.em <= 0.0 {
         return None;
     }
-    let size = (m.cell.width / w).min(m.icon / h) * em;
-    let mut buffer = ct::Buffer::new(fonts, ct::Metrics::new(size, m.cell.height));
+    let size = (limit.width / b.width).min(limit.height / b.height) * b.em;
+    let mut buffer = ct::Buffer::new(fonts, ct::Metrics::new(size, area.height));
     buffer.set_wrap(ct::Wrap::None);
-    buffer.set_text(&c.to_string(), &attrs().family(ct::Family::Name(SYMBOLS_FAMILY)), ct::Shaping::Advanced, None);
+    buffer.set_text(text, a, ct::Shaping::Advanced, None);
     buffer.shape_until_scroll(fonts, false);
     let run = buffer.layout_runs().next()?;
     let g = run.glyphs.first()?;
-    let k = size / em;
-    let left = g.x + size * g.x_offset + b.x_min * k;
-    let top = run.line_y + g.y - size * g.y_offset - b.y_max * k;
-    Some((size, Vector::new((m.cell.width - w * k) / 2.0 - left, (m.cell.height - h * k) / 2.0 - top)))
+    let k = size / b.em;
+    let left = g.x + size * g.x_offset + b.left * k;
+    let top = run.line_y + g.y - size * g.y_offset - b.top * k;
+    let nudge = Vector::new((area.width - b.width * k) / 2.0 - left, (area.height - b.height * k) / 2.0 - top);
+    Some((buffer, nudge))
 }
 
-/// Makes the bundled fonts available to shaping. Once, before anything is measured.
+/// A bundled Nerd Font icon, fitted inside one cell.
+fn fit_icon(fonts: &mut ct::FontSystem, text: &str, m: Metrics, color: ct::Color) -> Option<(ct::Buffer, Vector)> {
+    use ct::skrifa::{
+        FontRef, MetadataProvider,
+        instance::{LocationRef, Size as Scale},
+    };
+    let font = FontRef::new(SYMBOLS).ok()?;
+    let glyph = font.charmap().map(text.chars().next()?)?;
+    let b = font.glyph_metrics(Scale::unscaled(), LocationRef::default()).bounds(glyph)?;
+    let em = f32::from(font.metrics(Scale::unscaled(), LocationRef::default()).units_per_em);
+    let b = GlyphBox { left: b.x_min, top: b.y_max, width: b.x_max - b.x_min, height: b.y_max - b.y_min, em };
+    let a = attrs().family(ct::Family::Name(SYMBOLS_FAMILY)).color(color);
+    fit(fonts, text, &a, b, Size::new(m.cell.width, m.icon), m.cell)
+}
+
+/// Shapes an emoji using the detected color emoji font, fitted inside `cells` (2 for wide emoji),
+/// matching Ghostty. Returns `None` if no color emoji font is installed so font fallback handles it.
+fn fit_emoji(fonts: &mut ct::FontSystem, text: &str, m: Metrics, color: ct::Color, cells: f32) -> Option<(ct::Buffer, Vector)> {
+    let (family, b) = EMOJI.get()?.as_ref()?;
+    let area = Size::new(m.cell.width * cells, m.cell.height);
+    fit(fonts, text, &attrs().family(ct::Family::Name(family)).color(color), *b, area, area)
+}
+
+/// Cached color emoji font family and glyph box, discovered once by [`load_fonts`].
+static EMOJI: std::sync::OnceLock<Option<(String, GlyphBox)>> = std::sync::OnceLock::new();
+
+/// Whether a cell should render as emoji (matching Ghostty): U+FE0F forces emoji, U+FE0E forces
+/// text, and otherwise the first character's default presentation decides.
+fn is_emoji(text: &str) -> bool {
+    use unicode_properties::{EmojiStatus as S, UnicodeEmoji};
+    let Some(first) = text.chars().next().filter(|c| c.is_emoji_char()) else { return false };
+    let presents = matches!(
+        first.emoji_status(),
+        S::EmojiPresentation
+            | S::EmojiPresentationAndModifierBase
+            | S::EmojiPresentationAndEmojiComponent
+            | S::EmojiPresentationAndModifierAndEmojiComponent
+    );
+    !text.contains('\u{fe0e}') && (presents || text.contains('\u{fe0f}'))
+}
+
+/// Finds an installed color emoji font (preferring Noto Color Emoji) and measures its 😀 glyph box.
+/// Without this, monospace fallbacks like Adwaita Mono draw monochrome emoji first.
+fn emoji_font(db: &ct::fontdb::Database) -> Option<(String, GlyphBox)> {
+    use ct::skrifa::{
+        FontRef, MetadataProvider, Tag,
+        instance::{LocationRef, Size as Scale},
+    };
+    let measure = |data: &[u8], index: u32| {
+        let font = FontRef::from_index(data, index).ok()?;
+        let color = [b"CBDT", b"COLR", b"sbix"].iter().any(|t| font.table_data(Tag::new(t)).is_some());
+        let glyph = font.charmap().map('\u{1f600}').filter(|_| color)?;
+        let m = font.metrics(Scale::unscaled(), LocationRef::default());
+        let width = font.glyph_metrics(Scale::unscaled(), LocationRef::default()).advance_width(glyph)?;
+        Some(GlyphBox { left: 0.0, top: m.ascent, width, height: m.ascent - m.descent, em: f32::from(m.units_per_em) })
+    };
+    let mut found: Vec<(String, GlyphBox)> = db
+        .faces()
+        .filter_map(|f| {
+            let name = f.families.first()?.0.clone();
+            // Skip non-emoji families so startup does not parse every installed font.
+            if !name.to_lowercase().contains("emoji") {
+                return None;
+            }
+            let b = db.with_face_data(f.id, measure).flatten()?;
+            Some((name, b))
+        })
+        .collect();
+    found.sort_by(|a, b| (a.0 != "Noto Color Emoji", &a.0).cmp(&(b.0 != "Noto Color Emoji", &b.0)));
+    found.into_iter().next()
+}
+
+/// Loads bundled fonts and locates the color emoji font. Call once before measuring text.
 pub fn load_fonts() {
-    font_system().write().expect("font system").load_font(std::borrow::Cow::Borrowed(SYMBOLS));
+    let mut fonts = font_system().write().expect("font system");
+    fonts.load_font(std::borrow::Cow::Borrowed(SYMBOLS));
+    EMOJI.get_or_init(|| emoji_font(fonts.raw().db()));
 }
 
 /// Default monospace font family reported by the text engine.
@@ -567,17 +644,23 @@ fn shape(fonts: &mut ct::FontSystem, frame: &Frame, y: usize, m: Metrics, contra
     let pieces = pieces
         .into_iter()
         .map(|(x, spans)| {
-            let icon = match spans.as_slice() {
-                [((fg, _, _, faint, true), text)] => text.chars().next().and_then(|c| fit_icon(fonts, c, m)).map(|fit| (fit, *fg, *faint, text)),
+            // A lone icon or emoji is fitted to its cells rather than drawn at the text's size.
+            let fitted = match spans.as_slice() {
+                [((fg, _, _, faint, icon), text)] => {
+                    let (r, g, b) = bytes(*fg);
+                    let color = ct::Color::rgba(r, g, b, if *faint { 150 } else { 255 });
+                    if *icon {
+                        fit_icon(fonts, text, m, color)
+                    } else if is_emoji(text) {
+                        let wide = frame.row(y).nth(x + 1).is_some_and(|c| c.is_spacer());
+                        fit_emoji(fonts, text, m, color, if wide { 2.0 } else { 1.0 })
+                    } else {
+                        None
+                    }
+                }
                 _ => None,
             };
-            if let Some(((size, nudge), fg, faint, text)) = icon {
-                let mut buffer = ct::Buffer::new(fonts, ct::Metrics::new(size, m.cell.height));
-                buffer.set_wrap(ct::Wrap::None);
-                let (r, g, b) = bytes(fg);
-                let a = attrs().family(ct::Family::Name(SYMBOLS_FAMILY)).color(ct::Color::rgba(r, g, b, if faint { 150 } else { 255 }));
-                buffer.set_text(text, &a, ct::Shaping::Advanced, None);
-                buffer.shape_until_scroll(fonts, false);
+            if let Some((buffer, nudge)) = fitted {
                 return Piece { x, nudge, buffer: Arc::new(buffer) };
             }
             let mut buffer = ct::Buffer::new(fonts, ct::Metrics::new(m.size, m.cell.height));
@@ -928,10 +1011,13 @@ impl<'a, M> Grid<'a, M> {
                 && state.reveal.as_ref().is_some_and(|v| v.block == block && v.shown(now)))
     }
 
-    /// How long a blinking cursor shows and hides, while one is on screen to blink.
+    /// Blink interval when a focused pane has a blinking cursor. Programs that request a steady
+    /// cursor stay steady unless Force style is enabled.
     fn blinking(&self) -> Option<Duration> {
-        let cursor = |p: &PaneView| p.focused && p.live() && p.frame.as_ref().is_some_and(|f| f.cursor().is_some());
-        self.metrics.term.blink.interval().filter(|_| self.tab.active && self.panes.iter().any(cursor))
+        let term = self.metrics.term;
+        let blinks = |f: &Frame| f.cursor().is_some() && (term.cursor_force || !f.cursor_steady());
+        let cursor = |p: &PaneView| p.focused && p.live() && p.frame.as_ref().is_some_and(blinks);
+        term.blink.interval().filter(|_| self.tab.active && self.panes.iter().any(cursor))
     }
 
     fn pane_metrics(&self, pane: &PaneView, rect: Rectangle) -> Metrics {
@@ -2830,17 +2916,14 @@ mod tests {
             assert!(glyph.glyph_id != 0, "{icon:?} has a glyph, not a box");
             // Fitted as Ghostty fits icons: in the middle of one cell, no taller than `m.icon`.
             let c = icon.chars().next().unwrap();
-            let (size, nudge) = fit_icon(fonts, c, m).expect("fits");
+            let (fitted, nudge) = fit_icon(fonts, icon, m, ct::Color::rgb(255, 255, 255)).expect("fits");
             use ct::skrifa::{FontRef, MetadataProvider, instance::{LocationRef, Size}};
             let font = FontRef::new(SYMBOLS).unwrap();
             let bounds = font.glyph_metrics(Size::unscaled(), LocationRef::default()).bounds(font.charmap().map(c).unwrap()).unwrap();
-            let k = size / 2048.0;
+            let k = fitted.metrics().font_size / 2048.0;
             let (w, h) = ((bounds.x_max - bounds.x_min) * k, (bounds.y_max - bounds.y_min) * k);
             assert!(w <= m.cell.width + 0.01 && h <= m.icon + 0.01, "{icon:?}: {w}×{h} in {}×{}", m.cell.width, m.icon);
             assert!((w - m.cell.width).abs() < 0.01 || (h - m.icon).abs() < 0.01, "{icon:?} as large as fits");
-            let mut fitted = ct::Buffer::new(fonts, ct::Metrics::new(size, m.cell.height));
-            fitted.set_text(icon, &icon_attrs, ct::Shaping::Advanced, None);
-            fitted.shape_until_scroll(fonts, false);
             let run = fitted.layout_runs().next().unwrap();
             let g = &run.glyphs[0];
             let left = nudge.x + g.x + bounds.x_min * k;
@@ -2850,7 +2933,34 @@ mod tests {
         use ct::skrifa::{FontRef, MetadataProvider};
         let font = FontRef::new(SYMBOLS).unwrap();
         let missing = ('\u{e000}'..='\u{f8ff}').find(|c| font.charmap().map(*c).is_none()).unwrap();
-        assert!(fit_icon(fonts, missing, m).is_none(), "not in the bundled font: drawn as it comes");
+        assert!(fit_icon(fonts, &missing.to_string(), m, ct::Color::rgb(0, 0, 0)).is_none(), "not in the bundled font: drawn as it comes");
+    }
+
+    #[test]
+    fn emoji_are_drawn_in_color_and_fit_their_two_cells_unless_text_is_asked_for() {
+        for emoji in ["✅", "🚀", "👍🏽", "🇧🇷", "❤\u{fe0f}", "#\u{fe0f}\u{20e3}"] {
+            assert!(is_emoji(emoji), "{emoji:?} shows as an emoji");
+        }
+        for text in ["", "a", "#", "❤", "©", "→", "日", "✅\u{fe0e}", "\u{e0a0}"] {
+            assert!(!is_emoji(text), "{text:?} shows as text");
+        }
+        load_fonts();
+        // Skip when no color emoji font is installed (font fallback handles emoji instead).
+        let Some((family, _)) = EMOJI.get().expect("looked for").as_ref() else { return };
+        let frame = rex_backend::demo::Demo::text("- ✅ done").panes()[0].frame.clone().unwrap();
+        let m = Metrics::measure(14.0, 1.0, TermLook::default());
+        let mut fonts = font_system().write().unwrap();
+        let shaped = shape(fonts.raw(), &frame, 0, m, 1.0, frame.bg(), Ink::default());
+        let piece = shaped.pieces.iter().find(|p| p.buffer.lines.iter().any(|l| l.text() == "✅")).expect("its own piece");
+        assert_eq!(piece.x, 2);
+        let run = piece.buffer.layout_runs().next().unwrap();
+        let g = &run.glyphs[0];
+        let face = fonts.raw().db().face(g.font_id).unwrap();
+        assert!(face.families.iter().any(|(name, _)| name == family), "drawn from {:?}", face.families);
+        let (left, right) = (piece.nudge.x + g.x, piece.nudge.x + g.x + g.w);
+        assert!(left >= -0.01 && right <= 2.0 * m.cell.width + 0.01, "{left}..{right} inside two cells of {}", m.cell.width);
+        assert!((left + right - 2.0 * m.cell.width).abs() < 0.01, "and centered in them");
+        assert!(piece.buffer.metrics().font_size < m.size, "smaller than text, so it fits");
     }
 
     #[test]
@@ -2999,6 +3109,24 @@ mod tests {
         assert_eq!(reveal(early, None, ms(50)), None, "leaving before it showed shows nothing");
         let other = reveal(Some(back), Some("b"), ms(310)).unwrap();
         assert_eq!((other.block.as_str(), other.since), ("b", ms(310)));
+    }
+
+    #[test]
+    fn a_program_that_asks_for_a_steady_cursor_keeps_it_unless_our_style_is_forced() {
+        use crate::look::Blink;
+        let cache = Cache::default();
+        let tab = Tab { keyboard: true, closing: false, closing_panes: Vec::new(), panes: 1, last: true, active: true };
+        let blinks = |text: &str, cursor_force: bool| {
+            let mut panes = rex_backend::demo::Demo::text(text).panes();
+            panes[0].focused = true;
+            let term = TermLook { blink: Blink::Normal, cursor_force, ..TermLook::default() };
+            let m = Metrics { size: 14.0, cell: Size::new(8.0, 18.0), scale: 1.0, line: 1.0, icon: 12.0, letter: 0.0, term, weights: None };
+            Grid::new(panes, Identity { monogram: "AB".into(), tint: Color::BLACK }, tab.clone(), &cache, m, |a| a).blinking().is_some()
+        };
+        assert!(blinks("$ ", false), "no request: our Blink setting");
+        assert!(blinks("\x1b[1 q$ ", false), "asked to blink");
+        assert!(!blinks("\x1b[2 q$ ", false) && !blinks("\x1b[6 q$ ", false), "asked for a steady block or bar");
+        assert!(blinks("\x1b[2 q$ ", true), "Force style puts ours first");
     }
 
     #[test]

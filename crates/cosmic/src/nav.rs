@@ -1,4 +1,5 @@
-//! Tab cycling and tab reordering helpers (matching rex-rune navigation rules).
+//! Tab cycling, tab reordering (matching rex-rune rules), and next-session selection after close.
+use rex_backend::Snapshot;
 
 /// Target for Ctrl+Tab: a specific tab, or an unfocused session whose tabs aren't loaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +35,30 @@ pub fn beside<'a>(tabs: &[&'a str], current: &str, next: bool) -> Option<&'a str
     tabs.get(to).copied()
 }
 
+/// Picks the next session after `gone` closes: the first remaining session after it in `before`,
+/// falling back to the nearest remaining session before it, or any open session.
+pub fn after_close<'a>(before: &[&str], gone: &str, open: &[&'a str]) -> Option<&'a str> {
+    let still = |id: &&str| open.iter().copied().find(|o| o == id);
+    let near = before.iter().position(|s| *s == gone).and_then(|at| {
+        before[at + 1..].iter().find_map(still).or_else(|| before[..at].iter().rev().find_map(still))
+    });
+    near.or(open.first().copied())
+}
+
+/// Returns the session to open when the active session disappears from a connected box,
+/// or `None` if it is still listed or no sessions remain.
+pub fn handover(before: &Snapshot, now: &Snapshot) -> Option<String> {
+    let gone = before.session.as_deref().filter(|_| before.connected && now.connected && now.session.is_none())?;
+    fn ids(s: &Snapshot) -> Vec<&str> {
+        s.sessions.iter().map(|s| s.id.as_str()).collect()
+    }
+    let open = ids(now);
+    if open.contains(&gone) {
+        return None;
+    }
+    after_close(&ids(before), gone, &open).map(str::to_owned)
+}
+
 /// Target tab ID to insert `window` before when moving one slot, or `Some(None)` for the end.
 pub fn moved(order: &[&str], window: &str, right: bool) -> Option<Option<String>> {
     let place = order.iter().position(|w| *w == window)?;
@@ -53,6 +78,34 @@ mod tests {
 
     fn stop(id: &str, session: &str, window: Option<&str>) -> Stop {
         Stop { id: id.into(), session: session.into(), window: window.map(Into::into) }
+    }
+
+    #[test]
+    fn a_closed_session_hands_over_to_the_next_one_else_the_one_before() {
+        let before = ["a", "b", "c", "d"];
+        assert_eq!(after_close(&before, "b", &["a", "c", "d"]), Some("c"));
+        assert_eq!(after_close(&before, "b", &["a", "d"]), Some("d"), "c went too");
+        assert_eq!(after_close(&before, "d", &["a", "b", "c"]), Some("c"), "the last one: the one before");
+        assert_eq!(after_close(&before, "b", &["e"]), Some("e"), "only a new one is left");
+        assert_eq!(after_close(&before, "a", &[]), None, "none left");
+    }
+
+    #[test]
+    fn the_next_session_takes_over_only_when_the_one_on_screen_is_gone() {
+        let (_, boxes) = rex_backend::demo::sample();
+        let mut before = boxes.into_iter().map(|(_, s)| s).find(|s| s.sessions.len() > 2).expect("a box with sessions");
+        let ids: Vec<String> = before.sessions.iter().map(|s| s.id.clone()).collect();
+        (before.connected, before.session) = (true, Some(ids[1].clone()));
+        let mut now = before.clone();
+        now.session = None;
+        assert_eq!(handover(&before, &now), None, "still listed: only left the screen");
+        now.sessions.remove(1);
+        assert_eq!(handover(&before, &now).as_deref(), Some(ids[2].as_str()), "the one after it");
+        now.connected = false;
+        assert_eq!(handover(&before, &now), None, "a box that dropped keeps its place");
+        now.connected = true;
+        now.sessions.clear();
+        assert_eq!(handover(&before, &now), None, "none left: the New session screen");
     }
 
     #[test]

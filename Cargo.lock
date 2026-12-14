@@ -1189,6 +1189,7 @@ dependencies = [
  "libcosmic",
  "rex-backend",
  "serde",
+ "unicode-properties",
  "zbus 6.6.0",
 ]
 

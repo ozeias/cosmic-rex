@@ -1220,6 +1220,9 @@ impl App {
                 if now.tab_panes > 1 || now.tabs.len() > 1 {
                     let label = now.panes.iter().find(|p| p.block == block).map_or_else(String::new, |p| p.title.clone());
                     let (config, session, block) = (config.clone(), session.to_owned(), block.to_owned());
+                    if !self.tabs.confirm_close {
+                        return self.update(Message::ClosePane { id: config.id, session, block });
+                    }
                     self.sheets += 1;
                     let number = self.sheets;
                     self.dialog = Some(Dialog::ClosePane { config, session, block, label, number, armed: false });
@@ -1358,6 +1361,8 @@ impl App {
             toolbar: self.toolbar,
             undo: self.host().is_some_and(rex_backend::Host::can_undo_close),
             reveal: self.tabs.toolbar != look::ToolbarBehavior::Always,
+            earlier: self.session_beside(false).is_some(),
+            later: self.session_beside(true).is_some(),
         };
         let actions = now.map(|now| now.actions.as_slice()).unwrap_or_default();
         palette::matching(palette::entries(cx, actions), filter)
@@ -1496,6 +1501,7 @@ impl App {
                 self.update(Message::TabCommand(ui::TabCommand::Rename))
             }
             C::CloseTab => tab.map_or_else(Task::none, |window| self.update(Message::AskCloseTab(window))),
+            C::MoveTabToSession(later) => tab.map_or_else(Task::none, |window| self.transfer_tab(window, later)),
             C::SplitRight => pane(self, ui::PaneCommand::SplitRight),
             C::SplitDown => pane(self, ui::PaneCommand::SplitDown),
             C::Zoom => pane(self, ui::PaneCommand::Zoom),
@@ -1590,6 +1596,39 @@ impl App {
         }
         self.slide_until = Some(Instant::now() + SLIDE);
         Task::perform(rex_backend::pause(SLIDE), |()| cosmic::Action::App(Message::SlideDone))
+    }
+
+    /// Adjacent session ID (`later` for next, otherwise previous) if the server supports tab transfers.
+    fn session_beside(&self, later: bool) -> Option<String> {
+        let (_, now) = self.here()?;
+        if !self.host()?.can_transfer_tab() {
+            return None;
+        }
+        let ids: Vec<&str> = now.sessions.iter().map(|s| s.id.as_str()).collect();
+        nav::beside(&ids, now.session.as_deref()?, later).map(str::to_owned)
+    }
+
+    /// Move a tab to an adjacent session while keeping the current session on screen, matching Rex.
+    /// When moving a session's only tab, follow it to the destination and close the emptied session
+    /// if Closing last tab is set to Close session.
+    fn transfer_tab(&mut self, window: String, later: bool) -> Task<Message> {
+        let Some(to) = self.session_beside(later) else { return Task::none() };
+        let Some((config, now)) = self.here() else { return Task::none() };
+        let (id, only) = (config.id.clone(), now.tabs.iter().all(|t| t.id == window));
+        let Some(session) = now.session.clone() else { return Task::none() };
+        let Some(host) = self.boxes.host(&id) else { return Task::none() };
+        host.transfer_tab(&session, &window, &to);
+        if !only {
+            return Task::none();
+        }
+        // Switch to the destination before ending the emptied session so it never flashes empty.
+        let open = self.update(Message::OpenSession(id.clone(), to));
+        if self.tabs.last_tab == look::LastTab::CloseSession
+            && let Some(host) = self.boxes.host(&id)
+        {
+            host.end_empty_session(&session);
+        }
+        open
     }
 
     fn read_themes(&self) -> Task<Message> {
@@ -1894,7 +1933,7 @@ impl Application for App {
         if app.args.reveal {
             app.reveal.toggle(tabs.toolbar);
         }
-        if app.args.quiet && !app.args.demo {
+        if app.toolbar == ui::Toolbar::Above || (app.args.quiet && !app.args.demo) {
             app.core.nav_bar_set_toggled(false);
         }
         let mut task = app.refresh();
@@ -1972,6 +2011,13 @@ impl Application for App {
         (self.toolbar == ui::Toolbar::Left).then_some(&self.nav)
     }
 
+    // libcosmic reopens a previously open sidebar when a narrowed window widens, so keep it closed in Above mode.
+    fn on_window_resize(&mut self, _id: cosmic::iced::window::Id, _width: f32, _height: f32) {
+        if self.toolbar == ui::Toolbar::Above && self.core.nav_bar_active() {
+            self.core.nav_bar_set_toggled(false);
+        }
+    }
+
     fn nav_bar(&self) -> Element<'_, cosmic::Action<Message>> {
         ui::sidebar(self.rows(), self.current.as_deref()).map(cosmic::Action::App)
     }
@@ -2032,6 +2078,7 @@ impl Application for App {
                     .collect(),
                 self.hovered_tab.as_deref(),
                 self.can_open_tab().then_some(Message::Grid(Action::Shortcut(Shortcut::NewTab))),
+                (self.session_beside(false).is_some(), self.session_beside(true).is_some()),
                 self.width - self.title_bar_taken(),
             ));
         }
@@ -2494,6 +2541,7 @@ impl Application for App {
                     && self.current.as_ref() == Some(&id)
                     && new.ended
                     && !(before.ended && before.session == new.session);
+                let handover = (self.current.as_ref() == Some(&id)).then(|| nav::handover(before, &new)).flatten();
                 self.now[at].1 = new;
                 if emptied && let (Some(host), Some(session)) = (self.boxes.host(&id), self.now[at].1.session.as_deref()) {
                     host.end_empty_session(session);
@@ -2511,7 +2559,8 @@ impl Application for App {
                     self.cache.retain(|block| panes.iter().any(|p| p.block == block));
                     self.remember();
                     let primary = self.offer_primary();
-                    return Task::batch([self.retitle(), primary, requests]);
+                    let open = handover.map_or_else(Task::none, |session| self.update(Message::OpenSession(id.clone(), session)));
+                    return Task::batch([open, self.retitle(), primary, requests]);
                 }
                 return requests;
             }
@@ -2658,6 +2707,7 @@ impl Application for App {
                 match command {
                     ui::TabCommand::New => return self.shortcut(Shortcut::NewTab),
                     ui::TabCommand::Close => return self.update(Message::AskCloseTab(window)),
+                    ui::TabCommand::MoveToSession(later) => return self.transfer_tab(window, later),
                     ui::TabCommand::Rename => {
                         if let Some((config, now)) = self.here()
                             && let (Some(session), Some(tab)) =
@@ -2677,10 +2727,8 @@ impl Application for App {
             Message::View(ui::ViewCommand::Toolbar(toolbar)) => {
                 self.toolbar = toolbar;
                 self.switcher = None;
-                let slide = match toolbar {
-                    ui::Toolbar::Left => self.slide(|core| core.nav_bar_set_toggled(true)),
-                    ui::Toolbar::Above => Task::none(),
-                };
+                // libcosmic draws the sidebar whenever its nav bar is active, so Above closes it.
+                let slide = self.slide(|core| core.nav_bar_set_toggled(toolbar == ui::Toolbar::Left));
                 self.save("the toolbar layout", |s| s.set(TOOLBAR_KEY, toolbar.key()));
                 return slide;
             }
@@ -2750,6 +2798,9 @@ impl Application for App {
                     return Task::none();
                 };
                 let (config, label) = (config.clone(), tab.label.clone());
+                if !self.tabs.confirm_close {
+                    return self.update(Message::CloseTab { id: config.id, session, window });
+                }
                 self.sheets += 1;
                 let number = self.sheets;
                 self.dialog = Some(Dialog::CloseTab { config, session, window, label, number, armed: false });
@@ -2795,6 +2846,9 @@ impl Application for App {
                     ui::SessionCommand::MoveUp => {}
                     ui::SessionCommand::Rename => {
                         self.dialog = Some(Dialog::RenameSession { config: config.clone(), session, label });
+                    }
+                    ui::SessionCommand::Close if !self.tabs.confirm_close => {
+                        return self.update(Message::CloseSession { id, session });
                     }
                     ui::SessionCommand::Close => {
                         // Only the session on screen has its tabs known here.

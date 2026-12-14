@@ -768,6 +768,51 @@ fn exited() -> Check {
     })
 }
 
+/// Verify a tab moves to another session with its program, leaving its only session with no tabs,
+/// and that closing that session with Undo close off is final and leaves nothing selected.
+fn transferred() -> Check {
+    privately(|private| {
+        let host = Host::connect(private.endpoint(), None);
+        host.set_shell(Some("/bin/sh".into()));
+        until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
+        ensure(host.can_transfer_tab(), "this server can move a tab to another session")?;
+        host.new_session(Some("live-from"));
+        let from = until("the first session", 20, || host.snapshot().session)?;
+        let (tab, block) = until("its tab", 20, || {
+            let s = host.snapshot();
+            let pane = s.panes.first().filter(|p| p.live())?;
+            Some((s.tab?, pane.block.clone()))
+        })?;
+        run(&host, &block, "echo live-moved-$((6*7))");
+        until("the echo", 20, || screen(&host.snapshot()).contains("live-moved-42").then_some(()))?;
+        host.new_session(Some("live-to"));
+        let to = until("the second session", 20, || host.snapshot().session.filter(|s| *s != from))?;
+        host.transfer_tab(&from, &tab, &to);
+        until("the tab in the second session", 20, || {
+            let s = host.snapshot();
+            (s.tabs.len() == 2 && s.tabs.iter().any(|t| t.id == tab)).then_some(())
+        })?;
+        host.open(to.clone(), Some(tab.clone()));
+        until("the moved tab's program", 20, || screen(&host.snapshot()).contains("live-moved-42").then_some(()))?;
+        pass("a tab moves to the end of another session with its program still running");
+        host.select(from.clone());
+        until("the first session with no tabs", 20, || {
+            let s = host.snapshot();
+            (s.session.as_ref() == Some(&from) && s.no_tabs).then_some(())
+        })?;
+        pass("the session it left keeps running with no tabs");
+        host.set_undo_close(0);
+        host.close_session(&from);
+        until("the first session to go", 20, || (!host.snapshot().sessions.iter().any(|s| s.id == from)).then_some(()))?;
+        let s = host.snapshot();
+        ensure(s.connected && s.session.is_none(), "closing the open session leaves none selected")?;
+        host.undo_close();
+        std::thread::sleep(Duration::from_secs(2));
+        ensure(!host.snapshot().sessions.iter().any(|s| s.id == from), "with Undo close off, a close is final")?;
+        Ok(())
+    })
+}
+
 /// Verify that an unnamed tab and its pane display the program's terminal title.
 fn tab_titled(host: &Host, block: &str) -> Check {
     // Sleep so the shell prompt doesn't immediately overwrite the title.
@@ -1129,7 +1174,7 @@ fn main() {
     let cleaned = until("cleanup", 20, || (!ids().contains(&session)).then_some(()))
         .and_then(|()| ensure(others.is_subset(&ids()), "throwaway session removed, every other session still there"));
     if result.is_ok() {
-        result = cleaned.and_then(|()| [asked, themed, followed, paletted, programmed, fronted, shelled, foldered, exited].into_iter().try_for_each(|check| check()));
+        result = cleaned.and_then(|()| [asked, themed, followed, paletted, programmed, fronted, shelled, foldered, exited, transferred].into_iter().try_for_each(|check| check()));
     } else if let Err(e) = cleaned {
         println!("FAIL  {e}");
     }
