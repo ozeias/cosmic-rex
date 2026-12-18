@@ -17,6 +17,7 @@ mod links;
 mod local;
 mod model;
 mod predict;
+mod session_link;
 mod setup;
 mod tailnet;
 mod theme;
@@ -33,6 +34,7 @@ pub use keys::{
     make_key_program, own_key,
 };
 pub use predict::set_local_echo;
+pub use session_link::{SessionLink, looks_like_link};
 pub use setup::{
     HostKey, Problem, Started, install_program, scan_host_key, start_local_server, start_preview, start_server, trust_host_key,
 };

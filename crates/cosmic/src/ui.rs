@@ -678,6 +678,7 @@ pub(crate) enum TabCommand {
     Rename,
     /// Move to the next (`true`) or previous (`false`) session.
     MoveToSession(bool),
+    CopyLink,
     Close,
 }
 
@@ -804,6 +805,8 @@ pub fn tabs<'a>(
                 step(moves.0, "Move to previous session", TabCommand::MoveToSession(false)),
                 step(moves.1, "Move to next session", TabCommand::MoveToSession(true)),
                 menu::Item::Divider,
+                menu::Item::Button("Copy tab link", None, TabCommand::CopyLink),
+                menu::Item::Divider,
                 menu::Item::Button("Close tab", None, TabCommand::Close),
             ],
         );
@@ -845,6 +848,20 @@ pub fn tabs<'a>(
             }
         }))
         .into()
+}
+
+/// Floating toast pill in the top-right corner styled with the theme's popup colors.
+pub fn toast(note: &str) -> Element<'_, Message> {
+    let pill = widget::container(widget::text::body(note)).padding([6, 14]).class(theme::Container::custom(|t: &Theme| {
+        let c = t.cosmic();
+        widget::container::Style {
+            text_color: Some(c.on_bg_component_color().into()),
+            background: Some(Background::Color(c.bg_component_color().into())),
+            border: Border { color: c.bg_component_divider().into(), width: 1.0, radius: c.radius_xl().into() },
+            ..Default::default()
+        }
+    }));
+    widget::container(pill).align_right(Length::Fill).padding([8, 16, 0, 0]).into()
 }
 
 fn divider<'a>() -> Element<'a, Message> {
@@ -918,6 +935,7 @@ pub(crate) enum SessionCommand {
     Rename,
     MoveUp,
     MoveDown,
+    CopyLink,
     Close,
 }
 
@@ -943,6 +961,8 @@ fn session_menu(index: usize, count: usize, open: bool) -> Vec<widget::menu::Tre
                 Item::Divider,
                 step(index > 0, "Move up", SessionCommand::MoveUp),
                 step(index + 1 < count, "Move down", SessionCommand::MoveDown),
+                Item::Divider,
+                Item::Button("Copy session link", None, SessionCommand::CopyLink),
                 Item::Divider,
                 Item::Button("Close session", None, SessionCommand::Close),
             ])

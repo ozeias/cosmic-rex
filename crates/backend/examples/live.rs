@@ -1014,6 +1014,29 @@ fn selecting(host: &Host, block: &str) -> Check {
     Ok(())
 }
 
+/// A tab link copied from this box reads back as its session and tab, and opening it shows that tab.
+fn session_linked(endpoint: &str, host: &Host, session: &str) -> Check {
+    let config = rex_backend::BoxConfig::new("live", endpoint, &[])?;
+    let boxes = rex_backend::Boxes::temporary(vec![config.clone()]);
+    let first = host.snapshot().tab.ok_or("no tab on screen")?;
+    let before = host.snapshot().tabs;
+    host.new_tab(session, None);
+    let new = until("a second tab", 15, || host.snapshot().tabs.into_iter().find(|t| before.iter().all(|b| b.id != t.id)))?;
+    host.open(session.to_owned(), Some(new.id.clone()));
+    until("the second tab on screen", 15, || (host.snapshot().tab.as_ref() == Some(&new.id)).then_some(()))?;
+    let link = config.session_link(session, Some(&first)).ok_or("this session can't be named in a link")?;
+    let read = boxes.read_link(&link)?;
+    ensure(
+        read.box_id == config.id && read.session == session && read.tab.as_ref() == Some(&first),
+        "a copied tab link reads back as this box's session and tab",
+    )?;
+    host.open(read.session, read.tab);
+    until("the linked tab", 15, || (host.snapshot().tab.as_ref() == Some(&first)).then_some(()))?;
+    pass("opening it shows that tab");
+    host.close_tab(session, &new.id);
+    until("the extra tab to close", 15, || (host.snapshot().tabs == before).then_some(()))
+}
+
 /// A second tab in the throwaway session: renamed, then closed, leaving the first one as it was.
 fn tabs(host: &Host, block: &str, session: &str) -> Check {
     host.split(session, block, rex_backend::Split::Right);
@@ -1171,6 +1194,7 @@ fn main() {
         }
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| checks(&mac, &host, &block, &session)))
             .unwrap_or_else(|_| Err("a check panicked".into()))
+            .and_then(|()| session_linked(&endpoint, &host, &session))
             .and_then(|()| created(&mac, &endpoint, &format!("{label}-new")))
     })();
     // Exactly the session this run created, by ID.

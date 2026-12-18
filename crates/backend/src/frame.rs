@@ -62,6 +62,9 @@ impl<'a> CellRef<'a> {
     pub fn faint(self) -> bool {
         self.0.style.faint
     }
+    pub fn inverse(self) -> bool {
+        self.0.style.inverse
+    }
     pub fn strikethrough(self) -> bool {
         self.0.style.strikethrough
     }

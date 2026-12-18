@@ -1804,7 +1804,8 @@ impl<M> Grid<'_, M> {
             || (Color::from(c.primary_container_color()), Color::from(c.on_bg_color())),
             |f| (color(self.cache.ground(f, m.term)), color(f.fg())),
         );
-        let surface = if pane.focused { ground } else { Color { a: look.inactive_surface, ..ground } };
+        let dim = if pane.focused { 1.0 } else { look.inactive_surface };
+        let surface = Color { a: look.background_opacity * dim, ..ground };
         rounded(r, rect, surface, radius);
         let on = Color { a: if pane.focused { 1.0 } else { 0.62 }, ..ink };
         let header = if look.header() { HEADER } else { 0.0 };
@@ -1845,7 +1846,7 @@ impl<M> Grid<'_, M> {
         };
         let shown = frame.row_count().saturating_sub(first).min(visible);
         let edges = edges(frame, first, shown, look.fill);
-        paint_edges(r, &edges, rect, body.y, origin, m.cell, usize::from(frame.cols()), radius);
+        paint_edges(r, &edges, rect, body.y, origin, m.cell, usize::from(frame.cols()), radius, look.cell_opacity());
         let on_accent = Color::from(c.on_accent_color()).into_rgba8();
         let on_accent = u32::from_be_bytes([0, on_accent[0], on_accent[1], on_accent[2]]);
         let copy_cursor = frame.copy().filter(|_| copying.is_some()).map(|v| {
@@ -1877,13 +1878,15 @@ impl<M> Grid<'_, M> {
             let row: Vec<CellRef> = frame.row(y).collect();
             let mut x = 0;
             while x < row.len() {
-                let bg = row[x].bg();
+                let key = |c: CellRef| (c.bg(), c.inverse());
+                let (bg, inverse) = key(row[x]);
                 let start = x;
-                while x < row.len() && row[x].bg() == bg {
+                while x < row.len() && key(row[x]) == (bg, inverse) {
                     x += 1;
                 }
                 if bg != frame.bg() {
-                    fill(r, cell(start, y, x - start), color(bg));
+                    let a = if inverse { 1.0 } else { look.cell_opacity() };
+                    fill(r, cell(start, y, x - start), Color { a, ..color(bg) });
                 }
             }
             if let Some((a, b)) = frame.selection(y) {
@@ -1914,7 +1917,8 @@ impl<M> Grid<'_, M> {
                 r.fill_quad(renderer::Quad { bounds, border, ..Default::default() }, Background::Color(accent));
             }
             if let Some((_, x, _)) = solid.filter(|c| c.0 == y) {
-                fill(r, cell(x, y, 1), color(frame.cursor_color()));
+                let (block, radius) = cursor_mark(cell(x, y, 1), CursorShape::Block, term, m.scale, corner);
+                rounded(r, block, color(frame.cursor_color()), [radius; 4]);
             }
             for piece in rows[y].pieces.iter() {
                 r.fill_raw(Raw {
@@ -1973,24 +1977,20 @@ impl<M> Grid<'_, M> {
             let b = cell(x as usize + guessed, y as usize, 1);
             let c = color(frame.cursor_color());
             if !pane.focused {
+                let (_, radius) = cursor_mark(b, CursorShape::Block, term, m.scale, corner);
                 r.fill_quad(
                     renderer::Quad {
                         bounds: b,
-                        border: Border { color: c, width: 1.0, ..Default::default() },
+                        border: Border { color: c, width: 1.0, radius: radius.into() },
                         ..Default::default()
                     },
                     Background::Color(Color::TRANSPARENT),
                 );
-            } else {
-                match shape {
-                    CursorShape::Bar => fill(r, Rectangle { width: 2.0, ..b }, c),
-                    CursorShape::Underline => {
-                        fill(r, Rectangle { y: b.y + b.height - 2.0, height: 2.0, ..b }, c)
-                    }
-                    _ if solid.is_some() => {}
-                    // Translucent, so the glyph below stays readable without a second text pass.
-                    _ => fill(r, b, Color { a: 0.6, ..c }),
-                }
+            } else if solid.is_none() {
+                let (mark, radius) = cursor_mark(b, shape, term, m.scale, corner);
+                // A block is translucent, so the glyph below stays readable without a second text pass.
+                let ink = if matches!(shape, CursorShape::Bar | CursorShape::Underline) { c } else { Color { a: 0.6, ..c } };
+                rounded(r, mark, ink, [radius; 4]);
             }
         }
         self.draw_sprites(r, &sprites, body, m);
@@ -2159,6 +2159,19 @@ impl<M> Grid<'_, M> {
     }
 }
 
+/// Computes cursor bounds and corner radius inside cell `b`. Bar and underline cursors snap
+/// thickness to whole screen pixels (at least 1) and round into a pill, while blocks keep the
+/// cell and use `corner`. Radius is 0 unless Rounded cursor is enabled.
+fn cursor_mark(b: Rectangle, shape: CursorShape, term: TermLook, scale: f32, corner: f32) -> (Rectangle, f32) {
+    let thick = (term.cursor_thickness.px() * scale).round().max(1.0) / scale;
+    let (mark, radius) = match shape {
+        CursorShape::Bar => (Rectangle { width: thick, ..b }, thick / 2.0),
+        CursorShape::Underline => (Rectangle { y: b.y + b.height - thick, height: thick, ..b }, thick / 2.0),
+        _ => (b, corner),
+    };
+    (mark, if term.cursor_rounded { radius } else { 0.0 })
+}
+
 fn fill(r: &mut Renderer, bounds: Rectangle, c: Color) {
     r.fill_quad(renderer::Quad { bounds, ..Default::default() }, Background::Color(c));
 }
@@ -2231,13 +2244,13 @@ fn edges(frame: &Frame, first: usize, shown: usize, fill: Fill) -> Edges {
 
 /// Paint extended edge colors into pane padding starting at `top`, rounding card corners.
 #[allow(clippy::too_many_arguments)]
-fn paint_edges(r: &mut Renderer, e: &Edges, card: Rectangle, top: f32, origin: Point, cell: Size, cols: usize, radius: [f32; 4]) {
+fn paint_edges(r: &mut Renderer, e: &Edges, card: Rectangle, top: f32, origin: Point, cell: Size, cols: usize, radius: [f32; 4], a: f32) {
     let quad = |r: &mut Renderer, x: f32, y: f32, w: f32, h: f32, rgb: Option<u32>, radius: [f32; 4]| {
         if let Some(rgb) = rgb
             && w > 0.0
             && h > 0.0
         {
-            rounded(r, Rectangle { x, y, width: w, height: h }, color(rgb), radius);
+            rounded(r, Rectangle { x, y, width: w, height: h }, Color { a, ..color(rgb) }, radius);
         }
     };
     let (left, right, bottom) = (card.x, card.x + card.width, card.y + card.height);
@@ -3179,6 +3192,22 @@ mod tests {
         assert_eq!(reveal(early, None, ms(50)), None, "leaving before it showed shows nothing");
         let other = reveal(Some(back), Some("b"), ms(310)).unwrap();
         assert_eq!((other.block.as_str(), other.since), ("b", ms(310)));
+    }
+
+    #[test]
+    fn bar_and_underline_cursors_take_the_thickness_in_whole_screen_pixels_and_round_when_asked() {
+        use crate::look::CursorThickness;
+        let b = Rectangle { x: 10.0, y: 20.0, width: 8.0, height: 16.0 };
+        let look = |t: u8, cursor_rounded: bool| TermLook { cursor_thickness: CursorThickness(t), cursor_rounded, ..TermLook::default() };
+        let mark = |shape, t, rounded, scale| cursor_mark(b, shape, look(t, rounded), scale, 4.0);
+        assert_eq!(mark(CursorShape::Bar, 2, false, 1.0), (Rectangle { width: 1.0, ..b }, 0.0), "1 px by default");
+        let (bar, _) = mark(CursorShape::Bar, 2, false, 1.5);
+        assert!((bar.width * 1.5 - 2.0).abs() < 1e-4, "1.5 screen pixels round to 2");
+        assert_eq!(mark(CursorShape::Bar, 1, false, 2.0).0.width, 0.5, "half a pixel on a 2x screen");
+        assert_eq!(mark(CursorShape::Bar, 1, false, 1.0).0.width, 1.0, "never thinner than a screen pixel");
+        assert_eq!(mark(CursorShape::Underline, 6, true, 1.0), (Rectangle { y: 33.0, height: 3.0, ..b }, 1.5), "a pill on the cell's floor");
+        assert_eq!(mark(CursorShape::Block, 6, true, 1.0), (b, 4.0), "a block keeps its cell");
+        assert_eq!(mark(CursorShape::Block, 6, false, 1.0).1, 0.0, "square unless asked");
     }
 
     #[test]

@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod activity;
 mod activity_list;
+mod autostart;
 mod claim;
 mod contrast;
 mod copy;
@@ -55,6 +56,9 @@ const PT_TO_PX: f32 = 4.0 / 3.0;
 /// How long a confirmed tab close hides the tab while the server drops it. If it is still there
 /// after this, it shows again as it is.
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
+/// How long a floating toast (such as "Copied session link.") stays visible.
+const NOTE_TIME: Duration = Duration::from_secs(3);
+const LINK_FAILED: &str = "That link didn't open";
 /// Delay before Enter submits a newly opened prompt so a stray Enter doesn't accidentally answer it.
 const ENTER_GUARD: Duration = Duration::from_millis(300);
 /// Duration of libcosmic's `quick` panel slide animation (200 ms) plus one frame of margin.
@@ -213,6 +217,37 @@ struct Args {
     /// With --demo: initial window size in layout pixels (e.g. 640x480)
     #[arg(long, requires = "demo", value_parser = window_size)]
     size: Option<(f32, f32)>,
+    /// A rex://session link to open, as the desktop passes it
+    #[arg(value_name = "LINK", conflicts_with_all = ["endpoint", "demo"])]
+    link: Option<String>,
+}
+
+/// D-Bus activation action name for forwarding a `rex://` link to the running window.
+const OPEN_LINK: &str = "open-link";
+
+impl Args {
+    /// Plain launches and link launches reuse the running window instead of opening a second client
+    /// on every box. Launches with other flags run standalone.
+    fn single(&self) -> bool {
+        self.endpoint.is_none()
+            && self.font_size.is_none()
+            && !self.demo
+            && self.bench.is_none()
+            && !self.no_local_echo
+            && !self.inbox
+            && !self.quiet
+    }
+}
+
+impl cosmic::app::CosmicFlags for Args {
+    type SubCommand = &'static str;
+    type Args = Vec<String>;
+    fn action(&self) -> Option<&Self::SubCommand> {
+        self.link.as_ref().map(|_| &OPEN_LINK)
+    }
+    fn args(&self) -> Vec<&str> {
+        self.link.iter().map(String::as_str).collect()
+    }
 }
 
 fn window_size(text: &str) -> Result<(f32, f32), String> {
@@ -263,7 +298,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let limits = cosmic::iced::Limits::NONE.min_width(MIN_WIDTH).min_height(MIN_HEIGHT);
     let (width, height) = args.size.unwrap_or((1280.0, 800.0));
     let settings = Settings::default().size(Size::new(width, height)).size_limits(limits);
-    cosmic::app::run::<App>(settings, args)?;
+    // COSMIC_SINGLE_INSTANCE=0 runs a plain launch on its own too.
+    if args.single() {
+        cosmic::app::run_single_instance::<App>(settings, args)?;
+    } else {
+        cosmic::app::run::<App>(settings, args)?;
+    }
     // Let host workers close their control connections, so the server drops this client at once.
     rex_backend::shutdown(Duration::from_secs(2));
     Ok(())
@@ -314,6 +354,9 @@ enum Message {
     AllFonts(bool),
     FontSize(f32),
     Vim(bool),
+    OpenAtLogin(bool),
+    /// Dismiss the toast if its sequence ID still matches.
+    Untell(u64),
     CopyOnSelect(bool),
     CopyShine(bool),
     Panes(look::PaneLook),
@@ -553,6 +596,10 @@ struct App {
     all_fonts: bool,
     page: pages::Page,
     vim: bool,
+    /// Autostart file path and current enabled state, or `None` if no home directory is available.
+    login: Option<(std::path::PathBuf, bool)>,
+    /// A link waiting for its box to connect and list its sessions.
+    link: Option<rex_backend::SessionLink>,
     notifications: activity::Settings,
     tracker: activity::Tracker,
     activity_options: activity_list::Options,
@@ -598,6 +645,10 @@ struct App {
     primary: Option<(String, String, u64)>,
     /// Error from the last copy or link open attempt, shown above the panes.
     pane_problem: Option<String>,
+    /// Floating top-right toast (does not resize panes), tagged with a sequence ID so older timers
+    /// never dismiss a newer toast.
+    toast: Option<(u64, String)>,
+    told: u64,
     copy: Option<copy::Session>,
     copy_epoch: u64,
     /// Suppresses the rest of the click gesture that exited copy mode.
@@ -1137,6 +1188,67 @@ impl App {
         !self.covered() && self.copy.is_none()
     }
 
+    /// Show a temporary floating toast at the top of the window.
+    fn tell(&mut self, note: &str) -> Task<Message> {
+        self.told += 1;
+        let n = self.told;
+        self.toast = Some((n, note.to_owned()));
+        Task::perform(rex_backend::pause(NOTE_TIME), move |()| cosmic::Action::App(Message::Untell(n)))
+    }
+
+    /// Open a `rex://session` link on the saved box it names, connecting that box first if needed.
+    fn open_link(&mut self, text: &str) -> Task<Message> {
+        let link = match self.boxes.read_link(text) {
+            Ok(link) => link,
+            Err(body) => {
+                self.dialog = Some(Dialog::Said { title: LINK_FAILED.into(), body });
+                return Task::none();
+            }
+        };
+        let id = link.box_id.clone();
+        let fresh = self.boxes.host(&id).is_none();
+        self.boxes.connect(&id, Some(link.session.clone()));
+        self.link = Some(link);
+        if fresh {
+            let shown = self.show_box(&id);
+            return Task::batch([shown, self.refresh()]);
+        }
+        self.follow_link(&id)
+    }
+
+    /// Open the pending link's session (and tab) once box `id` connects.
+    fn follow_link(&mut self, id: &str) -> Task<Message> {
+        if !self.link.as_ref().is_some_and(|l| l.box_id == id) {
+            return Task::none();
+        }
+        let Some(now) = self.snapshot(id).filter(|s| s.connected) else { return Task::none() };
+        let open = self.link.as_ref().is_some_and(|l| now.sessions.iter().any(|s| s.id == l.session));
+        let Some(link) = self.link.take() else { return Task::none() };
+        if !open {
+            let body = "That session is no longer open.".to_owned();
+            self.dialog = Some(Dialog::Said { title: LINK_FAILED.into(), body });
+            return Task::none();
+        }
+        match (link.tab, self.boxes.host(id)) {
+            (Some(tab), Some(host)) => {
+                host.open(link.session, Some(tab));
+                self.show_box(id)
+            }
+            _ => self.update(Message::OpenSession(id.to_owned(), link.session)),
+        }
+    }
+
+    /// Copy a link to `session`, or its tab `window`, on box `id`.
+    fn copy_link(&mut self, id: &str, session: &str, window: Option<&str>) -> Task<Message> {
+        match self.boxes.config(id).and_then(|c| c.session_link(session, window)) {
+            Some(link) => {
+                let told = self.tell(if window.is_some() { "Copied tab link." } else { "Copied session link." });
+                Task::batch([clipboard::write(link), told])
+            }
+            None => self.tell("This session can't be named in a link."),
+        }
+    }
+
     /// True when a dialog or popup covers the panes.
     fn covered(&self) -> bool {
         self.dialog.is_some() || self.switcher.is_some() || self.palette.is_some() || self.activity.is_some()
@@ -1446,6 +1558,7 @@ impl App {
         let copied = self.now[at].1.copied.take();
         let prompt = self.now[at].1.prompt.as_ref().map(|a| a.prompt.clone());
         let mut tasks: Vec<_> = yanks.into_iter().map(|yank| self.yanked(id, yank)).collect();
+        tasks.push(self.follow_link(id));
         // Only honor program clipboard writes while this window is focused, showing this box, and uncovered.
         if let Some(text) = copied
             && !self.focus.is_empty()
@@ -1895,6 +2008,11 @@ impl Application for App {
             all_fonts,
             page: pages::Page::Inbox,
             vim,
+            login: autostart::path().map(|path| {
+                let on = autostart::enabled(&path);
+                (path, on)
+            }),
+            link: None,
             notifications,
             tracker: activity::Tracker::default(),
             activity_options,
@@ -1935,6 +2053,8 @@ impl Application for App {
             last,
             primary: None,
             pane_problem: None,
+            toast: None,
+            told: 0,
             copy: None,
             copy_epoch: 0,
             copy_click: false,
@@ -2030,7 +2150,22 @@ impl Application for App {
             });
             task = Task::batch([task, started]);
         }
+        if let Some(link) = app.args.link.clone() {
+            task = Task::batch([task, app.open_link(&link)]);
+        }
         (app, task)
+    }
+
+    /// Handle a link forwarded from another launch or desktop URL handler over D-Bus.
+    fn dbus_activation(&mut self, msg: cosmic::dbus_activation::Message) -> Task<Message> {
+        use cosmic::dbus_activation::Details;
+        match msg.msg {
+            Details::ActivateAction { action, args } if action == OPEN_LINK => {
+                args.first().map_or_else(Task::none, |link| self.open_link(link))
+            }
+            Details::Open { url } => url.first().map_or_else(Task::none, |link| self.open_link(link.as_str())),
+            _ => Task::none(),
+        }
     }
 
     fn nav_model(&self) -> Option<&nav_bar::Model> {
@@ -2145,7 +2280,13 @@ impl Application for App {
                 pages::server(here, here.and_then(|c| self.snapshot(&c.id)), unix_now())
             }
             Page::Hosts => pages::hosts(self.rows()),
-            Page::Interface => pages::interface(self.toolbar, self.vim, self.panes, self.tabs),
+            Page::Interface => pages::interface(pages::InterfacePage {
+                toolbar: self.toolbar,
+                vim: self.vim,
+                panes: self.panes,
+                tabs: self.tabs,
+                login: self.login.as_ref().map(|(_, on)| *on),
+            }),
             Page::Themes => pages::themes(&self.themes),
             Page::Notifications => pages::notifications(self.notifications, self.tested.as_ref()),
             Page::Terminal => pages::terminal(pages::TerminalPage {
@@ -2734,6 +2875,13 @@ impl Application for App {
                     ui::TabCommand::New => return self.shortcut(Shortcut::NewTab),
                     ui::TabCommand::Close => return self.update(Message::AskCloseTab(window)),
                     ui::TabCommand::MoveToSession(later) => return self.transfer_tab(window, later),
+                    ui::TabCommand::CopyLink => {
+                        let Some((id, session)) = self.here().and_then(|(c, now)| Some((c.id.clone(), now.session.clone()?)))
+                        else {
+                            return Task::none();
+                        };
+                        return self.copy_link(&id, &session, Some(&window));
+                    }
                     ui::TabCommand::Rename => {
                         if let Some((config, now)) = self.here()
                             && let (Some(session), Some(tab)) =
@@ -2870,6 +3018,7 @@ impl Application for App {
                         return self.update(Message::MoveSession { id, session, slot: index + 2 });
                     }
                     ui::SessionCommand::MoveUp => {}
+                    ui::SessionCommand::CopyLink => return self.copy_link(&id, &session, None),
                     ui::SessionCommand::Rename => {
                         self.dialog = Some(Dialog::RenameSession { config: config.clone(), session, label });
                     }
@@ -2992,6 +3141,25 @@ impl Application for App {
             Message::Vim(on) => {
                 self.vim = on;
                 self.save("the Vim motions setting", |s| s.set(VIM_KEY, on));
+            }
+            Message::Untell(n) => {
+                if self.toast.as_ref().is_some_and(|(shown, _)| *shown == n) {
+                    self.toast = None;
+                }
+            }
+            Message::OpenAtLogin(on) => {
+                let Some((path, _)) = &self.login else { return Task::none() };
+                match autostart::set(path, on) {
+                    Ok(()) => {
+                        if let Some(login) = &mut self.login {
+                            login.1 = on;
+                        }
+                    }
+                    Err(error) => {
+                        let body = format!("{}: {error}", path.display());
+                        self.dialog = Some(Dialog::Said { title: "Open at login didn't change".into(), body });
+                    }
+                }
             }
             Message::CopyOnSelect(on) => {
                 self.copy_on_select = on;
@@ -3745,14 +3913,15 @@ impl Application for App {
             strip = strip.popup(ui::palette(view));
         }
         let page = widget::column::with_capacity(2).push(strip).push(self.screen());
-        if self.tabs.toolbar == look::ToolbarBehavior::Always {
-            return page.into();
-        }
-        // Keep `page` as the first stack layer whether or not the bar floats so panes keep their
-        // widget state without resizing terminals.
+        // Keep `page` as the first stack layer whether or not the bar floats or a note shows so panes
+        // keep their widget state without resizing terminals. A note sits below a floating bar.
+        let toolbar = self.toolbar_floats().then(|| self.floating_toolbar());
+        let toast = self.toast.as_ref().map(|(_, note)| ui::toast(note));
         let mut layers = cosmic::iced::widget::Stack::with_capacity(2).push(page);
-        if self.toolbar_floats() {
-            layers = layers.push(widget::column::with_capacity(2).push(self.floating_toolbar()).push(widget::space::vertical()));
+        if toolbar.is_some() || toast.is_some() {
+            layers = layers.push(
+                widget::column::with_capacity(3).push_maybe(toolbar).push_maybe(toast).push(widget::space::vertical()),
+            );
         }
         layers.into()
     }
@@ -4207,5 +4376,22 @@ mod tests {
         assert_eq!(saved_points(Some(f32::NAN), None), None);
         let term = look::TermLook::default();
         assert_eq!(measure(10.5, 1.0, term), Metrics::measure(14.0, 1.0, term), "the same cell as before");
+    }
+
+    #[test]
+    fn a_plain_launch_or_a_link_goes_to_the_open_window_and_anything_else_runs_alone() {
+        use clap::Parser as _;
+        use cosmic::app::CosmicFlags as _;
+        let parse = |argv: &[&str]| Args::try_parse_from(std::iter::once("cosmic-rex").chain(argv.iter().copied()));
+        let link = "rex://session?host=local&session=s1";
+        assert!(parse(&[]).unwrap().single());
+        let linked = parse(&[link]).unwrap();
+        assert!(linked.single());
+        assert_eq!((linked.action().copied(), linked.args()), (Some(OPEN_LINK), vec![link]), "the link goes with it");
+        assert_eq!(parse(&[]).unwrap().action(), None, "a plain launch only brings the window forward");
+        for alone in [&["--demo"][..], &["--endpoint", "unix:///x"], &["--font-size", "12"], &["--inbox"], &["--quiet"]] {
+            assert!(!parse(alone).unwrap().single(), "{alone:?}");
+        }
+        assert!(parse(&["--demo", link]).is_err() && parse(&["--endpoint", "unix:///x", link]).is_err(), "a link opens saved boxes only");
     }
 }

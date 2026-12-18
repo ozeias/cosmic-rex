@@ -48,6 +48,11 @@ pub struct PaneLook {
     pub inactive_text: f32,
     pub inactive_surface: f32,
     pub follow_mouse: bool,
+    /// Terminal background opacity (0 to 1). Desktop translucency requires COSMIC's frosted windows.
+    pub background_opacity: f32,
+    /// Also apply `background_opacity` to program-colored backgrounds (Ghostty's
+    /// `background-opacity-cells`). Inverse video stays opaque.
+    pub opacity_cells: bool,
 }
 
 impl Default for PaneLook {
@@ -62,6 +67,8 @@ impl Default for PaneLook {
             inactive_text: 1.0,
             inactive_surface: 1.0,
             follow_mouse: false,
+            background_opacity: 1.0,
+            opacity_cells: false,
         }
     }
 }
@@ -79,7 +86,13 @@ impl PaneLook {
         self.outline_opacity = clamp(self.outline_opacity, 0.1, 1.0, d.outline_opacity);
         self.inactive_text = clamp(self.inactive_text, Self::FAINTEST, 1.0, d.inactive_text);
         self.inactive_surface = clamp(self.inactive_surface, Self::FAINTEST, 1.0, d.inactive_surface);
+        self.background_opacity = clamp(self.background_opacity, 0.0, 1.0, d.background_opacity);
         self
+    }
+
+    /// Effective opacity for program-colored cell backgrounds.
+    pub fn cell_opacity(&self) -> f32 {
+        if self.opacity_cells { self.background_opacity } else { 1.0 }
     }
 
     /// True when a fixed header row reserves height above each pane.
@@ -336,6 +349,25 @@ impl Weight {
     pub const RANGE: (u16, u16, u16) = (100, 900, 100);
 }
 
+/// Bar and underline cursor thickness in half-pixel steps (0.5 to 3 px, default 1 px matching Rex for Windows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CursorThickness(pub u8);
+
+impl Default for CursorThickness {
+    fn default() -> Self {
+        Self(2)
+    }
+}
+
+impl CursorThickness {
+    pub const RANGE: (u8, u8) = (1, 6);
+
+    pub fn px(self) -> f32 {
+        f32::from(self.0) / 2.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TermLook {
@@ -343,6 +375,8 @@ pub struct TermLook {
     pub cursor: CursorStyle,
     /// Always draw `cursor`, ignoring program shape changes.
     pub cursor_force: bool,
+    pub cursor_thickness: CursorThickness,
+    pub cursor_rounded: bool,
     pub blink: Blink,
     pub selection_text: SelectionColor,
     pub selection_fill: SelectionColor,
@@ -364,6 +398,7 @@ impl TermLook {
     pub fn normalize(mut self) -> Self {
         self.line_height = self.line_height.clamp(LINE_HEIGHT.0, LINE_HEIGHT.1);
         self.weight = Weight(self.weight.0.clamp(Weight::RANGE.0, Weight::RANGE.1));
+        self.cursor_thickness = CursorThickness(self.cursor_thickness.0.clamp(CursorThickness::RANGE.0, CursorThickness::RANGE.1));
         let (least, most, _) = self.spacing_unit.range();
         self.spacing = self.spacing.clamp(least, most);
         self
@@ -431,6 +466,18 @@ mod tests {
         assert_eq!(points.spacing, -3);
         assert_eq!(TermLook { weight: Weight(5000), ..TermLook::default() }.normalize().weight, Weight(900));
         assert_eq!(TermLook::default().weight, Weight(400), "regular until set");
+        let thick = |t: u8| TermLook { cursor_thickness: CursorThickness(t), ..TermLook::default() }.normalize().cursor_thickness;
+        assert_eq!((thick(0).px(), thick(9).px(), TermLook::default().cursor_thickness.px()), (0.5, 3.0, 1.0));
+        let opacity = |background_opacity: f32| PaneLook { background_opacity, ..PaneLook::default() }.normalize();
+        assert_eq!((opacity(-1.0).background_opacity, opacity(f32::NAN).background_opacity), (0.0, 1.0));
+    }
+
+    #[test]
+    fn colored_cells_keep_full_opacity_until_asked() {
+        let see_through = PaneLook { background_opacity: 0.7, ..PaneLook::default() };
+        assert_eq!(see_through.cell_opacity(), 1.0);
+        assert_eq!(PaneLook { opacity_cells: true, ..see_through }.cell_opacity(), 0.7);
+        assert_eq!(PaneLook::default().background_opacity, 1.0, "opaque until set");
     }
 
     #[test]

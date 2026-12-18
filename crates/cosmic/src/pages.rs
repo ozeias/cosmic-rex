@@ -5,7 +5,7 @@ use crate::{
     contrast::Contrast,
     grid,
     look::{
-        BoldItalic, Blink, CursorStyle, Fill, FontStyle, Headers, IconColor, LINE_HEIGHT, LastTab, PaneLook, SelectionColor,
+        BoldItalic, Blink, CursorStyle, CursorThickness, Fill, FontStyle, Headers, IconColor, LINE_HEIGHT, LastTab, PaneLook, SelectionColor,
         SpacingUnit, TabLook, TermLook, ToolbarBehavior, UndoClose, Weight,
     },
     themes::{self, Themes},
@@ -81,11 +81,16 @@ fn choice<'a, T: PartialEq + Copy + Send + Sync + 'static>(
 }
 
 fn percent<'a>(value: f32, least: u8, on: impl Fn(f32) -> Message + 'static) -> Element<'a, Message> {
+    stepped(value, least, 1, on)
+}
+
+/// Percent slider with a custom step size.
+fn stepped<'a>(value: f32, least: u8, step: u8, on: impl Fn(f32) -> Message + 'static) -> Element<'a, Message> {
     let now = (value * 100.0).round().clamp(f32::from(least), 100.0) as u8;
     widget::row::with_capacity(2)
         .spacing(12)
         .align_y(Alignment::Center)
-        .push(widget::slider(least..=100, now, move |v| on(f32::from(v) / 100.0)).width(Length::Fixed(160.0)))
+        .push(widget::slider(least..=100, now, move |v| on(f32::from(v) / 100.0)).step(step).width(Length::Fixed(160.0)))
         .push(widget::text::body(format!("{now}%")).width(Length::Fixed(40.0)))
         .into()
 }
@@ -110,10 +115,10 @@ pub struct TerminalPage<'a> {
     pub weights: Option<(u16, u16)>,
 }
 
-/// Formats a font size in points without trailing zeros (e.g. "11 pt", "10.5 pt").
-fn points(size: f32) -> String {
-    let number = format!("{size:.2}");
-    format!("{} pt", number.trim_end_matches('0').trim_end_matches('.'))
+/// Formats a number and its unit without trailing zeros (e.g. "11 pt", "10.5 pt", "1 px").
+fn trimmed(value: f32, unit: &str) -> String {
+    let number = format!("{value:.2}");
+    format!("{} {unit}", number.trim_end_matches('0').trim_end_matches('.'))
 }
 
 pub fn terminal(p: TerminalPage<'_>) -> Element<'_, Message> {
@@ -122,7 +127,7 @@ pub fn terminal(p: TerminalPage<'_>) -> Element<'_, Message> {
     if let Some(name) = p.missing {
         font = font.description(format!("{name} isn't installed, so the default font is used."));
     }
-    let size = points(p.size);
+    let size = trimmed(p.size, "pt");
     let typography = settings::section()
         .title("Typography")
         .add(font.control(widget::dropdown(p.fonts, Some(p.font), Message::Font)))
@@ -201,6 +206,22 @@ pub fn terminal(p: TerminalPage<'_>) -> Element<'_, Message> {
                 .description("Draw this style whatever shape a program asks for.")
                 .toggler(t.cursor_force, move |cursor_force| Message::TermLook(TermLook { cursor_force, ..t })),
         )
+        .add(
+            settings::item::builder("Thickness")
+                .description("Bar and underline cursor thickness.")
+                .control(widget::spin_button(
+                    trimmed(t.cursor_thickness.px(), "px"),
+                    t.cursor_thickness.0,
+                    1,
+                    CursorThickness::RANGE.0,
+                    CursorThickness::RANGE.1,
+                    move |thick| Message::TermLook(TermLook { cursor_thickness: CursorThickness(thick), ..t }),
+                )),
+        )
+        .add(
+            settings::item::builder("Rounded cursor")
+                .toggler(t.cursor_rounded, move |cursor_rounded| Message::TermLook(TermLook { cursor_rounded, ..t })),
+        )
         .add(settings::item::builder("Blink").control(choice(&Blink::LABELS, &Blink::ALL, t.blink, move |blink| {
             Message::TermLook(TermLook { blink, ..t })
         })));
@@ -254,7 +275,17 @@ pub fn terminal(p: TerminalPage<'_>) -> Element<'_, Message> {
     page(vec![typography.into(), advanced.into(), colors.into(), cursor.into(), selection.into()])
 }
 
-pub fn interface<'a>(toolbar: Toolbar, vim: bool, p: PaneLook, tabs: TabLook) -> Element<'a, Message> {
+pub struct InterfacePage {
+    pub toolbar: Toolbar,
+    pub vim: bool,
+    pub panes: PaneLook,
+    pub tabs: TabLook,
+    /// Autostart state, or `None` when no home directory is available.
+    pub login: Option<bool>,
+}
+
+pub fn interface<'a>(i: InterfacePage) -> Element<'a, Message> {
+    let InterfacePage { toolbar, vim, panes: p, tabs, login } = i;
     let layout = Toolbar::ALL.iter().position(|t| *t == toolbar);
     let toolbar = settings::section()
         .title("Toolbar")
@@ -348,6 +379,18 @@ pub fn interface<'a>(toolbar: Toolbar, vim: bool, p: PaneLook, tabs: TabLook) ->
             settings::item::builder("Fill with program colors")
                 .description("Extends edge cell colors into the padding. Automatic skips rows where extending looks wrong, matching Ghostty.")
                 .control(choice(&Fill::LABELS, &Fill::ALL, p.fill, move |fill| Message::Panes(PaneLook { fill, ..p }))),
+        )
+        .add(
+            settings::item::builder("Background opacity")
+                .description("The desktop shows through when COSMIC's frosted glass is on for windows.")
+                .control(stepped(p.background_opacity, 0, 5, move |background_opacity| {
+                    Message::Panes(PaneLook { background_opacity, ..p })
+                })),
+        )
+        .add(
+            settings::item::builder("Background opacity for colored cells")
+                .description("Also apply opacity to program-colored backgrounds. Inverse text stays opaque.")
+                .toggler(p.opacity_cells, move |opacity_cells| Message::Panes(PaneLook { opacity_cells, ..p })),
         );
     let active = settings::section()
         .title("Active pane")
@@ -377,7 +420,17 @@ pub fn interface<'a>(toolbar: Toolbar, vim: bool, p: PaneLook, tabs: TabLook) ->
             .description("Focuses a pane when the pointer enters it.")
             .toggler(p.follow_mouse, move |follow_mouse| Message::Panes(PaneLook { follow_mouse, ..p })),
     );
-    page(vec![toolbar.into(), icons.into(), closing.into(), panes.into(), active.into(), inactive.into(), focus.into(), keyboard.into()])
+    let mut sections =
+        vec![toolbar.into(), icons.into(), closing.into(), panes.into(), active.into(), inactive.into(), focus.into(), keyboard.into()];
+    if let Some(on) = login {
+        let startup = settings::section().title("Startup").add(
+            settings::item::builder("Open at login")
+                .description("Opens Cosmic Rex when you log in to this computer.")
+                .toggler(on, Message::OpenAtLogin),
+        );
+        sections.push(startup.into());
+    }
+    page(sections)
 }
 
 /// Themes settings page with light/dark card rows, file import, and Ghostty theme search.
@@ -725,8 +778,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn font_sizes_read_as_points_without_trailing_zeros() {
+    fn sizes_read_without_trailing_zeros() {
+        let points = |size| trimmed(size, "pt");
         assert_eq!([points(11.0), points(10.5), points(9.75), points(72.0)], ["11 pt", "10.5 pt", "9.75 pt", "72 pt"]);
+        assert_eq!([trimmed(0.5, "px"), trimmed(1.0, "px")], ["0.5 px", "1 px"]);
     }
 
     #[test]

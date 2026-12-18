@@ -1,8 +1,8 @@
 # Security audit
 
-December 2026, audited at rex-rune `b38f257b` (then `f0147521` and `7262bd8f`) and libcosmic `009fb9d4` (then `3df407f4`). Covered this repo's code, the pinned core (rex-rune, rexrs, ghostty-vt, ghostty-vt-sys), all build scripts and git dependencies, the Zig download, and CI.
+December 2026, audited at rex-rune `b38f257b` (then `f0147521`, `7262bd8f`, and `51b16e1a`) and libcosmic `009fb9d4` (then `3df407f4`). Covered this repo's code, the pinned core (rex-rune, rexrs, ghostty-vt, ghostty-vt-sys), all build scripts and git dependencies, the Zig download, and CI.
 
-Nothing malicious or tampered with was found, and there are no argument injection, shell injection, or host-key bypass issues. The medium bug found in the core was fixed in rex-rune `f0147521`, and both core upgrades are reviewed below (see "Core upgrade review").
+Nothing malicious or tampered with was found, and there are no argument injection, shell injection, or host-key bypass issues. The medium bug found in the core was fixed in rex-rune `f0147521`, and all core upgrades since are reviewed below (see "Core upgrade review").
 
 ## Re-run
 
@@ -69,9 +69,20 @@ Upstream `libghostty-vt` has tagged `vt-1.1.0` and crates.io has `ghostty-vt` 0.
 - **Live test:** `examples/live.rs` passes (86 checks) against `rex 1.0.1`.
 - **Lifecycle (not security):** A `-N` gateway forward no longer ends when its stdin closes. The core's `shut_down_hosts` interrupts it, but this app exits through `wait_for_hosts` only, so a stalled gateway worker can leave `ssh -N` running after exit. Its socket sits in a private per-process directory that the next launch cleans up.
 
+## Core upgrade review (rex-rune `7262bd8f` to `51b16e1a`)
+
+35 commits, 0.20.1 to 0.23.0. We still compile everything except `src/app` and `vendor/rune`.
+
+- **Unchanged:** `build.rs`, `vendor/ghostty-vt`, `vendor/rexrs`, the TLS setup, the remote-control refusal, uploads, and the event draining from finding 1. `Cargo.lock` changes only the rex-rune git sources and version. `cargo deny check` passes.
+- **API changes:** `spawn_with_prompts` takes a `DialContext`. We pass `DialContext::direct()`, which never relays through this computer's Tailscale (API 32). `links::Link` now carries a `Target`, and we keep only `Target::Url`, so file and app links still never open.
+- **New paths we never start:** pairing writes, port forwards (`ssh -L`), the tailnet relay, and the relay of this computer's actions. Each runs only on a `HostCommand` we never send. Pairing adds a read-only `server.status` refresh.
+- **`client_call_requested`:** the core now answers each one immediately. Any call not initiated by a running action of ours is refused (`relay::stray`), so nothing is relayed.
+- **SSH:** a tunnel now holds with the fixed `sh -c 'exec cat'`, so a login shell alias cannot replace `cat`. `BatchMode=yes`, `StrictHostKeyChecking=yes`, and `--` are kept.
+- **Live test:** `examples/live.rs` passes (93 checks) against `rex 1.0.1`.
+
 ## Upstream (rex-rune, ghostty-vt), low or info
 
-Still present at `7262bd8f`. Re-check or report these when upgrading the core:
+Still present at `51b16e1a`. Re-check or report these when upgrading the core:
 
 - The `ssh` probes (now `rex server status --json`, then the shell lookup) and remote `rex version --json` read unbounded stdout for up to 30s and 45s. A compromised remote host could send gigabytes of output.
 - `rexrs` queues incoming events without a bound while an RPC call waits (`protocol.rs`), bounded only by bandwidth times the timeout.
@@ -92,6 +103,8 @@ Still present at `7262bd8f`. Re-check or report these when upgrading the core:
 - **Local shells:** Output flows through a bounded channel, programs cannot write to the clipboard, and title reports (`CSI 21 t`) stay disabled.
 - **Program copies (Rex panes):** A copy (OSC 52 or a server-side selection) is accepted by the core only from the focused pane of the session on screen, up to 8 MiB, checked again in `Remote::snapshot`, and written to the clipboard only while this window is focused, its box is active, and nothing covers the panes. The text is never logged. Clipboard reads are not supported.
 - **Paste:** Bound to the box and pane focused when paste was triggered.
+- **Session links:** A `rex://session` link from a launch argument or D-Bus activation is parsed by rex-rune's strict parser and resolved to a saved Rex box only. It never adds or names an unsaved host, refuses `rex://pair`, and never repeats the link in an error. Links printed by programs never open. D-Bus activation comes from the session bus, so only this user's processes can send one.
+- **Autostart:** Open at login writes only `autostart/io.github.ShaneBreazeale.cosmic_rex.desktop` under an absolute config directory, replacing it atomically via rename, and never deletes it.
 - **Settings:** Values loaded from cosmic-config are validated against fixed options.
 - **Credentials:** Tokens stay in memory only, and holding types do not log or print them.
 - **ghostty-vt FFI:** All `unsafe` paths exercised here validate nulls, lengths, and buffer sizes. `frame.rs` reads owned copies rather than raw FFI memory.

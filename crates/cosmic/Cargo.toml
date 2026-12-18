@@ -23,7 +23,8 @@ zbus = "6.5"
 git = "https://github.com/pop-os/libcosmic.git"
 rev = "3df407f4374df36ef661674879ac75868f9a980f"
 default-features = false
-features = ["winit", "tokio", "wayland", "wgpu", "multi-window", "xdg-portal"]
+# single-instance: routes plain launches and rex:// links to the running window over D-Bus.
+features = ["winit", "tokio", "wayland", "wgpu", "multi-window", "xdg-portal", "single-instance"]
 
 # The .deb, built by `cargo deb -p cosmic-rex` (see docs/RELEASING.md). Linked libraries come from
 # dpkg-shlibdeps ($auto); Wayland, EGL and Vulkan are loaded at run time, so they are named here.

@@ -17,6 +17,7 @@ use rex_rune::{
     },
     layout,
     terminal::selection,
+    transport::DialContext,
 };
 use serde_json::{Value, json};
 use std::{
@@ -530,8 +531,10 @@ fn next_serial() -> u64 {
 impl Remote {
     fn connect(endpoint: String, session: Option<String>, theme: Option<rexrs::api::terminal::SetTheme>) -> Self {
         let label = rex_rune::settings::hostname();
+        // Dialed directly: this client never relays through this computer's Tailscale.
+        let dial = DialContext::direct();
         let core =
-            HostConnection::spawn_with_prompts(endpoint.clone(), session, None, None, true, theme.clone(), label, None, true);
+            HostConnection::spawn_with_prompts(endpoint.clone(), session, None, None, true, theme.clone(), label, None, true, dial);
         // Fetch server version and status on connect for the Server page.
         let _ = core.commands.send(HostCommand::Identify);
         // Request server actions for the palette without declaring client actions so the server

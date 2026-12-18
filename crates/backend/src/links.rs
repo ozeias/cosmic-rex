@@ -24,8 +24,10 @@ impl Frame {
             return None;
         }
         let link = self.0.link_at(usize::from(row) * cols + usize::from(col))?;
+        // Without file or app options the core finds only web and mail links.
+        let rex_rune::links::Target::Url(uri) = link.target else { return None };
         let at = |i: usize| ((i % cols) as u16, (i / cols) as u16);
-        Some(Link { uri: link.uri, start: at(link.start), end: at(link.end) })
+        Some(Link { uri, start: at(link.start), end: at(link.end) })
     }
 }
 
