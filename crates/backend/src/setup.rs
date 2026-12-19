@@ -104,6 +104,7 @@ pub fn start_preview(endpoint: &str) -> Result<String, String> {
 /// Start the box's own Rex once, through this computer's `rex`. Nothing is left set to start
 /// it again.
 pub async fn start_server(endpoint: String) -> Result<Started, String> {
+    target(&endpoint)?;
     off_thread(async move {
         match ssh::setup::start_personal(&endpoint, None).await {
             Ok(ssh::setup::Attachment::Automatic) => Ok(Started::Ready),

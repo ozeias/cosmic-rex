@@ -244,9 +244,11 @@ fn rows<'a>(
             let session = if tab.session_label.is_empty() { "session" } else { &tab.session_label };
             let place = if many { format!("{session} · {label}") } else { session.to_owned() };
             if !filter.is_empty() {
-                let program = tab.icon.name.as_deref().unwrap_or_default();
+                // The program the state is from, and the one the icon shows (they differ when another pane reports).
+                let program = tab.program.as_deref().unwrap_or_default();
+                let icon = tab.icon.name.as_deref().unwrap_or_default();
                 let message = tab.message.as_deref().unwrap_or_default();
-                let all = format!("{} {place} {label} {program} {message} {word} {}", tab.tab, group.title());
+                let all = format!("{} {place} {label} {program} {icon} {message} {word} {}", tab.tab, group.title());
                 if !all.to_lowercase().contains(&filter) {
                     continue;
                 }

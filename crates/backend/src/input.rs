@@ -34,6 +34,9 @@ const GIVE_UP: Duration = Duration::from_secs(10);
 const TICK: Duration = Duration::from_millis(250);
 /// How long a terminal's `child_exited` event is retained so its session can detect an exit.
 const EXITS_KEPT: Duration = Duration::from_secs(60);
+/// At most this many exits are kept, of block ids up to `BLOCK_MAX` bytes: the server says what they are.
+const EXITS_MAX: usize = 1024;
+const BLOCK_MAX: usize = 200;
 
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
 
@@ -89,10 +92,13 @@ impl State {
         if event["type"] == "block_event"
             && payload["creator_name"] == TERMINAL
             && payload["name"] == "child_exited"
-            && let Some(block) = payload["block_id"].as_str()
+            && let Some(block) = payload["block_id"].as_str().filter(|b| b.len() <= BLOCK_MAX)
         {
             let mut exited = self.exited.lock().expect("exited");
             exited.retain(|_, at| at.elapsed() < EXITS_KEPT);
+            if exited.len() >= EXITS_MAX && !exited.contains_key(block) {
+                return;
+            }
             exited.insert(block.to_owned(), Instant::now());
             drop(exited);
             self.wake();
@@ -358,7 +364,11 @@ async fn carry(
                 })
                 .to_string();
                 if message.len() > state.limit.load(Ordering::Acquire) {
-                    state.tell("Too large to send, nothing was typed".into());
+                    match next.reply {
+                        // A request waiting on its answer hears why there is none.
+                        Some(reply) => drop(reply.send(Err("Too large to send".into()))),
+                        None => state.tell("Too large to send, nothing was typed".into()),
+                    }
                     continue;
                 }
                 state.waiting.lock().expect("waiting").push_back((id, Instant::now()));
@@ -410,6 +420,23 @@ async fn carry(
 mod tests {
     use super::*;
     use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+    #[test]
+    fn exits_heard_are_kept_only_for_block_sized_ids_and_only_so_many() {
+        let state = State::new(flume::unbounded().0);
+        let exit = |block: &str| {
+            json!({"type": "block_event", "payload": {"block_id": block, "creator_name": TERMINAL, "name": "child_exited"}})
+        };
+        state.heard(&exit("block:1"));
+        assert!(state.exited("block:1") && !state.exited("block:2"));
+        let long = "x".repeat(BLOCK_MAX + 1);
+        state.heard(&exit(&long));
+        assert!(!state.exited(&long), "longer than any block id");
+        (0..EXITS_MAX).for_each(|n| state.heard(&exit(&format!("block:x{n}"))));
+        assert!(state.exited("block:x1022") && !state.exited("block:x1023"), "full");
+        state.heard(&exit("block:1"));
+        assert!(state.exited("block:1"), "one already kept is heard again");
+    }
 
     /// A server that answers the handshake, then records requests and answers only when told.
     fn serve(

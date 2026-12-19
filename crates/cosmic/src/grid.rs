@@ -36,6 +36,8 @@ use crate::{
 };
 
 const HEADER: f32 = 34.0;
+/// Narrowest copy-mode badge: room for a letter inside its padding. Narrower, none is drawn.
+const BADGE_MIN: f32 = 24.0;
 const GAP: f32 = 12.0;
 const COMPACT_GAP: f32 = 1.0;
 /// Top band height and show/hide delays for On hover headers (matching rex-rune `pane_header.rs`).
@@ -509,7 +511,11 @@ impl Cache {
     /// Shape visible rows with optional text color overrides (cursor, active search match, selection).
     fn rows(&self, block: &str, frame: &Frame, m: Metrics, on_accent: u32, cursor: Option<(usize, usize, usize, u32)>) -> Vec<Shaped> {
         let mut panes = self.panes.borrow_mut();
-        let rows = panes.entry(block.to_owned()).or_default();
+        // Looked up first: an entry would copy the block's name on every frame.
+        if !panes.contains_key(block) {
+            panes.insert(block.to_owned(), Vec::new());
+        }
+        let Some(rows) = panes.get_mut(block) else { return Vec::new() };
         rows.truncate(frame.row_count());
         let mut fonts = None;
         let contrast = self.contrast.get().max(1.0);
@@ -569,7 +575,8 @@ impl Ink {
 fn row_hash(frame: &Frame, y: usize, m: Metrics, contrast: f32, ground: u32, ink: Ink) -> u64 {
     let mut h = DefaultHasher::new();
     (m.size.to_bits(), m.scale.to_bits(), m.cell.width.to_bits(), m.cell.height.to_bits(), m.letter.to_bits()).hash(&mut h);
-    (m.term.ligatures_on(), m.term.style, m.term.bold_italic).hash(&mut h);
+    // Everything `styled` and shaping read, so a row never keeps glyphs from another look.
+    (m.term.ligatures_on(), m.term.style, m.term.bold_italic, m.term.weight.0, m.weights).hash(&mut h);
     contrast.to_bits().hash(&mut h);
     ink.hash(&mut h);
     if contrast > 1.0 {
@@ -587,12 +594,13 @@ fn row_hash(frame: &Frame, y: usize, m: Metrics, contrast: f32, ground: u32, ink
 }
 
 /// Characters a monospace font is sure to draw one cell wide. Anything else may come from a
-/// fallback font with another advance, so it gets its own segment at its own column.
+/// fallback font with another advance, so it gets its own segment at its own column. Box drawing
+/// and blocks never get here: they are sprites, drawn over a space.
 fn on_grid(text: &str) -> bool {
     let mut chars = text.chars();
     match (chars.next(), chars.next()) {
         (None, _) => true,
-        (Some(c), None) => matches!(c, ' '..='\u{24f}' | '\u{2500}'..='\u{259f}'),
+        (Some(c), None) => matches!(c, ' '..='\u{24f}'),
         _ => false,
     }
 }
@@ -695,9 +703,11 @@ fn shape(fonts: &mut ct::FontSystem, frame: &Frame, y: usize, m: Metrics, contra
 }
 
 fn bytes(rgb: u32) -> (u8, u8, u8) {
-    ((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+    let [_, r, g, b] = rgb.to_be_bytes();
+    (r, g, b)
 }
-fn color(rgb: u32) -> Color {
+/// `0xRRGGBB` as a color.
+pub(crate) fn color(rgb: u32) -> Color {
     let (r, g, b) = bytes(rgb);
     Color::from_rgb8(r, g, b)
 }
@@ -904,15 +914,19 @@ impl Area {
     }
 }
 
+/// Whole rows of `cell` height that fit in `height`, at least one.
+fn rows_in(height: f32, cell: f32) -> usize {
+    ((height / cell).floor().max(1.0) as usize).max(1)
+}
+
 pub(crate) fn area(cache: &Cache, metrics: Metrics, pane: &PaneView, bounds: Rectangle) -> Area {
     let look = cache.look.get();
-    let rect = pane_rect(metrics, &look, pane, bounds);
+    let rect = pane_rect(metrics, &look, pane.rect, bounds);
     let m = pane_metrics(cache, metrics, pane, rect);
     let inset = inset(&look);
     let origin = Point::new(metrics.snap(rect.x + inset.x), metrics.snap(rect.y + inset.top));
     let size = inset.inner(rect);
-    let visible = ((size.height / m.cell.height).floor().max(1.0) as usize).max(1);
-    let first = pane.frame.as_ref().map_or(0, |f| f.first_row(visible));
+    let first = pane.frame.as_ref().map_or(0, |f| f.first_row(rows_in(size.height, m.cell.height)));
     Area { rect: Rectangle::new(origin, size), cell: m.cell, first }
 }
 
@@ -935,8 +949,8 @@ fn inset(look: &PaneLook) -> Inset {
     Inset { x, top: y + if look.header() { HEADER } else { 0.0 }, bottom: y }
 }
 
-fn pane_rect(metrics: Metrics, look: &PaneLook, pane: &PaneView, b: Rectangle) -> Rectangle {
-    let [x, y, w, h] = pane.rect.map(|v| v as f32);
+fn pane_rect(metrics: Metrics, look: &PaneLook, at: [f64; 4], b: Rectangle) -> Rectangle {
+    let [x, y, w, h] = at.map(|v| v as f32);
     // Half the gap on inner edges only, so outer edges line up with the rest of the window.
     let half = if look.compact { COMPACT_GAP } else { GAP } / 2.0;
     let (l, t) = (if x > 0.001 { half } else { 0.0 }, if y > 0.001 { half } else { 0.0 });
@@ -951,6 +965,24 @@ fn pane_rect(metrics: Metrics, look: &PaneLook, pane: &PaneView, b: Rectangle) -
         width: (snap(b.x + (x + w) * b.width - r) - left).max(1.0),
         height: (snap(b.y + (y + h) * b.height - bottom) - top).max(1.0),
     }
+}
+
+/// Compact's split rules, as Rex's straight 1 pt separators: the gaps to the right of and below
+/// the pane at `at` (drawn at `rect`) where another pane starts. The right one runs on through the
+/// gap below it, so a crossing is drawn once.
+fn split_rules(metrics: Metrics, at: [f64; 4], b: Rectangle, rect: Rectangle) -> impl Iterator<Item = Rectangle> {
+    let [x, y, w, h] = at.map(|v| v as f32);
+    let half = COMPACT_GAP / 2.0;
+    let (right, bottom) = (rect.x + rect.width, rect.y + rect.height);
+    let below = (y + h < 0.999).then(|| metrics.snap(b.y + (y + h) * b.height + half));
+    let beside = (x + w < 0.999).then(|| Rectangle {
+        x: right,
+        y: rect.y,
+        width: metrics.snap(b.x + (x + w) * b.width + half) - right,
+        height: below.unwrap_or(bottom) - rect.y,
+    });
+    let under = below.map(|end| Rectangle { x: rect.x, y: bottom, width: rect.width, height: end - bottom });
+    beside.into_iter().chain(under).filter(|r| r.width > 0.0 && r.height > 0.0)
 }
 
 /// Cell metrics for a pane (scaled down when sized by another device so the full grid fits).
@@ -1008,7 +1040,15 @@ impl<'a, M> Grid<'a, M> {
     }
 
     fn rect(&self, pane: &PaneView, b: Rectangle) -> Rectangle {
-        pane_rect(self.metrics, &self.cache.look.get(), pane, b)
+        pane_rect(self.metrics, &self.cache.look.get(), pane.rect, b)
+    }
+
+    /// A pane's background and text colors, from its screen, or the theme's before it has one.
+    fn surface(&self, pane: &PaneView, term: TermLook, c: &cosmic::cosmic_theme::Theme) -> (Color, Color) {
+        pane.frame.as_ref().map_or_else(
+            || (Color::from(c.primary_container_color()), Color::from(c.on_bg_color())),
+            |f| (color(self.cache.ground(f, term)), color(f.fg())),
+        )
     }
 
     fn inset(&self) -> Inset {
@@ -1080,15 +1120,15 @@ impl<'a, M> Grid<'a, M> {
         if self.hold {
             return Vec::new();
         }
-        let (inset, mut changed, mut sizes) = (self.inset(), Vec::new(), HashMap::new());
-        for pane in self.panes.iter().filter(|p| p.live() && p.size == Owner::Here) {
-            let grid = self.metrics.grid(self.rect(pane, bounds).size(), inset);
-            if state.sizes.get(&pane.block) != Some(&grid) {
-                changed.push((pane.block.clone(), grid));
-            }
-            sizes.insert(pane.block.clone(), grid);
+        // Runs before every event, so the sizes are only written again when one changed.
+        let inset = self.inset();
+        let sized = || self.panes.iter().filter(|p| p.live() && p.size == Owner::Here);
+        let grid = |pane: &PaneView| self.metrics.grid(self.rect(pane, bounds).size(), inset);
+        let changed: Vec<(String, (u16, u16))> =
+            sized().map(|p| (p, grid(p))).filter(|(p, g)| state.sizes.get(&p.block) != Some(g)).map(|(p, g)| (p.block.clone(), g)).collect();
+        if !changed.is_empty() || state.sizes.len() != sized().count() {
+            state.sizes = sized().map(|p| (p.block.clone(), grid(p))).collect();
         }
-        state.sizes = sizes;
         changed
     }
 
@@ -1124,7 +1164,7 @@ impl<'a, M> Grid<'a, M> {
         let m = self.pane_metrics(pane, rect);
         let origin = self.origin(rect);
         let (x, y) = (p.x - origin.x, p.y - origin.y);
-        let visible = (self.inset().inner(rect).height / m.cell.height).floor().max(1.0) as usize;
+        let visible = rows_in(self.inset().inner(rect).height, m.cell.height);
         let first = frame.first_row(visible);
         let col = ((x / m.cell.width).floor().max(0.0) as usize).min(usize::from(frame.cols().max(1)) - 1);
         let row = ((y / m.cell.height).floor().max(0.0) as usize).min(visible - 1) + first;
@@ -1347,18 +1387,24 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
             let Some(frame) = &pane.frame else { continue };
             let at = area(self.cache, self.metrics, pane, bounds);
             let settled = at.find().settle(*corner, &at.selected_match(frame));
-            if settled != *corner && state.corners.get(block) != Some(&settled) {
-                shell.publish((self.on)(Action::FindCorner(block.clone(), settled)));
+            if state.corners.get(block) != Some(&settled) {
+                if settled != *corner {
+                    shell.publish((self.on)(Action::FindCorner(block.clone(), settled)));
+                }
+                state.corners.insert(block.clone(), settled);
             }
-            state.corners.insert(block.clone(), settled);
         }
         let now = Instant::now();
-        // Re-check hovered cell in case terminal output replaced or removed the link.
+        // Re-check hovered cell in case terminal output replaced or removed the link. Copy mode
+        // clears links like `hover_link` does, and a new link shows its tooltip after the usual wait.
         if let Some(h) = &state.link {
-            let pane = self.panes.iter().find(|p| p.block == h.block);
+            let pane = self.panes.iter().find(|p| p.block == h.block).filter(|_| self.copy.is_none());
             let link = pane.and_then(|p| p.frame.as_ref()?.link_at(h.cell.0, h.cell.1));
             if link.as_ref() != Some(&h.link) {
                 state.link = link.map(|link| Hovered { link, since: now, ..h.clone() });
+                if state.link.is_some() {
+                    shell.request_redraw_at(now + LINK_TIP_AFTER);
+                }
                 shell.request_redraw();
             }
         }
@@ -1374,7 +1420,11 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
         }
         state.down_since.retain(|b, _| self.panes.iter().any(|p| &p.block == b && !p.live()));
         for pane in self.panes.iter().filter(|p| !p.live()) {
-            let since = *state.down_since.entry(pane.block.clone()).or_insert(now);
+            // Looked up first: an entry would copy the block's name on every event.
+            let since = match state.down_since.get(&pane.block) {
+                Some(since) => *since,
+                None => *state.down_since.entry(pane.block.clone()).or_insert(now),
+            };
             if now < since + PAUSE_GRACE {
                 shell.request_redraw_at(since + PAUSE_GRACE);
             }
@@ -1648,9 +1698,20 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
         let over = &state.hover;
         let now = Instant::now();
         let cursor_on = self.blinking().is_none_or(|i| blink_on(state.blink.unwrap_or(now), now, i));
-        let floats = !self.cache.look.get().header();
+        let look = self.cache.look.get();
+        let floats = !look.header();
         for pane in &self.panes {
             let rect = self.rect(pane, bounds);
+            if look.compact {
+                // The panes' own hairline, their text faintly over their background, so it shows
+                // whatever the window's color behind the gap.
+                let (ground, ink) = self.surface(pane, self.metrics.term, theme.cosmic());
+                for line in split_rules(self.metrics, pane.rect, bounds, rect) {
+                    let quad = renderer::Quad { bounds: line, ..Default::default() };
+                    renderer.fill_quad(quad, Background::Color(Color { a: look.background_opacity, ..ground }));
+                    renderer.fill_quad(quad, Background::Color(Color { a: 0.12, ..ink }));
+                }
+            }
             let Some(clip) = rect.intersection(viewport) else { continue };
             let hover = over.as_ref().filter(|(b, _)| *b == pane.block).map(|(_, s)| *s);
             let down = state.down_since.get(&pane.block).map_or(Duration::ZERO, Instant::elapsed);
@@ -1661,7 +1722,7 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
             renderer.with_layer(clip, |r| self.draw_pane(r, pane, rect, clip, theme, hover, notice, floating, cursor_on, link));
             if state.drop.as_ref() == Some(&pane.block) {
                 let c = theme.cosmic();
-                let radius = if self.cache.look.get().compact { [0.0; 4] } else { c.radius_m() };
+                let radius = if look.compact { [0.0; 4] } else { c.radius_m() };
                 let border = Border { color: c.accent_color().into(), width: 2.0, radius: radius.into() };
                 renderer.fill_quad(renderer::Quad { bounds: rect, border, ..Default::default() }, Background::Color(Color::TRANSPARENT));
             }
@@ -1800,10 +1861,7 @@ impl<M> Grid<'_, M> {
         let accent: Color = c.accent_color().into();
         let radius = if look.compact { [0.0; 4] } else { c.radius_m() };
         // One surface: the header sits on the terminal's own background.
-        let (ground, ink) = pane.frame.as_ref().map_or_else(
-            || (Color::from(c.primary_container_color()), Color::from(c.on_bg_color())),
-            |f| (color(self.cache.ground(f, m.term)), color(f.fg())),
-        );
+        let (ground, ink) = self.surface(pane, m.term, c);
         let dim = if pane.focused { 1.0 } else { look.inactive_surface };
         let surface = Color { a: look.background_opacity * dim, ..ground };
         rounded(r, rect, surface, radius);
@@ -1827,15 +1885,74 @@ impl<M> Grid<'_, M> {
         };
         let lower = [0.0, 0.0, radius[2], radius[3]];
         let copying = self.copy.as_ref().filter(|(b, _)| *b == pane.block).map(|(_, word)| word.as_str());
+        // Veils, notices and floating chrome get a layer of their own: a layer draws its quads before
+        // its text, so in the terminal's layer they would land under the words. A pane with no
+        // screen yet still shows its notice.
+        let overlay = |r: &mut Renderer| {
+            r.with_layer(clip, |r| {
+                if !pane.focused && look.inactive_text < 1.0 {
+                    rounded(r, body, Color { a: 1.0 - look.inactive_text, ..ground }, lower);
+                }
+                // A pane being closed only dims: its program has ended, and words would flash.
+                let closing = self.tab.closing || self.tab.closing_panes.contains(&pane.block);
+                if closing {
+                    rounded(r, body, Color { a: 0.45, ..Color::from(c.bg_color()) }, lower);
+                } else if let Some(notice) = notice {
+                    if pane.link == PaneLink::Paused {
+                        rounded(r, body, Color { a: 0.45, ..Color::from(c.bg_color()) }, lower);
+                        // Pattern and words, not just color: this screen is only the last one seen.
+                        let mut y = body.y + 12.0;
+                        while y < body.y + body.height {
+                            fill(r, Rectangle { y, height: 1.0, ..body }, Color { a: 0.25, ..on });
+                            y += 12.0;
+                        }
+                    }
+                    let plate = Rectangle {
+                        x: body.x + 12.0,
+                        y: body.y + 12.0,
+                        width: (body.width - 24.0).clamp(0.0, 300.0),
+                        height: HEADER,
+                    };
+                    rounded(r, plate, c.primary_component_color().into(), c.radius_s());
+                    use cosmic::iced::advanced::text::{self, Renderer as _};
+                    r.fill_text(
+                        text::Text {
+                            content: notice.to_owned(),
+                            bounds: plate.size(),
+                            size: 12.0.into(),
+                            line_height: text::LineHeight::default(),
+                            font: cosmic::font::default(),
+                            align_x: text::Alignment::Left,
+                            align_y: cosmic::iced::alignment::Vertical::Center,
+                            shaping: text::Shaping::Advanced,
+                            wrapping: text::Wrapping::None,
+                            ellipsize: text::Ellipsize::End(text::EllipsizeHeightLimit::Lines(1)),
+                        },
+                        Point::new(plate.x + 10.0, plate.center_y()),
+                        on,
+                        clip,
+                    );
+                }
+                if floating {
+                    self.draw_header(r, pane, rect, clip, theme, hover, (ground, ink), Some(radius));
+                } else if let (Some(word), false) = (copying, look.header()) {
+                    // Show copy-mode badge at top of pane when headers are hidden.
+                    let width = (text_width(word, 11.0) + 16.0).min((body.width - 16.0).max(0.0));
+                    if width >= BADGE_MIN {
+                        let bounds = Rectangle { x: body.x + 8.0, y: body.y + 6.0, width, height: HEADER - 16.0 };
+                        rounded(r, bounds, accent, c.radius_xl());
+                        label(r, word, bounds.x + 8.0, bounds.center_y(), width - 12.0, 11.0, c.on_accent_color().into(), clip);
+                    }
+                }
+                outline(r);
+            });
+        };
         let Some(frame) = &pane.frame else {
-            if floating {
-                self.draw_header(r, pane, rect, clip, theme, hover, (ground, ink), Some(radius));
-            }
-            outline(r);
+            overlay(r);
             return;
         };
         let origin = self.origin(rect);
-        let visible = ((inset.inner(rect).height / m.cell.height).floor().max(1.0) as usize).max(1);
+        let visible = rows_in(inset.inner(rect).height, m.cell.height);
         // A pane someone else sized may be taller than our view: the core says which rows to show.
         let first = frame.first_row(visible);
         let cell = |col: usize, row: usize, cols: usize| Rectangle {
@@ -1889,7 +2006,7 @@ impl<M> Grid<'_, M> {
                     fill(r, cell(start, y, x - start), Color { a, ..color(bg) });
                 }
             }
-            if let Some((a, b)) = frame.selection(y) {
+            if let Some((a, b)) = frame.selection(y).filter(|_| !row.is_empty()) {
                 // Batch contiguous cells sharing the same selection fill color.
                 let end = b.min(row.len().saturating_sub(1));
                 let mut x = a;
@@ -1946,10 +2063,13 @@ impl<M> Grid<'_, M> {
         }
         // Underline the hovered link in its first cell's color.
         if let Some(link) = link {
-            let start = frame.row(usize::from(link.start.1)).nth(usize::from(link.start.0));
+            // The link was found on an earlier frame, which may have had more rows.
+            let start = (usize::from(link.start.1) < frame.row_count())
+                .then(|| frame.row(usize::from(link.start.1)).nth(usize::from(link.start.0)))
+                .flatten();
             let ink = color(start.map_or(frame.fg(), |c| c.fg()));
             for (y, a, b) in link_spans(link, frame.cols(), first, visible) {
-                let span = cell(usize::from(a), y + first, usize::from(b - a) + 1);
+                let span = cell(usize::from(a), y + first, usize::from(b.saturating_sub(a)) + 1);
                 fill(r, Rectangle { y: span.y + span.height - 2.0, height: 1.0, ..span }, ink);
             }
         }
@@ -1994,59 +2114,7 @@ impl<M> Grid<'_, M> {
             }
         }
         self.draw_sprites(r, &sprites, body, m);
-        if !pane.focused && look.inactive_text < 1.0 {
-            rounded(r, body, Color { a: 1.0 - look.inactive_text, ..ground }, lower);
-        }
-        // A pane being closed only dims: its program has ended, and words would flash.
-        let closing = self.tab.closing || self.tab.closing_panes.contains(&pane.block);
-        if closing {
-            rounded(r, body, Color { a: 0.45, ..Color::from(c.bg_color()) }, lower);
-        } else if let Some(notice) = notice {
-            if pane.link == PaneLink::Paused {
-                rounded(r, body, Color { a: 0.45, ..Color::from(c.bg_color()) }, lower);
-                // Pattern and words, not just colour: this screen is only the last one seen.
-                let mut y = body.y + 12.0;
-                while y < body.y + body.height {
-                    fill(r, Rectangle { y, height: 1.0, ..body }, Color { a: 0.25, ..on });
-                    y += 12.0;
-                }
-            }
-            let plate = Rectangle {
-                x: body.x + 12.0,
-                y: body.y + 12.0,
-                width: (body.width - 24.0).clamp(0.0, 300.0),
-                height: HEADER,
-            };
-            rounded(r, plate, c.primary_component_color().into(), c.radius_s());
-            use cosmic::iced::advanced::text::{self, Renderer as _};
-            r.fill_text(
-                text::Text {
-                    content: notice.to_owned(),
-                    bounds: plate.size(),
-                    size: 12.0.into(),
-                    line_height: text::LineHeight::default(),
-                    font: cosmic::font::default(),
-                    align_x: text::Alignment::Left,
-                    align_y: cosmic::iced::alignment::Vertical::Center,
-                    shaping: text::Shaping::Advanced,
-                    wrapping: text::Wrapping::None,
-                    ellipsize: text::Ellipsize::End(text::EllipsizeHeightLimit::Lines(1)),
-                },
-                Point::new(plate.x + 10.0, plate.center_y()),
-                on,
-                clip,
-            );
-        }
-        if floating {
-            self.draw_header(r, pane, rect, clip, theme, hover, (ground, ink), Some(radius));
-        } else if let (Some(word), false) = (copying, look.header()) {
-            // Show copy-mode badge at top of pane when headers are hidden.
-            let width = (text_width(word, 11.0) + 16.0).min((body.width - 16.0).max(0.0));
-            let bounds = Rectangle { x: body.x + 8.0, y: body.y + 6.0, width, height: HEADER - 16.0 };
-            rounded(r, bounds, accent, c.radius_xl());
-            label(r, word, bounds.x + 8.0, bounds.center_y(), width - 12.0, 11.0, c.on_accent_color().into(), clip);
-        }
-        outline(r);
+        overlay(r);
     }
 
     /// Draw the "Ctrl+click to open" tooltip below the link (or above it on the bottom rows)
@@ -2056,7 +2124,7 @@ impl<M> Grid<'_, M> {
         let Some(frame) = &pane.frame else { return };
         let at = area(self.cache, self.metrics, pane, bounds);
         let (origin, cell) = (at.rect.position(), at.cell);
-        let visible = (at.rect.height / cell.height).floor().max(1.0) as usize;
+        let visible = rows_in(at.rect.height, cell.height);
         let spans = link_spans(&h.link, frame.cols(), at.first, visible);
         let (Some(top), Some(bottom)) = (spans.first(), spans.last()) else { return };
         let c = theme.cosmic();
@@ -2126,7 +2194,9 @@ impl<M> Grid<'_, M> {
         if icons > 0 && end - title > 23.0 + 60.0 {
             use cosmic::iced::advanced::svg::Renderer as _;
             let icon = crate::icons::of(&pane.program);
-            let tint = if color.colors(pane.focused, true) { icon.tint(c.is_dark) } else { on };
+            // Every pane here is on screen, with the focused one's icon first, tinted for the
+            // header's own ground (which follows terminal colors rather than the desktop theme).
+            let tint = if color.colors(true, pane.focused) { icon.tint(lightness(ground) < lightness(ink)) } else { on };
             let at = Rectangle { x: title, y: middle - 7.5, width: 15.0, height: 15.0 };
             r.draw_svg(svg::Svg::new(icon.glyph_handle().clone()).color(tint), at, clip);
             title += 23.0;
@@ -2134,12 +2204,15 @@ impl<M> Grid<'_, M> {
         if let Some((_, word)) = self.copy.as_ref().filter(|(b, _)| *b == pane.block) {
             let (room, wanted) = ((end - title - 60.0).max(0.0), text_width(word, 11.0) + 16.0);
             let width = wanted.min(room);
-            let bounds = Rectangle { x: title, y: rect.y + 8.0, width, height: HEADER - 16.0 };
-            rounded(r, bounds, accent, c.radius_xl());
-            // Avoid truncating the copy-mode badge unless the header is too narrow.
-            let cut = if wanted <= room { word.chars().count() as f32 * 11.0 } else { width - 12.0 };
-            label(r, word, bounds.x + 8.0, middle, cut.max(0.0), 11.0, c.on_accent_color().into(), clip);
-            title += width + 8.0;
+            // Too narrow for a letter: no badge, and the title keeps its place.
+            if width >= BADGE_MIN {
+                let bounds = Rectangle { x: title, y: rect.y + 8.0, width, height: HEADER - 16.0 };
+                rounded(r, bounds, accent, c.radius_xl());
+                // Avoid truncating the copy-mode badge unless the header is too narrow.
+                let cut = if wanted <= room { word.chars().count() as f32 * 11.0 } else { width - 12.0 };
+                label(r, word, bounds.x + 8.0, middle, cut.max(0.0), 11.0, c.on_accent_color().into(), clip);
+                title += width + 8.0;
+            }
         }
         label(r, &pane.title, title, middle, (end - title - 8.0).max(0.0), 14.0, on, clip);
         if busy {
@@ -2161,7 +2234,7 @@ impl<M> Grid<'_, M> {
 
 /// Computes cursor bounds and corner radius inside cell `b`. Bar and underline cursors snap
 /// thickness to whole screen pixels (at least 1) and round into a pill, while blocks keep the
-/// cell and use `corner`. Radius is 0 unless Rounded cursor is enabled.
+/// cell and use `corner`. Radius is 0 unless the cursor's Rounded corners is on.
 fn cursor_mark(b: Rectangle, shape: CursorShape, term: TermLook, scale: f32, corner: f32) -> (Rectangle, f32) {
     let thick = (term.cursor_thickness.px() * scale).round().max(1.0) / scale;
     let (mark, radius) = match shape {
@@ -2181,15 +2254,25 @@ fn rounded(r: &mut Renderer, bounds: Rectangle, c: Color, radius: [f32; 4]) {
     r.fill_quad(renderer::Quad { bounds, border, ..Default::default() }, Background::Color(c));
 }
 
+/// Relative luminance of an opaque color.
+fn lightness(color: Color) -> f32 {
+    let [r, g, b, _] = color.into_rgba8();
+    crate::contrast::luminance(u32::from_be_bytes([0, r, g, b]))
+}
+
 /// One line of header text, centred on `middle` and cut to `width`: the renderer wraps rather
 /// than ellipsizes, whatever it is asked.
 #[allow(clippy::too_many_arguments)]
 fn label(r: &mut Renderer, text: &str, x: f32, middle: f32, width: f32, size: f32, color: Color, clip: Rectangle) {
     use cosmic::iced::advanced::text::{self, Renderer as _};
+    // Room for no letter draws none: one would spill out of a narrow badge or header.
     let fit = (width / (size * 0.56)).max(0.0) as usize;
+    if fit == 0 {
+        return;
+    }
     r.fill_text(
         text::Text {
-            content: rex_backend::plain(text, fit.max(1)),
+            content: rex_backend::plain(text, fit),
             bounds: Size::new(width + size * 2.0, HEADER),
             size: size.into(),
             line_height: text::LineHeight::default(),
@@ -2767,6 +2850,37 @@ mod tests {
     }
 
     #[test]
+    fn compact_split_rules_fill_every_gap_once() {
+        let look = PaneLook { compact: true, ..PaneLook::default() };
+        let layouts: [&[[f64; 4]]; 3] = [
+            &[[0.0, 0.0, 0.5, 0.5], [0.5, 0.0, 0.5, 0.5], [0.0, 0.5, 0.5, 0.5], [0.5, 0.5, 0.5, 0.5]],
+            &[[0.0, 0.0, 0.4, 1.0], [0.4, 0.0, 0.6, 0.3], [0.4, 0.3, 0.6, 0.7]],
+            &[[0.0, 0.0, 1.0 / 3.0, 1.0], [1.0 / 3.0, 0.0, 1.0 / 3.0, 1.0], [2.0 / 3.0, 0.0, 1.0 / 3.0, 1.0]],
+        ];
+        for scale in [1.0, 1.5, 2.0] {
+            let m = Metrics { size: 14.0, cell: Size::new(8.0, 18.0), scale, line: 1.0, icon: 12.0, letter: 0.0, term: TermLook::default(), weights: None };
+            let b = Rectangle::new(Point::new(10.0, 20.0), Size::new(301.0, 199.0));
+            for layout in layouts {
+                let mut drawn = Vec::new();
+                for &at in layout {
+                    let rect = pane_rect(m, &look, at, b);
+                    drawn.extend(split_rules(m, at, b, rect));
+                    drawn.push(rect);
+                }
+                // Every screen pixel of the panes' area is a pane or a rule, and only one.
+                let px = |n: f32| (n * scale) as usize;
+                for row in px(b.y)..px(b.y + b.height) {
+                    for col in px(b.x)..px(b.x + b.width) {
+                        let at = Point::new((col as f32 + 0.5) / scale, (row as f32 + 0.5) / scale);
+                        let hits = drawn.iter().filter(|r| r.contains(at)).count();
+                        assert_eq!(hits, 1, "pixel {col},{row} at scale {scale} in {layout:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_pointer_finds_its_cell_and_a_drag_past_the_edge_stays_on_the_grid() {
         let panes = rex_backend::demo::Demo::new().panes();
         let pane = panes[0].clone();
@@ -3241,7 +3355,8 @@ mod tests {
 
     #[test]
     fn only_sure_single_cells_join_a_run() {
-        assert!(on_grid("a") && on_grid("é") && on_grid("─") && on_grid(""));
+        assert!(on_grid("a") && on_grid("é") && on_grid(""));
+        assert!((0x2500..=0x259f).filter_map(char::from_u32).all(|c| Sprite::of(c).is_some()), "box drawing is a sprite, never text");
         assert!(is_icon("\u{e0a0}") && is_icon("\u{f0001}") && !is_icon("a") && !is_icon("─") && !is_icon(""));
         assert!(!on_grid("日") && !on_grid("🙂") && !on_grid("e\u{301}") && !on_grid("\u{e0b0}"));
     }

@@ -33,11 +33,12 @@ const SESSION_LABEL_MAX: usize = 64;
 const LINK_WAIT: Duration = Duration::from_secs(8);
 const UNNAMED_SESSION: &str = "the server did not say which session it made";
 
-/// Default cursor shape and the terminals already notified, keyed by `(block, model_ptr)`.
+/// Default cursor shape and the terminals already notified.
 #[derive(Default)]
 struct Cursor {
     shape: crate::CursorShape,
-    told: HashSet<(String, usize)>,
+    /// The terminal connection (its model's address) told, by block.
+    told: HashMap<String, usize>,
 }
 
 /// Tracks visible-pane ownership claims per window focus (matching Rex's `claim_visible`).
@@ -69,10 +70,10 @@ impl Claims {
         let session = m.selected.clone()?;
         let mut due = Vec::new();
         for block in m.window()?.layers.iter().flat_map(|l| &l.blocks) {
-            if let Some(id) = &block.block_id
-                && self.seen.insert(id.clone())
-                && block.owner.as_deref() != Some(m.client_id.as_str())
-            {
+            // Looked up first: inserting would copy every pane's id on every snapshot.
+            let Some(id) = block.block_id.as_ref().filter(|id| !self.seen.contains(*id)) else { continue };
+            self.seen.insert(id.clone());
+            if block.owner.as_deref() != Some(m.client_id.as_str()) {
                 due.push(id.clone());
             }
         }
@@ -224,14 +225,10 @@ macro_rules! both {
 }
 
 impl Host {
-    /// Connect in the background and keep reconnecting; for [`crate::boxes::LOCAL`], run shells
-    /// here instead. Never starts or stops a server, and never creates or destroys a session on
-    /// one.
-    pub fn connect(endpoint: String, session: Option<String>) -> Self {
-        Self::connect_themed(endpoint, session, None)
-    }
-    /// Like [`Host::connect`], declaring initial terminal colors on connect.
-    pub fn connect_themed(endpoint: String, session: Option<String>, theme: Option<&crate::Colors>) -> Self {
+    /// Connect in the background and keep reconnecting, declaring `theme`'s terminal colors on
+    /// connect (or run local shells for [`crate::boxes::LOCAL`]). Never starts or stops a
+    /// server, and never creates or destroys a session on one.
+    pub fn connect(endpoint: String, session: Option<String>, theme: Option<&crate::Colors>) -> Self {
         if endpoint == crate::boxes::LOCAL {
             let local = crate::local::Local::start(next_serial());
             local.set_theme(theme);
@@ -261,7 +258,7 @@ impl Host {
     }
     /// Create a new session with a single shell, using `label` if provided or a generated name. Sent once, never retried.
     pub fn new_session(&self, label: Option<&str>) {
-        let label = label.map(|l| crate::plain(l.trim(), SESSION_LABEL_MAX)).filter(|l| !l.is_empty());
+        let label = crate::model::text(label, SESSION_LABEL_MAX);
         match &self.0 {
             Kind::Rex(h) => match h.folder() {
                 None => h.send(HostCommand::CreateSession { label, shell: h.shell() }),
@@ -305,17 +302,18 @@ impl Host {
             h.send(HostCommand::UndoClose { epoch });
         }
     }
-    /// Whether this connected Rex host supports Undo close.
+    /// Whether this connected Rex host supports Undo close. The UI reads [`Snapshot::can_undo_close`].
     pub fn can_undo_close(&self) -> bool {
-        let Kind::Rex(h) = &self.0 else { return false };
-        let m = h.core.model.lock().expect("host model");
-        m.connected && m.protocol.api_revision_at_least(UNDO_CLOSE_MIN_API_REVISION)
+        self.supports(UNDO_CLOSE_MIN_API_REVISION)
     }
     /// Whether this connected Rex host supports moving a tab to another session (API 22+).
     pub fn can_transfer_tab(&self) -> bool {
+        self.supports(TRANSFER_WINDOW_MIN_API_REVISION)
+    }
+    fn supports(&self, revision: u32) -> bool {
         let Kind::Rex(h) = &self.0 else { return false };
         let m = h.core.model.lock().expect("host model");
-        m.connected && m.protocol.api_revision_at_least(TRANSFER_WINDOW_MIN_API_REVISION)
+        m.connected && m.protocol.api_revision_at_least(revision)
     }
     /// Move a tab (with its running programs) to the end of another session on this host.
     /// The source session stays open with no tabs if this was its last tab.
@@ -339,10 +337,23 @@ impl Host {
             h.set_in_front(on);
         }
     }
+    /// List every session's tabs ([`Session::tabs`](crate::Session::tabs)) from now on, or stop.
+    /// A Rex server's sessions not on screen are read in the background with `session.view`,
+    /// which neither opens them nor takes a pane's size. Local shells always list theirs.
+    pub fn list_tabs(&self, on: bool) {
+        if let Kind::Rex(h) = &self.0 {
+            h.list_tabs(on);
+        }
+    }
     pub fn reconnect(&self) {
         if let Kind::Rex(h) = &self.0 {
             h.reconnect();
         }
+    }
+    /// Why this Rex host is not connected, read without taking what a snapshot hands over once.
+    pub fn problem(&self) -> Option<crate::Problem> {
+        let Kind::Rex(h) = &self.0 else { return None };
+        h.problem()
     }
     /// Reconnect this pane's terminal stream (no-op for local shells).
     pub fn reconnect_pane(&self, block: &str) {
@@ -421,7 +432,7 @@ impl Host {
 
 /// Strip control characters and bound a search query to 1000 chars.
 pub(crate) fn search_text(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).take(1000).collect()
+    crate::model::typed(text, 1000)
 }
 
 /// One step of a pointer selection as the core's selection controller takes it, numbered after
@@ -483,6 +494,22 @@ pub(crate) fn next_revision(selections: &Mutex<HashMap<String, (u64, Option<sele
     *revision
 }
 
+/// Panes typing has taken on one connection: a reconnect, however quickly it comes back, starts afresh.
+#[derive(Default)]
+struct Taken {
+    epoch: u64,
+    blocks: HashSet<String>,
+}
+
+impl Taken {
+    fn on(&mut self, epoch: u64) -> &mut HashSet<String> {
+        if self.epoch != epoch {
+            *self = Self { epoch, blocks: HashSet::new() };
+        }
+        &mut self.blocks
+    }
+}
+
 struct Remote {
     /// Distinguishes this connection's wakes from an earlier one to the same box.
     serial: u64,
@@ -496,7 +523,7 @@ struct Remote {
     terminals: Mutex<HashMap<String, Connection>>,
     navigation: Mutex<u64>,
     /// Panes typing has taken, once each until they are sized here.
-    taken: Mutex<HashSet<String>>,
+    taken: Mutex<Taken>,
     claims: Mutex<Claims>,
     cursor: Mutex<Cursor>,
     /// What new sessions, tabs and splits start, else the server user's login shell.
@@ -514,6 +541,8 @@ struct Remote {
     selections: Mutex<HashMap<String, (u64, Option<selection::Input>)>>,
     prompts: Mutex<Prompts>,
     actions: Mutex<Listed>,
+    /// Whether every session's tabs are listed, and the sessions the core was last asked to read.
+    listing: Mutex<(bool, HashSet<String>)>,
 }
 
 /// Cached server actions parsed once per keymap reply.
@@ -565,6 +594,39 @@ impl Remote {
             selections: Mutex::default(),
             prompts: Mutex::default(),
             actions: Mutex::default(),
+            listing: Mutex::default(),
+        }
+    }
+
+    fn list_tabs(&self, on: bool) {
+        let mut listing = self.listing.lock().expect("listing");
+        if listing.0 == on {
+            return;
+        }
+        listing.0 = on;
+        if !on && !listing.1.is_empty() {
+            listing.1.clear();
+            self.send(HostCommand::PrefetchViews(HashSet::new()));
+        }
+        drop(listing);
+        // Asked now rather than at the next snapshot: a quiet box may not wake for a while.
+        if on {
+            let m = self.core.model.lock().expect("host model");
+            self.read_tabs(m.sessions.iter().map(|s| s.session_id.as_str()));
+        }
+    }
+
+    /// Ask the core to read the views of all of `sessions` while tabs are listed.
+    fn read_tabs<'s>(&self, sessions: impl Iterator<Item = &'s str>) {
+        let mut listing = self.listing.lock().expect("listing");
+        if !listing.0 {
+            return;
+        }
+        // Compared before copying: this runs on every snapshot while tabs are listed.
+        let wanted: Vec<&str> = sessions.collect();
+        if wanted.len() != listing.1.len() || wanted.iter().any(|s| !listing.1.contains(*s)) {
+            listing.1 = wanted.into_iter().map(str::to_owned).collect();
+            self.send(HostCommand::PrefetchViews(listing.1.clone()));
         }
     }
 
@@ -624,10 +686,19 @@ impl Remote {
         empty && !shown.1.is_empty() && shown.1.iter().all(|b| self.input.state.exited(b))
     }
 
+    fn problem(&self) -> Option<crate::Problem> {
+        self.problem_in(&self.core.model.lock().expect("host model"))
+    }
+
+    fn problem_in(&self, live: &HostModel) -> Option<crate::Problem> {
+        let problem = live.ssh_problem.as_ref().filter(|_| !live.connected)?;
+        Some(crate::Problem::from_core(problem, self.target.as_ref()?))
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         // Built under the core's lock, without copying its model: this runs on every screen
         // update, and a model holds every session, layout and status on the box.
-        let (mut snapshot, terminals, performs, due) = {
+        let (mut snapshot, terminals, performs, due, epoch) = {
             let mut live = self.core.model.lock().expect("host model");
             // Queues the core hands over once. Requests from other clients are refused below.
             let performs = std::mem::take(&mut live.performs);
@@ -638,11 +709,14 @@ impl Remote {
             // Re-check focus/visibility in case the active pane or session changed since the core queued it.
             let copy = live.clipboard.take().filter(|c| clipboard::accepts(&live, &c.session, &c.block));
             let mut snapshot = Snapshot::new(&live);
+            if self.listing.lock().expect("listing").0 {
+                snapshot.list_tabs(&live);
+            }
             snapshot.copied = copy.map(|c| c.text);
             snapshot.bells = crate::model::bells(&live, bells);
             snapshot.notices = crate::model::notices(&live, notices);
             snapshot.queued = crate::actions::queued(queued);
-            snapshot.prompt = prompts.asked(live.connection_epoch, Instant::now());
+            snapshot.prompt = prompts.asked(live.connected.then_some(live.connection_epoch), Instant::now());
             drop(prompts);
             let mut actions = self.actions.lock().expect("actions");
             let keymap = live.keymap.as_ref().filter(|_| live.connected);
@@ -654,16 +728,11 @@ impl Remote {
             drop(actions);
             let due = self.claims.lock().expect("claims").due(&live);
             snapshot.ended = self.ended(&live, snapshot.no_tabs);
-            if !live.connected {
-                snapshot.problem = live
-                    .ssh_problem
-                    .as_ref()
-                    .zip(self.target.as_ref())
-                    .map(|(p, t)| crate::Problem::from_core(p, t));
-            }
-            (snapshot, live.terminals.clone(), performs, due)
+            snapshot.problem = self.problem_in(&live);
+            (snapshot, live.terminals.clone(), performs, due, live.connection_epoch)
         };
         self.take(due);
+        self.read_tabs(snapshot.sessions.iter().map(|s| s.id.as_str()));
         for p in performs {
             self.send(HostCommand::PerformReply {
                 epoch: p.epoch,
@@ -690,6 +759,9 @@ impl Remote {
             }
         }
         drop(predictors);
+        // A pane sized here, gone from the screen, or from before a reconnect is taken again on its next key.
+        (self.taken.lock().expect("taken").on(epoch))
+            .retain(|block| snapshot.connected && snapshot.panes.iter().any(|p| &p.block == block && p.size != Size::Here));
         if snapshot.connected && snapshot.notice.is_none() {
             snapshot.notice = self.input.take_notice();
         }
@@ -709,9 +781,14 @@ impl Remote {
         let mut cursor = self.cursor.lock().expect("cursor");
         let Cursor { shape, told } = &mut *cursor;
         let at = |c: &Connection| Arc::as_ptr(&c.model) as usize;
-        told.retain(|(block, was)| terminals.get(block).is_some_and(|c| at(c) == *was));
+        told.retain(|block, was| terminals.get(block).is_some_and(|c| at(c) == *was));
         for (block, c) in terminals {
-            if told.insert((block.clone(), at(c))) && *shape != crate::CursorShape::Block {
+            // Looked up first: inserting would copy every block's name on every snapshot.
+            if told.get(block) == Some(&at(c)) {
+                continue;
+            }
+            told.insert(block.clone(), at(c));
+            if *shape != crate::CursorShape::Block {
                 let _ = c.commands.try_send(Command::CursorStyle(shape.core()));
             }
         }
@@ -723,7 +800,7 @@ impl Remote {
         cursor.told.clear();
         for (block, c) in self.terminals.lock().expect("terminals").iter() {
             let _ = c.commands.try_send(Command::CursorStyle(shape.core()));
-            cursor.told.insert((block.clone(), Arc::as_ptr(&c.model) as usize));
+            cursor.told.insert(block.clone(), Arc::as_ptr(&c.model) as usize);
         }
     }
 
@@ -763,17 +840,19 @@ impl Remote {
     }
 
     pub fn set_in_front(&self, on: bool) {
+        // The model's lock before the claims', as in `snapshot`.
         let due = {
+            let live = self.core.model.lock().expect("host model");
             let mut claims = self.claims.lock().expect("claims");
             claims.set_in_front(on);
-            claims.due(&self.core.model.lock().expect("host model"))
+            claims.due(&live)
         };
         self.take(due);
     }
 
     /// Send input to a live pane, claiming ownership on presses (`claims`) and dropping input when offline.
     fn type_into(&self, block: &str, method: &'static str, mut payload: Value, claims: bool) -> bool {
-        let (session, size) = {
+        let (session, size, epoch) = {
             let m = self.core.model.lock().expect("host model");
             let Some(session) = m.selected.clone() else { return false };
             let live = m.connected
@@ -785,7 +864,7 @@ impl Remote {
                 return false;
             }
             let size = size(&m, &session, block);
-            (session, size)
+            (session, size, m.connection_epoch)
         };
         payload["session_id"] = json!(session);
         payload["block_id"] = json!(block);
@@ -798,6 +877,7 @@ impl Remote {
         self.scroll(block, TO_BOTTOM);
         // Once until the server says it is sized here, not on every key on the way.
         let mut taken = self.taken.lock().expect("taken");
+        let taken = taken.on(epoch);
         if size == Size::Here {
             taken.remove(block);
         } else if taken.insert(block.to_owned()) {
@@ -881,7 +961,7 @@ impl Remote {
         self.upload_files(block, vec![rex_rune::upload::File::bytes(name, bytes)])
     }
     fn upload_files(&self, block: &str, files: Vec<rex_rune::upload::File>) -> bool {
-        let Some(session) = self.live(block) else { return false };
+        let Some(session) = self.live(block).filter(|_| !files.is_empty()) else { return false };
         self.send(HostCommand::Upload { session, block: block.to_owned(), files });
         true
     }
@@ -1140,7 +1220,7 @@ mod tests {
 
     #[test]
     fn an_unreachable_server_reports_disconnected_and_shuts_down() {
-        let host = Host::connect("unix:///nonexistent/rex-test.sock".into(), None);
+        let host = Host::connect("unix:///nonexistent/rex-test.sock".into(), None, None);
         let wake = host.wakes().remove(0).signal;
         let _ = wake.recv_timeout(Duration::from_secs(5));
         let s = host.snapshot();
@@ -1207,6 +1287,7 @@ mod tests {
             selections: Mutex::default(),
             prompts: Mutex::default(),
             actions: Mutex::default(),
+            listing: Mutex::default(),
         };
         host.snapshot();
         (host, sent, typed)
@@ -1235,6 +1316,36 @@ mod tests {
     }
 
     #[test]
+    fn every_sessions_tabs_are_read_only_while_listed() {
+        let (host, sent, _) = intercepted(None, true);
+        {
+            let mut m = host.core.model.lock().unwrap();
+            for (id, label) in [("session:a", "a"), ("session:b", "b")] {
+                m.sessions.push(serde_json::from_value(json!({"session_id": id, "label": label})).unwrap());
+            }
+        }
+        let asked = || -> Vec<HashSet<String>> {
+            sent.try_iter().filter_map(|c| if let HostCommand::PrefetchViews(s) = c { Some(s) } else { None }).collect()
+        };
+        let tabs = |snapshot: Snapshot| -> Vec<Option<Vec<String>>> {
+            snapshot.sessions.into_iter().map(|s| s.tabs.map(|t| t.into_iter().map(|t| t.id).collect())).collect()
+        };
+        assert_eq!(tabs(host.snapshot()), [None, None], "not listed until asked");
+        assert!(asked().is_empty());
+        host.list_tabs(true);
+        let all: HashSet<String> = ["session:a".to_owned(), "session:b".to_owned()].into();
+        assert_eq!(asked(), [all], "every session is asked for at once, without waiting for a snapshot");
+        assert_eq!(tabs(host.snapshot()), [Some(vec!["window:1".to_owned()]), None], "a read view lists its tabs");
+        host.list_tabs(true);
+        host.snapshot();
+        assert!(asked().is_empty(), "nothing new to ask for");
+        host.list_tabs(false);
+        host.list_tabs(false);
+        assert_eq!(asked(), [HashSet::new()], "reading stops, once");
+        assert_eq!(tabs(host.snapshot()), [None, None]);
+    }
+
+    #[test]
     fn typing_takes_a_pane_sized_elsewhere_or_by_nobody_once() {
         for owner in [Some("client:mac"), None] {
             let (host, sent, mut typed) = intercepted(owner, true);
@@ -1254,6 +1365,9 @@ mod tests {
             assert_eq!(methods.len(), 104, "three wheel lines, 100 keys and a paste");
             assert!(methods[3..103].iter().all(|m| *m == "client.key"));
             assert!(methods[..3].iter().chain(&methods[103..]).all(|m| *m == "block.event"));
+            host.core.model.lock().unwrap().connection_epoch += 1;
+            host.key("block:1", &press());
+            assert_eq!(takes(&sent), [["block:1"]], "again after a reconnect, even one no snapshot saw");
         }
         let (host, sent, _typed) = intercepted(Some("client:me"), true);
         host.key("block:1", &press());
@@ -1465,6 +1579,16 @@ mod tests {
     }
 
     #[test]
+    fn asking_why_a_box_is_down_leaves_what_a_snapshot_hands_over_once() {
+        let (remote, _sent, _typed) = intercepted(None, true);
+        remote.core.model.lock().unwrap().bells.push(("session:a".into(), "block:1".into()));
+        let host = Host(Kind::Rex(Box::new(remote)));
+        assert_eq!(host.problem(), None, "connected");
+        assert_eq!(host.snapshot().bells, [("session:a".to_owned(), "window:1".to_owned())], "the bell is still there");
+        assert!(host.snapshot().bells.is_empty(), "and handed over once");
+    }
+
+    #[test]
     fn closes_are_held_for_undo_as_long_as_set_and_final_when_off() {
         let (remote, sent, _typed) = intercepted(None, true);
         remote.core.model.lock().unwrap().connection_epoch = 7;
@@ -1508,7 +1632,7 @@ mod tests {
             ("session:a", "window:2", "session:b")
         );
         assert_eq!(request.before_window_id, None, "to the end");
-        assert!(!Host::connect(crate::boxes::LOCAL.into(), None).can_transfer_tab(), "shells here stay where they are");
+        assert!(!Host::connect(crate::boxes::LOCAL.into(), None, None).can_transfer_tab(), "shells here stay where they are");
     }
 
     fn pointer(x: u16, y: u16) -> Pointer {

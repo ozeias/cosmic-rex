@@ -85,13 +85,25 @@ impl Settings {
         KEYS.into_iter().zip(self.values().into_iter().zip(old.values())).filter(|(_, (a, b))| a != b).map(|(k, (a, _))| (k, a))
     }
 
-    const fn wants(self, state: AgentState) -> bool {
+    /// Whether `state` sends a system notification of its own.
+    pub const fn wants(self, state: AgentState) -> bool {
         match state {
             AgentState::Working => self.working,
             AgentState::Blocked => self.blocked,
             AgentState::Error => self.error,
             AgentState::Done => self.done,
             AgentState::Idle => false,
+        }
+    }
+
+    /// These settings with `state`'s own notification turned `on`.
+    pub const fn wanting(self, state: AgentState, on: bool) -> Self {
+        match state {
+            AgentState::Working => Self { working: on, ..self },
+            AgentState::Blocked => Self { blocked: on, ..self },
+            AgentState::Error => Self { error: on, ..self },
+            AgentState::Done => Self { done: on, ..self },
+            AgentState::Idle => self,
         }
     }
 }
@@ -176,12 +188,13 @@ impl Tracker {
         (news, in_sight)
     }
 
+    // Asked for every tab on every view, of sets that hold a few tabs: a scan, not a key built to look up.
     pub fn unseen(&self, id: &str, window: &str) -> bool {
-        self.unseen_done.contains(&(id.to_owned(), window.to_owned()))
+        self.unseen_done.iter().any(|(b, w)| b == id && w == window)
     }
 
     pub fn bell(&self, id: &str, window: &str) -> bool {
-        self.bells.contains(&(id.to_owned(), window.to_owned()))
+        self.bells.iter().any(|(b, w)| b == id && w == window)
     }
 
     /// Track connection problems for box `id`, notifying only if it connected earlier in this run.
@@ -249,6 +262,18 @@ pub fn word(tab: &TabActivity, unseen_done: bool, bell: bool, working: bool) -> 
             None if working && tab.state == AgentState::Working => Some(("Working".into(), Tone::Muted)),
             _ => None,
         },
+    }
+}
+
+/// How pressing a tab's word is, most first: needs you, then Error, then Bell or Paused, then an
+/// unseen Done, then Working.
+pub fn rank(tab: &TabActivity, tone: Tone) -> u8 {
+    match (tab.state, tone) {
+        (AgentState::Blocked, _) => 0,
+        (_, Tone::Danger) => 1,
+        (_, Tone::Warning) => 2,
+        (_, Tone::Accent) => 3,
+        (_, Tone::Muted) => 4,
     }
 }
 
@@ -344,6 +369,21 @@ mod tests {
             since: None,
             icon: Default::default(),
         }
+    }
+
+    #[test]
+    fn needs_you_outranks_an_error_a_bell_a_done_and_working() {
+        let ranked = |t: &TabActivity, unseen, bell| word(t, unseen, bell, true).map(|(_, tone)| rank(t, tone));
+        let paused = TabActivity { progress: Some(Progress::Paused(Some(40))), ..tab("p", Idle, true) };
+        let order = [
+            ranked(&tab("b", Blocked, true), false, false),
+            ranked(&tab("e", Error, true), false, false),
+            ranked(&tab("i", Idle, true), false, true),
+            ranked(&paused, false, false),
+            ranked(&tab("d", Done, true), true, false),
+            ranked(&tab("w", Working, true), false, false),
+        ];
+        assert_eq!(order, [Some(0), Some(1), Some(2), Some(2), Some(3), Some(4)]);
     }
 
     fn snapshot(epoch: u64, tabs: Vec<TabActivity>) -> Snapshot {

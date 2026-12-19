@@ -50,6 +50,7 @@ pub struct Note {
     pub replace: bool,
 }
 
+#[derive(Clone)]
 pub enum Command {
     Send(Note),
     /// Close any notification posted for this now-visible tab.
@@ -266,7 +267,15 @@ impl Desk {
             return None;
         }
         let test = matches!(command, Command::Test);
-        let result = self.apply(command).await;
+        let again = (self.bus.is_some() && !matches!(command, Command::Seen(_))).then(|| command.clone());
+        let mut result = self.apply(command).await;
+        // A restarted daemon leaves the pinned name dead: reconnect once instead of dropping this notice.
+        if let Some(command) = again
+            && result.as_ref().is_err_and(|e| !answered(e))
+        {
+            self.forget();
+            result = self.apply(command).await;
+        }
         if let Err(e) = &result {
             eprintln!("desktop notification not sent: {e}");
             if !answered(e) {

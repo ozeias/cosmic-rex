@@ -27,8 +27,9 @@ impl TryFrom<(Vec<u8>, String)> for Copied {
 /// Extract local file paths in order, skipping non-file entries (web URLs, remote hosts, GNOME's copy/cut header).
 pub fn paths(data: &[u8]) -> Result<Vec<PathBuf>, String> {
     let text = std::str::from_utf8(data).map_err(|_| "The file list could not be read.".to_owned())?;
+    // One past the limit is enough to refuse, without decoding the rest of a huge list.
     let paths: Vec<PathBuf> =
-        text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).filter_map(local).collect();
+        text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).filter_map(local).take(MAX_FILES + 1).collect();
     if paths.len() > MAX_FILES {
         return Err(format!("At most {MAX_FILES} files can be sent at a time."));
     }
@@ -61,8 +62,9 @@ fn decode(text: &str) -> Option<Vec<u8>> {
     let mut bytes = text.bytes();
     while let Some(b) = bytes.next() {
         if b == b'%' {
-            let hex = [bytes.next()?, bytes.next()?];
-            out.push(u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?);
+            // Exactly two hex digits (from_str_radix would also take a sign, as in `%+f`).
+            let digit = |b: Option<u8>| char::from(b?).to_digit(16);
+            out.push((digit(bytes.next())? * 16 + digit(bytes.next())?) as u8);
         } else {
             out.push(b);
         }
@@ -87,7 +89,7 @@ mod tests {
     #[test]
     fn skips_what_is_not_a_file_here() {
         let list = "copy\nhttps://example.com/a.png\nfile://otherbox/tmp/a\nfile:///tmp/q?x=1\nfile:///tmp/f#top\n\
-                    file://tmp\nfile:relative\nfile:///tmp/bad%zz\nfile:///tmp/cut%2\nfile:///tmp/nul%00x\nfile:///tmp/ok";
+                    file://tmp\nfile:relative\nfile:///tmp/bad%zz\nfile:///tmp/cut%2\nfile:///tmp/sign%+f\nfile:///tmp/nul%00x\nfile:///tmp/ok";
         assert_eq!(read(list), ["/tmp/ok"], "GNOME's copy line, web links and malformed entries are left out");
     }
 

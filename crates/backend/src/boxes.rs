@@ -34,9 +34,34 @@ pub struct BoxConfig {
     /// Default working directory for new sessions on this machine (`None` uses the server's default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
+    /// Icon shown beside the host name (unknown values deserialize as [`HostIcon::Auto`]).
+    #[serde(default, skip_serializing_if = "HostIcon::is_auto")]
+    pub icon: HostIcon,
 }
 fn yes() -> bool {
     true
+}
+
+/// The picture beside a host's name, chosen in its settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostIcon {
+    Desktop,
+    Laptop,
+    Server,
+    Display,
+    Tablet,
+    /// A desktop for this computer, a server for any other.
+    #[default]
+    #[serde(other)]
+    Auto,
+}
+
+impl HostIcon {
+    pub const CHOICES: [Self; 5] = [Self::Desktop, Self::Laptop, Self::Server, Self::Display, Self::Tablet];
+    fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
 }
 
 impl BoxConfig {
@@ -61,7 +86,17 @@ impl BoxConfig {
             .find(|id| others.iter().all(|o| &o.id != id))
             .expect("unbounded");
         let tint = (0..TINTS).find(|t| others.iter().all(|o| o.tint != *t)).unwrap_or(0);
-        let new = Self { id, monogram: monogram(&label, others), label, tint, endpoint, connect_on_start: true, shell: None, folder: None };
+        let new = Self {
+            id,
+            monogram: monogram(&label, others),
+            label,
+            tint,
+            endpoint,
+            connect_on_start: true,
+            shell: None,
+            folder: None,
+            icon: HostIcon::Auto,
+        };
         check(&new, others)?;
         Ok(new)
     }
@@ -74,6 +109,10 @@ impl BoxConfig {
         if self.is_local() && !fresh.is_local() {
             return Err("Its shells would end. Add the other machine as a new box instead".into());
         }
+        // The app's own shells are not kept between runs, so the box would be gone.
+        if !self.is_local() && fresh.is_local() {
+            return Err("Add shells in this app as a new box instead".into());
+        }
         if self.is_this_computer() && !fresh.is_this_computer() {
             return Err("This Computer always points to the local Rex server. Use Add Remote Host for other machines".into());
         }
@@ -85,6 +124,7 @@ impl BoxConfig {
             connect_on_start: self.connect_on_start,
             shell: self.shell.clone(),
             folder: self.folder.clone(),
+            icon: self.icon,
             ..fresh
         })
     }
@@ -132,6 +172,18 @@ pub fn default_folder(given: &str) -> Result<Option<String>, String> {
 }
 
 impl BoxConfig {
+    /// Its icon, with [`HostIcon::Auto`] resolved by where it is.
+    pub fn shown_icon(&self) -> HostIcon {
+        self.icon_shown(self.icon)
+    }
+    /// `icon` as this box shows it: Auto is this computer's or a server's.
+    pub fn icon_shown(&self, icon: HostIcon) -> HostIcon {
+        match icon {
+            HostIcon::Auto if self.is_this_computer() || self.is_local() => HostIcon::Desktop,
+            HostIcon::Auto => HostIcon::Server,
+            chosen => chosen,
+        }
+    }
     /// In-app shells (no Rex server). They exit when the app closes.
     pub fn is_local(&self) -> bool {
         self.endpoint == LOCAL
@@ -221,8 +273,10 @@ fn with_this_computer(saved: Vec<BoxConfig>) -> Vec<BoxConfig> {
         saved.into_iter().filter(|c| !c.is_local()).partition(BoxConfig::is_this_computer);
     let first = here.into_iter().next().or_else(|| {
         let endpoint = crate::local_endpoint();
+        // Saved boxes may hold both names, so numbered ones follow.
         let names = [THIS_COMPUTER.to_owned(), rex_rune::settings::local_host_label()];
-        names.iter().find_map(|label| BoxConfig::new(label, &endpoint, &others).ok())
+        let numbered = (2..).map(|n| format!("{THIS_COMPUTER} {n}"));
+        names.into_iter().chain(numbered).take(1000).find_map(|label| BoxConfig::new(&label, &endpoint, &others).ok())
     });
     first.into_iter().chain(others).collect()
 }
@@ -249,13 +303,16 @@ impl Default for Prefs {
     }
 }
 
-fn open(config: &BoxConfig, session: Option<String>, theme: Option<&crate::Colors>, prefs: Prefs) -> Host {
-    let host = Host::connect_themed(config.endpoint.clone(), session, theme);
+/// Connect to a box unless its saved address fails validation (e.g., from a hand-edited file),
+/// returning the validation error instead of dialing.
+fn open(config: &BoxConfig, session: Option<String>, theme: Option<&crate::Colors>, prefs: Prefs) -> Result<Host, String> {
+    normalize(&config.endpoint)?;
+    let host = Host::connect(config.endpoint.clone(), session, theme);
     host.set_cursor_style(prefs.cursor);
     host.set_undo_close(prefs.undo);
     host.set_shell(config.shell.clone());
     host.set_folder(config.folder.clone());
-    host
+    Ok(host)
 }
 
 /// Each retry of these is another refused login on the box, which can get this computer
@@ -267,14 +324,12 @@ fn stuck(problem: &Problem) -> bool {
 impl Boxes {
     /// `$XDG_CONFIG_HOME/cosmic-rex/boxes.json`
     pub fn default_path() -> Option<PathBuf> {
-        let absolute = |v: &str| std::env::var_os(v).map(PathBuf::from).filter(|p| p.is_absolute());
-        absolute("XDG_CONFIG_HOME")
-            .or_else(|| absolute("HOME").map(|h| h.join(".config")))
-            .map(|dir| dir.join("cosmic-rex/boxes.json"))
+        crate::config_home().map(|dir| dir.join("cosmic-rex/boxes.json"))
     }
 
     /// A missing file is an empty list. A broken one is an error, so it is never overwritten.
-    /// A shell or folder that would not be accepted in the form is dropped.
+    /// Invalid shell or folder values are dropped on load. A box with an invalid address stays
+    /// listed so the user can fix it, but is not auto-connected on startup.
     pub fn load(path: &Path) -> Result<Self, String> {
         let mut configs: Vec<BoxConfig> = match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -285,6 +340,10 @@ impl Boxes {
         for c in &mut configs {
             c.shell = c.shell.take().and_then(|s| default_shell(&s).ok().flatten());
             c.folder = c.folder.take().and_then(|f| default_folder(&f).ok().flatten());
+            match normalize(&c.endpoint) {
+                Ok(endpoint) => c.endpoint = endpoint,
+                Err(_) => c.connect_on_start = false,
+            }
         }
         Ok(Self {
             path: Some(path.to_owned()),
@@ -346,7 +405,7 @@ impl Boxes {
             self.paused.remove(&config.id);
         }
         if config.endpoint != old.endpoint && host.take().is_some() {
-            *host = Some(open(config, None, self.theme.as_ref(), self.prefs));
+            *host = open(config, None, self.theme.as_ref(), self.prefs).ok();
         }
         if let Some(host) = host.as_ref() {
             host.set_shell(config.shell.clone());
@@ -395,13 +454,19 @@ impl Boxes {
         if let Some((config, host)) = self.boxes.iter_mut().find(|(c, _)| c.id == id)
             && host.is_none()
         {
-            *host = Some(open(config, session, self.theme.as_ref(), self.prefs));
+            match open(config, session, self.theme.as_ref(), self.prefs) {
+                Ok(opened) => *host = Some(opened),
+                Err(why) => {
+                    let status = crate::plain(&format!("Not connected: {why}. Fix the address in Edit Host."), 400);
+                    self.paused.insert(id.to_owned(), Snapshot { status, ..Snapshot::default() });
+                }
+            }
         }
     }
     pub fn connect_on_start(&mut self) {
         for (config, host) in &mut self.boxes {
             if config.connect_on_start && host.is_none() {
-                *host = Some(open(config, None, self.theme.as_ref(), self.prefs));
+                *host = open(config, None, self.theme.as_ref(), self.prefs).ok();
             }
         }
     }
@@ -411,7 +476,7 @@ impl Boxes {
             return;
         }
         self.theme = theme;
-        for host in self.boxes.iter().filter_map(|(_, h)| h.as_ref()) {
+        for host in self.live() {
             host.set_theme(self.theme.as_ref());
         }
     }
@@ -421,14 +486,14 @@ impl Boxes {
             return;
         }
         self.prefs.cursor = shape;
-        for host in self.boxes.iter().filter_map(|(_, h)| h.as_ref()) {
+        for host in self.live() {
             host.set_cursor_style(shape);
         }
     }
     /// Set how long servers hold closed items for Undo close, in seconds (0 disables undo).
     pub fn set_undo_close(&mut self, secs: u32) {
         self.prefs.undo = secs;
-        for host in self.boxes.iter().filter_map(|(_, h)| h.as_ref()) {
+        for host in self.live() {
             host.set_undo_close(secs);
         }
     }
@@ -442,7 +507,12 @@ impl Boxes {
 
     /// Reconnect all active Rex boxes after waking from sleep. Local shells and paused boxes are left untouched.
     pub fn recheck_all(&self) {
-        self.boxes.iter().filter_map(|(_, host)| host.as_ref()).for_each(Host::reconnect);
+        self.live().for_each(Host::reconnect);
+    }
+
+    /// Every box with a connection open.
+    fn live(&self) -> impl Iterator<Item = &Host> {
+        self.boxes.iter().filter_map(|(_, host)| host.as_ref())
     }
 
     pub fn snapshots(&self) -> Vec<(String, Snapshot)> {
@@ -457,12 +527,18 @@ impl Boxes {
     /// why. Connecting again, or a fix that reconnects, starts it afresh.
     pub fn pause_stuck(&mut self) {
         for (config, host) in &mut self.boxes {
-            let Some(now) = host.as_ref().map(Host::snapshot) else { continue };
-            if !now.connected && now.problem.as_ref().is_some_and(stuck) {
-                *host = None;
-                let status = format!("{} · Paused, since each retry is another refused login there.", now.status);
-                self.paused.insert(config.id.clone(), Snapshot { status: crate::plain(&status, 400), ..now });
+            // A snapshot hands over bells, copies and yanks once, so only a box being paused takes one.
+            if !host.as_ref().and_then(Host::problem).is_some_and(|p| stuck(&p)) {
+                continue;
             }
+            let Some(now) = host.as_ref().map(Host::snapshot) else { continue };
+            // Checked again on what is kept: a retry may have got in since.
+            if now.connected || !now.problem.as_ref().is_some_and(stuck) {
+                continue;
+            }
+            *host = None;
+            let status = format!("{} · Paused, since each retry is another refused login there.", now.status);
+            self.paused.insert(config.id.clone(), Snapshot { status: crate::plain(&status, 400), ..now });
         }
     }
 
@@ -509,6 +585,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_hosts_icon_is_chosen_kept_through_edits_and_read_leniently() {
+        let far = BoxConfig::new("forge", "me@forge", &[]).unwrap();
+        let here = BoxConfig::new("", &crate::local_endpoint(), std::slice::from_ref(&far)).unwrap();
+        assert_eq!((far.shown_icon(), here.shown_icon()), (HostIcon::Server, HostIcon::Desktop), "by where it is");
+        let laptop = BoxConfig { icon: HostIcon::Laptop, ..far.clone() };
+        assert_eq!(laptop.edited("anvil", "me@anvil", &[]).unwrap().shown_icon(), HostIcon::Laptop);
+        let text = serde_json::to_string(&laptop).unwrap();
+        assert!(text.contains(r#""icon":"laptop""#), "{text}");
+        assert!(!serde_json::to_string(&far).unwrap().contains("icon"), "Auto is not written");
+        let odd = text.replace(r#""icon":"laptop""#, r#""icon":"toaster""#);
+        assert_eq!(serde_json::from_str::<BoxConfig>(&odd).unwrap().icon, HostIcon::Auto, "an unknown name is Auto");
+    }
+
+    #[test]
     fn this_computers_rex_server_is_always_the_first_box() {
         let fresh = with_this_computer(Vec::new());
         assert_eq!(fresh.len(), 1);
@@ -528,11 +618,17 @@ mod tests {
             connect_on_start: true,
             shell: None,
             folder: None,
+            icon: Default::default(),
         };
         let replaced = with_this_computer(vec![shells, far.clone()]);
         assert_eq!(replaced.len(), 2);
         assert!(replaced[0].is_this_computer() && replaced[0].label == "This Computer");
         assert_eq!(replaced[1], far);
+        // Both its names taken by other boxes: a number tells it apart.
+        let attic = BoxConfig::new("This Computer", "me@attic", &[]).unwrap();
+        let shed = BoxConfig::new(&rex_rune::settings::local_host_label(), "me@shed", std::slice::from_ref(&attic)).unwrap();
+        let numbered = with_this_computer(vec![attic, shed]);
+        assert_eq!((numbered.len(), numbered[0].label.as_str()), (3, "This Computer 2"));
     }
 
     #[test]
@@ -554,6 +650,8 @@ mod tests {
         assert!(BoxConfig::new("again", "local", std::slice::from_ref(&here)).is_err(), "only one");
         assert!(here.edited("laptop", "local", std::slice::from_ref(&here)).is_ok(), "renaming is fine");
         assert!(here.edited("", "me@forge", std::slice::from_ref(&here)).is_err(), "its shells would end");
+        let forge = BoxConfig::new("forge", "me@forge", &[]).unwrap();
+        assert!(forge.edited("forge", "local", &[]).is_err(), "nor does a saved box become shells that are not kept");
         assert!(!BoxConfig::new("", "ssh://local", &[]).unwrap().is_local());
     }
 
@@ -761,6 +859,19 @@ mod tests {
         std::fs::write(&path, written).unwrap();
         let loaded = Boxes::load(&path).unwrap();
         assert_eq!((&loaded.config(&new.id).unwrap().shell, &loaded.config(&new.id).unwrap().folder), (&None, &None));
+        // Invalid saved addresses skip startup connect and stay listed for editing.
+        assert!(loaded.config(&new.id).unwrap().connect_on_start);
+        let written = std::fs::read_to_string(&path).unwrap().replace("ssh://forge", "ssh://$(evil)@forge");
+        std::fs::write(&path, written).unwrap();
+        let loaded = Boxes::load(&path).unwrap();
+        let kept = loaded.config(&new.id).unwrap();
+        assert_eq!((kept.endpoint.as_str(), kept.connect_on_start), ("ssh://$(evil)@forge", false));
+        // Manual connect also refuses the invalid address and shows why.
+        let mut loaded = loaded;
+        loaded.connect(&new.id, None);
+        assert!(loaded.host(&new.id).is_none());
+        let shown = loaded.snapshot(&new.id).unwrap();
+        assert!(!shown.connected && shown.status.starts_with("Not connected: ") && shown.status.ends_with("Edit Host."));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -797,6 +908,7 @@ mod tests {
             connect_on_start: n == 1,
             shell: None,
             folder: None,
+            icon: Default::default(),
         };
         let mut boxes = Boxes::temporary(vec![make(1), make(2)]);
         boxes.connect_on_start();
@@ -818,6 +930,7 @@ mod tests {
             connect_on_start: true,
             shell: None,
             folder: None,
+            icon: Default::default(),
         };
         let mut boxes =
             Boxes::temporary(vec![make("here", LOCAL), make("far", "unix:///nonexistent/far.sock")]);

@@ -341,9 +341,7 @@ impl Icon {
 
     /// Brand hue adjusted to rex-rune's target luminance (0.65 on dark chrome, 0.14 on light).
     pub fn tint(&self, dark: bool) -> Color {
-        let rgb = toward(self.hex, if dark { 0.65 } else { 0.14 });
-        let [_, r, g, b] = rgb.to_be_bytes();
-        Color::from_rgb8(r, g, b)
+        crate::grid::color(toward(self.hex, if dark { 0.65 } else { 0.14 }))
     }
 
     pub fn glyph_handle(&self) -> &svg::Handle {

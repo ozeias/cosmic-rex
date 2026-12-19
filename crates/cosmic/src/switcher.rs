@@ -53,7 +53,7 @@ impl<'a> Menu<'a> {
                 groups.push(Group { config: row.config, online: online(row), badge: row.badge(), sessions });
             }
         }
-        let taken = |b: &BoxRow<'_>| sessions(b).iter().any(|s| s.label.trim().eq_ignore_ascii_case(filter.trim()));
+        let taken = |b: &BoxRow<'_>| sessions(b).iter().any(|s| s.label.trim().to_lowercase() == wanted);
         let create = here.filter(|b| !wanted.is_empty() && !taken(b)).map(|_| filter.trim().to_owned());
         Self { groups, here: here.map(|b| b.config), create, filtered: !wanted.is_empty() }
     }
@@ -135,11 +135,12 @@ mod tests {
             connect_on_start: true,
             shell: None,
             folder: None,
+            icon: Default::default(),
         }
     }
 
     fn snapshot(connected: bool, shown: Option<&str>, labels: &[&str]) -> Snapshot {
-        let session = |l: &&str| Session { id: format!("s-{l}"), label: (*l).into(), state: AgentState::Idle, about: String::new(), program: Default::default() };
+        let session = |l: &&str| Session { id: format!("s-{l}"), label: (*l).into(), state: AgentState::Idle, about: String::new(), program: Default::default(), tabs: None };
         Snapshot {
             connected,
             session: shown.map(|l| format!("s-{l}")),

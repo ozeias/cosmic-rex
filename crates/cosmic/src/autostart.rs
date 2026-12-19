@@ -1,7 +1,7 @@
 //! Open at login: this app's XDG autostart entry (`~/.config/autostart`). Turning it off marks
 //! the entry `Hidden=true`, which the XDG spec reads as removed, so no file is ever deleted.
 use std::{
-    io,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -31,9 +31,14 @@ pub fn enabled(path: &Path) -> bool {
 pub fn set(path: &Path, on: bool) -> io::Result<()> {
     let dir = path.parent().ok_or_else(|| io::Error::other("no autostart folder"))?;
     std::fs::create_dir_all(dir)?;
-    let partial = dir.join(format!(".{FILE}.partial"));
-    std::fs::write(&partial, entry(on))?;
-    std::fs::rename(&partial, path)
+    // Our own fresh file, so two copies of the app never write through each other's half-done entry.
+    let partial = dir.join(format!(".{FILE}.{}.partial", std::process::id()));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&partial)?;
+    let written = file.write_all(entry(on).as_bytes()).and_then(|()| std::fs::rename(&partial, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    written
 }
 
 fn entry(on: bool) -> String {
@@ -44,12 +49,13 @@ fn entry(on: bool) -> String {
     )
 }
 
-/// An entry opens unless its `[Desktop Entry]` group hides it or turns it off.
+/// An entry opens if it has a `[Desktop Entry]` group that doesn't hide it or turn it off.
 fn opens(text: &str) -> bool {
-    let mut group = false;
+    let (mut group, mut found) = (false, false);
     for line in text.lines().map(str::trim) {
         if line.starts_with('[') {
             group = line == "[Desktop Entry]";
+            found |= group;
         } else if group && let Some((key, value)) = line.split_once('=') {
             let (key, value) = (key.trim(), value.trim());
             if (key == "Hidden" && value == "true") || (key == "X-GNOME-Autostart-enabled" && value == "false") {
@@ -57,7 +63,7 @@ fn opens(text: &str) -> bool {
             }
         }
     }
-    true
+    found
 }
 
 #[cfg(test)]
@@ -81,7 +87,8 @@ mod tests {
         assert!(opens("[Desktop Entry]\nExec=cosmic-rex\n"));
         assert!(!opens("[Desktop Entry]\nHidden = true\n"));
         assert!(!opens("[Desktop Entry]\nX-GNOME-Autostart-enabled=false\n"));
-        assert!(opens("[Desktop Action x]\nHidden=true\n"), "another group's keys don't count");
+        assert!(opens("[Desktop Entry]\n[Desktop Action x]\nHidden=true\n"), "another group's keys don't count");
+        assert!(!opens("") && !opens("Exec=cosmic-rex\n"), "an empty or groupless file is not an entry");
     }
 
     #[test]

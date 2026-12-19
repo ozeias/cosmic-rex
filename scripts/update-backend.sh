@@ -26,12 +26,29 @@ zig_version=$(zig version 2>/dev/null || true)
 
 backup=$(mktemp -d)
 cp Cargo.toml Cargo.lock "$backup/"
-restore() {
-  cp "$backup/Cargo.toml" "$backup/Cargo.lock" .
+updated=false
+reported=false
+# However the script stops (a failed step, an error, Ctrl+C), the copy goes, and unless the
+# update went through, the old pins come back.
+finish() {
+  local status=$?
+  if ! "$updated"; then
+    cp "$backup/Cargo.toml" "$backup/Cargo.lock" .
+    if [ "$status" != 0 ] && ! "$reported"; then
+      echo "Kept $old: stopped before the update was done" >&2
+    fi
+  fi
   rm -rf "$backup"
+  exit "$status"
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+restore() {
   echo "Kept $old: $1" >&2
   # shellcheck disable=SC2016 # literal Markdown backticks
   printf '\n**Failed:** %s. Kept `%s`.\n' "$1" "$old" >>"$summary"
+  reported=true
   exit 1
 }
 sed -i "s/$old/$new/g" Cargo.toml
@@ -57,7 +74,7 @@ fi
 
 cargo clippy --workspace --all-targets -- -D warnings || restore "it does not build or clippy fails"
 cargo test --workspace || restore "the tests fail"
-rm -rf "$backup"
+updated=true
 cat >>"$summary" <<'EOF'
 
 Clippy and all tests pass.

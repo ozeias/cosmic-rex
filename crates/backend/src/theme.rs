@@ -196,9 +196,7 @@ pub struct Library {
 impl Library {
     /// Load imported themes from `$XDG_CONFIG_HOME/cosmic-rex/themes` and Ghostty themes from its standard directories.
     pub fn from_env() -> Self {
-        let absolute = |v: &str| std::env::var_os(v).map(PathBuf::from).filter(|p| p.is_absolute());
-        let config = absolute("XDG_CONFIG_HOME").or_else(|| absolute("HOME").map(|h| h.join(".config")));
-        Self { imported: config.map(|c| c.join("cosmic-rex/themes")), ghostty: ThemeDirs::from_env() }
+        Self { imported: crate::config_home().map(|c| c.join("cosmic-rex/themes")), ghostty: ThemeDirs::from_env() }
     }
 
     #[cfg(test)]
@@ -213,12 +211,15 @@ impl Library {
         ThemeDirs { user: self.imported.clone(), system: Vec::new() }
     }
 
-    /// Load all themes (Rex built-ins, imported, then Ghostty). Reads theme files, so run off the UI thread.
-    pub fn all(&self) -> Vec<Theme> {
+    /// Load all themes (Rex built-ins, imported, then Ghostty), reading each file once. Reads theme
+    /// files, so run off the UI thread.
+    fn all(&self) -> Vec<Theme> {
         let mut themes: Vec<Theme> = BUILTINS.iter().map(builtin).collect();
-        let imported = self.imported_dirs();
-        themes.extend(imported.list().iter().filter_map(|t| file(&imported, IMPORTED, Source::Imported, &t.name).ok()));
-        themes.extend(self.ghostty.list().iter().filter_map(|t| file(&self.ghostty, GHOSTTY, Source::Ghostty, &t.name).ok()));
+        let read = |dirs: &ThemeDirs, prefix, source| {
+            dirs.read_all().into_iter().map(move |(info, terminal)| theme(prefix, source, &info.name, &terminal))
+        };
+        themes.extend(read(&self.imported_dirs(), IMPORTED, Source::Imported));
+        themes.extend(read(&self.ghostty, GHOSTTY, Source::Ghostty));
         themes
     }
 
@@ -254,7 +255,13 @@ impl Library {
         let target = dir.join(name);
         let id = format!("{IMPORTED}{name}");
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
-            Ok(mut out) => out.write_all(text.as_bytes()).map_err(|e| format!("{} could not be written: {e}", target.display()))?,
+            Ok(mut out) => {
+                if let Err(e) = out.write_all(text.as_bytes()) {
+                    // A part-written file would refuse the next try as a different theme.
+                    let _ = std::fs::remove_file(&target);
+                    return Err(format!("{} could not be written: {e}", target.display()));
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 if read_small(&target).ok().as_deref() != Some(text.as_str()) {
                     return Err(format!("A different theme named “{name}” is already imported"));
@@ -299,9 +306,12 @@ fn builtin(b: &rex_rune::chrome_theme::Builtin) -> Theme {
 }
 
 fn file(dirs: &ThemeDirs, prefix: &str, source: Source, name: &str) -> Result<Theme, String> {
-    let terminal = dirs.load(name).map_err(|e| e.to_string())?;
-    let chrome = Chrome::from_core(&derive::derive_from_terminal(&terminal, &Default::default()));
-    Ok(Theme { id: format!("{prefix}{name}"), name: name.to_owned(), source, chrome, colors: Colors::from_core(&terminal) })
+    Ok(theme(prefix, source, name, &dirs.load(name).map_err(|e| e.to_string())?))
+}
+
+fn theme(prefix: &str, source: Source, name: &str, terminal: &TerminalTheme) -> Theme {
+    let chrome = Chrome::from_core(&derive::derive_from_terminal(terminal, &Default::default()));
+    Theme { id: format!("{prefix}{name}"), name: name.to_owned(), source, chrome, colors: Colors::from_core(terminal) }
 }
 
 /// Ensure a theme filename stays within its directory.
@@ -327,10 +337,7 @@ fn read_small(path: &Path) -> Result<String, String> {
 
 /// Theme IDs configured in Ghostty's config (`theme = X` or `theme = light:X,dark:Y`).
 pub fn ghostty_choice() -> Vec<String> {
-    let absolute = |v: &str| std::env::var_os(v).map(PathBuf::from).filter(|p| p.is_absolute());
-    let Some(config) = absolute("XDG_CONFIG_HOME").or_else(|| absolute("HOME").map(|h| h.join(".config"))) else {
-        return Vec::new();
-    };
+    let Some(config) = crate::config_home() else { return Vec::new() };
     let dir = config.join("ghostty");
     let text = ["config.ghostty", "config"].iter().find_map(|name| read_small(&dir.join(name)).ok());
     text.map(|t| theme_names(&t)).unwrap_or_default().into_iter().map(|n| format!("{GHOSTTY}{n}")).collect()

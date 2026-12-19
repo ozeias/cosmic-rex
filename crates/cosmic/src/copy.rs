@@ -220,7 +220,6 @@ impl Session {
                 self.take_count();
                 let direction = if c == '/' { Direction::Down } else { Direction::Up };
                 self.direction = direction;
-                self.opened_search = true;
                 vec![Effect::Search(direction)]
             }
             'n' | 'N' => {
@@ -355,7 +354,6 @@ mod tests {
     fn search_keys_open_the_find_bar_and_repeat_its_way_or_the_other() {
         let mut s = session();
         assert_eq!(typed(&mut s, "?"), [Effect::Search(Direction::Up)]);
-        assert!(s.opened_search);
         assert_eq!(typed(&mut s, "n"), [Effect::Again { older: true, count: 1 }]);
         assert_eq!(typed(&mut s, "3N"), [Effect::Again { older: false, count: 3 }]);
         assert_eq!(typed(&mut s, "/"), [Effect::Search(Direction::Down)]);

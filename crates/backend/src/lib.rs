@@ -24,7 +24,7 @@ mod theme;
 
 pub use actions::{Answer, Asked, Prompt, PromptItem, PromptKind, Queued, ServerAction};
 pub use answer::{AnswerKey, Asker, Outcome, Question, Reply, Ticket, pause};
-pub use boxes::{BoxConfig, Boxes, LOCAL, TINTS};
+pub use boxes::{BoxConfig, Boxes, HostIcon, LOCAL, TINTS};
 pub use copy::{CopyMotion, CopyOp, CopyUnit, CopyView, Yank};
 pub use frame::{CellRef, CursorShape, Frame, Underline};
 pub use links::{Link, open_link};
@@ -34,7 +34,7 @@ pub use keys::{
     make_key_program, own_key,
 };
 pub use predict::set_local_echo;
-pub use session_link::{SessionLink, looks_like_link};
+pub use session_link::SessionLink;
 pub use setup::{
     HostKey, Problem, Started, install_program, scan_host_key, start_local_server, start_preview, start_server, trust_host_key,
 };
@@ -48,6 +48,12 @@ pub use model::{
 /// Call once before anything else.
 pub fn init() {
     rex_rune::platform::init();
+}
+
+/// Returns `$XDG_CONFIG_HOME` or `~/.config`, ignoring non-absolute paths.
+fn config_home() -> Option<std::path::PathBuf> {
+    let absolute = |v: &str| std::env::var_os(v).map(std::path::PathBuf::from).filter(|p| p.is_absolute());
+    absolute("XDG_CONFIG_HOME").or_else(|| absolute("HOME").map(|h| h.join(".config")))
 }
 
 /// The local server's socket.

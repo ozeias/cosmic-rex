@@ -1,14 +1,16 @@
 //! Rex config actions, `rex.ui` prompts, and queued client actions adapted to plain, bounded values.
-use crate::plain;
+use crate::{model::text, plain};
 use rex_rune::connection::{
     actions::Queued as CoreQueued,
     prompt::{Prompt as CorePrompt, PromptEvent, PromptEventKind, PromptIcon, PromptKind as CoreKind},
 };
 use rexrs::api::client::InspectResponseAction;
-use std::{sync::Arc, time::Instant};
+use std::{collections::HashSet, sync::Arc, time::Instant};
 
 /// Max length for server-echoed IDs and action names.
 const ID_MAX: usize = 200;
+/// Maximum server actions accepted from a server keymap.
+const ACTIONS_MAX: usize = 512;
 
 /// Action from the box's Rex config or a block kind for the command palette.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,14 +86,15 @@ fn plain_id(id: &str) -> bool {
     !id.is_empty() && id.chars().count() <= ID_MAX && !id.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-fn text(value: Option<&str>, max: usize) -> Option<String> {
-    value.map(|v| plain(v.trim(), max)).filter(|v| !v.is_empty())
-}
-
-/// Filter to titled config and block actions with no required arguments, deduplicated by name.
+/// Filter to titled config and block actions with no required arguments, deduplicated by name,
+/// the first `ACTIONS_MAX`.
 pub(crate) fn server_actions(listed: &[InspectResponseAction]) -> Vec<ServerAction> {
     let mut out: Vec<ServerAction> = Vec::new();
+    let mut names = HashSet::new();
     for action in listed {
+        if out.len() == ACTIONS_MAX {
+            break;
+        }
         let pane = match action.kind.as_deref() {
             Some("lua") => false,
             Some("block") => true,
@@ -101,7 +104,7 @@ pub(crate) fn server_actions(listed: &[InspectResponseAction]) -> Vec<ServerActi
             .and_then(|schema| schema.get("required")?.as_array())
             .is_some_and(|names| !names.is_empty());
         let Some(title) = text(action.title.as_deref(), 80) else { continue };
-        if required || !plain_id(&action.name) || out.iter().any(|a| a.name == action.name) {
+        if required || !plain_id(&action.name) || !names.insert(action.name.as_str()) {
             continue;
         }
         out.push(ServerAction {
@@ -210,9 +213,10 @@ impl Prompts {
         }
     }
 
-    /// Return the active prompt, clearing it if the connection epoch changed or the deadline passed.
-    pub fn asked(&mut self, epoch: u64, now: Instant) -> Option<Asked> {
-        if self.live.as_ref().is_some_and(|open| open.prompt.epoch != epoch || now >= open.prompt.deadline) {
+    /// Return the active prompt, clearing it if the connection (its epoch, `None` while down) changed
+    /// or the deadline passed. The core drops a question's events when the connection does.
+    pub fn asked(&mut self, epoch: Option<u64>, now: Instant) -> Option<Asked> {
+        if self.live.as_ref().is_some_and(|open| Some(open.prompt.epoch) != epoch || now >= open.prompt.deadline) {
             self.live = None;
         }
         self.live.clone()
@@ -223,7 +227,7 @@ impl Prompts {
         let open = self.live.as_ref().filter(|open| open.prompt.call_id == call_id)?;
         let answer = match answer {
             Answer::Ids(ids) => Answer::Ids(open.prompt.offered(&ids)),
-            Answer::Text(text) => Answer::Text(text.chars().filter(|c| !c.is_control()).take(4096).collect()),
+            Answer::Text(text) => Answer::Text(crate::model::typed(&text, 4096)),
             Answer::Cancelled => Answer::Cancelled,
         };
         Some((open.prompt.epoch, answer))
@@ -316,11 +320,11 @@ mod tests {
         let mut prompts = Prompts::default();
         prompts.apply([requested(core_prompt(pick()), 3)]);
         let now = Instant::now();
-        let open = prompts.asked(3, now).expect("open");
+        let open = prompts.asked(Some(3), now).expect("open");
         assert_eq!(open.prompt.value.as_deref(), Some("  my "), "starting text keeps its spaces");
         let PromptKind::Pick { items, .. } = &open.prompt.kind else { panic!("a pick") };
         assert_eq!((items[0].icon, items[1].icon), (Some("folder"), None));
-        assert!(prompts.asked(3, now).is_some(), "still open on the next snapshot");
+        assert!(prompts.asked(Some(3), now).is_some(), "still open on the next snapshot");
         let reply = prompts.reply("c1", Answer::Ids(vec!["b".into(), "zzz".into(), "a".into()]));
         assert_eq!(reply, Some((3, Answer::Ids(vec!["a".into(), "b".into()]))), "only offered IDs, in order");
         assert_eq!(prompts.reply("other", Answer::Cancelled), None, "not the open question");
@@ -329,20 +333,23 @@ mod tests {
 
         let rejected = PromptEventKind::ReplyRejected { call_id: "c1".into(), message: "Too\u{7} long".into() };
         prompts.apply([PromptEvent { epoch: 3, kind: rejected }]);
-        assert_eq!(prompts.asked(3, now).unwrap().rejected.as_deref(), Some("Too long"), "still open, with why");
+        assert_eq!(prompts.asked(Some(3), now).unwrap().rejected.as_deref(), Some("Too long"), "still open, with why");
 
         let ended = PromptEventKind::Ended { call_id: "c1".into(), reason: rex_rune::connection::prompt::EndReason::Cancelled };
         prompts.apply([PromptEvent { epoch: 3, kind: ended }]);
-        assert!(prompts.asked(3, now).is_none(), "closed elsewhere");
+        assert!(prompts.asked(Some(3), now).is_none(), "closed elsewhere");
     }
 
     #[test]
     fn a_question_from_an_earlier_connection_or_past_its_time_is_gone() {
         let mut prompts = Prompts::default();
         prompts.apply([requested(core_prompt(CoreKind::Input), 1)]);
-        assert!(prompts.asked(2, Instant::now()).is_none(), "the connection it came on ended");
+        assert!(prompts.asked(Some(2), Instant::now()).is_none(), "the connection it came on ended");
         prompts.apply([requested(core_prompt(CoreKind::Input), 2)]);
-        assert!(prompts.asked(2, Instant::now() + Duration::from_secs(301)).is_none(), "its time ran out");
+        assert!(prompts.asked(Some(2), Instant::now() + Duration::from_secs(301)).is_none(), "its time ran out");
+        prompts.apply([requested(core_prompt(CoreKind::Input), 2)]);
+        assert!(prompts.asked(None, Instant::now()).is_none(), "the connection dropped");
+        assert!(prompts.asked(Some(2), Instant::now()).is_none(), "and it stays gone");
     }
 
     #[test]

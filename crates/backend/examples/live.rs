@@ -452,7 +452,7 @@ fn found(host: &Host, block: &str) -> Check {
 /// Verify that a config action's prompt reaches the app, receives the answer, and queues `session.select`.
 fn asked() -> Check {
     privately(|private| {
-        let host = Host::connect(private.endpoint(), None);
+        let host = Host::connect(private.endpoint(), None, None);
         until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
         host.new_session(Some("live-ask"));
         let session = until("its session", 20, || host.snapshot().session)?;
@@ -488,7 +488,7 @@ fn asked() -> Check {
 fn themed() -> Check {
     privately(|private| {
         let first = Colors { background: Some(0x102030), foreground: Some(0xa0b0c0), palette: vec![(1, 0x123456)], ..Colors::default() };
-        let host = Host::connect_themed(private.endpoint(), None, Some(&first));
+        let host = Host::connect(private.endpoint(), None, Some(&first));
         let colours = |s: &Snapshot| s.panes.first().and_then(|p| p.frame.as_ref()).map(|f| (f.bg(), f.fg()));
         until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
         host.new_session(Some("live-theme"));
@@ -529,7 +529,7 @@ fn paletted() -> Check {
     privately(|private| {
         let base = Colors { background: Some(0xfdf6e3), foreground: Some(0x002b36), palette: vec![(1, 0xdc322f)], ..Colors::default() };
         let full = base.extended();
-        let host = Host::connect_themed(private.endpoint(), None, Some(&full));
+        let host = Host::connect(private.endpoint(), None, Some(&full));
         until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
         host.new_session(Some("live-palette"));
         let block = until("the pane to go live", 20, || host.snapshot().panes.first().filter(|p| p.live()).map(|p| p.block.clone()))?;
@@ -557,7 +557,7 @@ fn paletted() -> Check {
 /// Verify a running program propagates to its pane, tab, and session for icon lookup.
 fn programmed() -> Check {
     privately(|private| {
-        let host = Host::connect(private.endpoint(), None);
+        let host = Host::connect(private.endpoint(), None, None);
         until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
         host.new_session(Some("live-program"));
         let block = until("the pane to go live", 20, || host.snapshot().panes.first().filter(|p| p.live()).map(|p| p.block.clone()))?;
@@ -583,7 +583,7 @@ fn programmed() -> Check {
 /// restores them after a custom theme was declared.
 fn followed() -> Check {
     privately(|private| {
-        let host = Host::connect(private.endpoint(), None);
+        let host = Host::connect(private.endpoint(), None, None);
         let colours = |s: &Snapshot| s.panes.first().and_then(|p| p.frame.as_ref()).map(|f| (f.bg(), f.fg()));
         until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
         host.new_session(Some("live-follow"));
@@ -617,7 +617,7 @@ fn followed() -> Check {
 /// Verify Rex's focus-based sizing rule on an isolated server.
 fn fronted() -> Check {
     privately(|private| {
-        let host = Host::connect(private.endpoint(), None);
+        let host = Host::connect(private.endpoint(), None, None);
         until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
         host.new_session(Some("live-front"));
         let session = until("its session", 20, || host.snapshot().session)?;
@@ -657,7 +657,7 @@ fn fronted() -> Check {
 /// Verify that a box's configured default shell is used for new sessions and tabs.
 fn shelled() -> Check {
     privately(|private| {
-        let host = Host::connect(private.endpoint(), None);
+        let host = Host::connect(private.endpoint(), None, None);
         host.set_shell(Some("/bin/sh".into()));
         until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
         let runs_sh = |what: &str, old: Option<&str>| -> Result<String, String> {
@@ -709,7 +709,7 @@ fn foldered() -> Check {
         std::fs::DirBuilder::new().mode(0o700).create(&folder).map_err(|e| format!("folder: {e}"))?;
         let folder = folder.to_str().ok_or("the folder's path is not UTF-8")?.to_owned();
         let declared = Colors { background: Some(0x102030), foreground: Some(0xa0b0c0), ..Colors::default() };
-        let host = Host::connect_themed(private.endpoint(), None, Some(&declared));
+        let host = Host::connect(private.endpoint(), None, Some(&declared));
         host.set_shell(Some("/bin/sh".into()));
         host.set_folder(Some(folder.clone()));
         until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
@@ -740,7 +740,7 @@ fn foldered() -> Check {
 /// Verify `Snapshot::ended` is set only when the last program exits, not when another device closes the tab.
 fn exited() -> Check {
     privately(|private| {
-        let host = Host::connect(private.endpoint(), None);
+        let host = Host::connect(private.endpoint(), None, None);
         host.set_shell(Some("/bin/sh".into()));
         until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
         host.new_session(Some("live-exit"));
@@ -776,7 +776,7 @@ fn exited() -> Check {
 /// and that closing that session with Undo close off is final and leaves nothing selected.
 fn transferred() -> Check {
     privately(|private| {
-        let host = Host::connect(private.endpoint(), None);
+        let host = Host::connect(private.endpoint(), None, None);
         host.set_shell(Some("/bin/sh".into()));
         until("the private server to connect", 20, || host.snapshot().connected.then_some(()))?;
         ensure(host.can_transfer_tab(), "this server can move a tab to another session")?;
@@ -1037,6 +1037,26 @@ fn session_linked(endpoint: &str, host: &Host, session: &str) -> Check {
     until("the extra tab to close", 15, || (host.snapshot().tabs == before).then_some(()))
 }
 
+/// The sidebar's tab rows: every session's tabs read while listed, dropped when not.
+fn listed(host: &Host, session: &str) -> Check {
+    let shown: Vec<String> = host.snapshot().tabs.into_iter().map(|t| t.id).collect();
+    host.list_tabs(true);
+    until("every session's tabs", 30, || {
+        let s = host.snapshot();
+        let ours = s.sessions.iter().find(|x| x.id == session)?.tabs.as_ref()?;
+        (ours.iter().map(|t| &t.id).eq(shown.iter()) && s.sessions.iter().all(|x| x.tabs.is_some())).then_some(())
+    })?;
+    pass("listing tabs reads every session's tabs, matching the ones on screen for this one");
+    let rows = host.snapshot().sessions.into_iter().flat_map(|x| x.tabs.unwrap_or_default());
+    let mut ids = rows.filter(|t| t.label.strip_prefix("Window ").is_some_and(|end| t.id.ends_with(end)));
+    ensure(ids.next().is_none(), "no tab shows the server's \"Window\" id, opened or not")?;
+    pass("unopened sessions' tabs show a program or Shell, not the server's id");
+    host.list_tabs(false);
+    until("the listing to stop", 15, || host.snapshot().sessions.iter().all(|x| x.tabs.is_none()).then_some(()))?;
+    pass("turning the listing off drops them");
+    Ok(())
+}
+
 /// A second tab in the throwaway session: renamed, then closed, leaving the first one as it was.
 fn tabs(host: &Host, block: &str, session: &str) -> Check {
     host.split(session, block, rex_backend::Split::Right);
@@ -1109,7 +1129,7 @@ fn sessions(host: &Host, session: &str) -> Check {
 
 /// Verify creating a named session selects it, then close it by ID.
 fn created(mac: &HostConnection, endpoint: &str, label: &str) -> Check {
-    let host = Host::connect(endpoint.to_owned(), None);
+    let host = Host::connect(endpoint.to_owned(), None, None);
     until("the box to connect", 20, || host.snapshot().connected.then_some(()))?;
     host.new_session(Some(label));
     let id = until("the new session", 20, || {
@@ -1181,7 +1201,7 @@ fn main() {
             (m.selected.as_ref() == Some(&session)).then(|| m.focused().map(str::to_owned)).flatten()
         })?;
         let _ = mac.commands.send(HostCommand::Claim { session: session.clone(), blocks: vec![block.clone()], mode: OwnMode::Take });
-        let host = Host::connect(endpoint.clone(), Some(session.clone()));
+        let host = Host::connect(endpoint.clone(), Some(session.clone()), None);
         // `live ENDPOINT hold SECONDS`: keep the session for a look with the app instead.
         if let Some(seconds) = std::env::args().nth(3).and_then(|s| s.parse().ok()) {
             until("the pane to go live", 30, || {
@@ -1195,6 +1215,7 @@ fn main() {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| checks(&mac, &host, &block, &session)))
             .unwrap_or_else(|_| Err("a check panicked".into()))
             .and_then(|()| session_linked(&endpoint, &host, &session))
+            .and_then(|()| listed(&host, &session))
             .and_then(|()| created(&mac, &endpoint, &format!("{label}-new")))
     })();
     // Exactly the session this run created, by ID.

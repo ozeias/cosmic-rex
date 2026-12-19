@@ -413,6 +413,9 @@ impl Local {
                     state: AgentState::Idle,
                     about: s.windows.get(s.active).map(|w| st.title(&w.focused)).unwrap_or_default(),
                     program: Program::default(),
+                    tabs: Some(
+                        s.windows.iter().map(|w| Tab { id: w.id.clone(), label: tab_label(w), programs: Vec::new() }).collect(),
+                    ),
                 })
                 .collect(),
             session: current.map(|s| s.id.clone()),
@@ -555,6 +558,10 @@ impl Local {
         let mut st = self.lock();
         let Some(s) = st.session_mut(session) else { return };
         let Some(from) = s.windows.iter().position(|w| w.id == window) else { return };
+        // Before itself, or before a tab gone since, is not a place to move to.
+        if before.is_some_and(|b| b == window || s.windows.iter().all(|w| w.id != b)) {
+            return;
+        }
         let active = s.windows.get(s.active).map(|w| w.id.clone());
         let moved = s.windows.remove(from);
         let to = match before {
@@ -869,11 +876,15 @@ fn run(state: &Mutex<State>, notify: &flume::Sender<()>, ops: &flume::Receiver<O
     let mut drawn = Instant::now();
     loop {
         let visible = state.lock().expect("local state").visible;
-        let busy = panes.values().any(|p| p.dirty || p.selection.autoscrolling(&p.terminal));
-        let wait = if visible && busy {
-            (drawn + FRAME).saturating_duration_since(Instant::now()).max(Duration::from_millis(1))
-        } else {
-            Duration::from_secs(3600)
+        // The next frame is due one frame after the last, or for a pane holding its output for a
+        // synchronized update, at the hold's limit: the bytes that end it wake this sooner.
+        let due = (panes.values())
+            .filter(|p| p.dirty || p.selection.autoscrolling(&p.terminal))
+            .map(|p| p.held_since.map_or(drawn + FRAME, |since| (since + RENDER_HOLD_LIMIT).max(drawn + FRAME)))
+            .min();
+        let wait = match due {
+            Some(at) if visible => at.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)),
+            _ => Duration::from_secs(3600),
         };
         let mut stop = false;
         // Titles and closed panes show even when nothing is drawn.
@@ -991,6 +1002,7 @@ fn command(op: Op, panes: &mut HashMap<String, Pane>, state: &Mutex<State>, outp
                 buffer.truncate(n);
                 pane.write(buffer);
                 pane.terminal.scroll_viewport(ScrollViewport::Bottom);
+                let _ = pane.selection.after_scroll(&pane.terminal);
                 pane.dirty = true;
             }
         }
@@ -1022,7 +1034,7 @@ fn command(op: Op, panes: &mut HashMap<String, Pane>, state: &Mutex<State>, outp
         Op::CopyMode(block, input) => {
             let Some(pane) = panes.get_mut(&block) else { return false };
             if matches!(input.op, copy_mode::CopyModeOp::ToMatch) {
-                settle(pane);
+                settle(&mut pane.search, &pane.terminal);
             }
             match pane.copy.apply(&mut pane.terminal, Some(&pane.search), input) {
                 Ok(outcome) if outcome.accepted => {
@@ -1059,7 +1071,7 @@ fn command(op: Op, panes: &mut HashMap<String, Pane>, state: &Mutex<State>, outp
         Op::SearchStep(block, older) => {
             let Some(pane) = panes.get_mut(&block) else { return false };
             if pane.copy.is_active() {
-                settle(pane);
+                settle(&mut pane.search, &pane.terminal);
             }
             if pane.search.step(&pane.terminal, older).is_err() {
                 pane.search = search::Controller::default();
@@ -1091,6 +1103,7 @@ fn command(op: Op, panes: &mut HashMap<String, Pane>, state: &Mutex<State>, outp
             let bytes = if primary && up > 0 { format!("\x1b[{up}S\x1b[{up}A\x1b[3J") } else { "\x1b[3J".into() };
             pane.terminal.vt_write(bytes.as_bytes());
             pane.terminal.scroll_viewport(ScrollViewport::Bottom);
+            let _ = pane.selection.after_scroll(&pane.terminal);
             pane.dirty = true;
         }
         Op::Resize(block, (cols, rows), cell) => {
@@ -1121,6 +1134,10 @@ fn take_output(out: Output, panes: &mut HashMap<String, Pane>, state: &Mutex<Sta
             let Some(pane) = panes.get_mut(&block) else { return false };
             pane.terminal.vt_write(&bytes);
             pane.dirty = true;
+            // The bytes that end a synchronized update end its hold, so the frame is due at the next tick.
+            if pane.held_since.is_some() && !pane.terminal.mode(Mode::SYNC_OUTPUT).unwrap_or(false) {
+                pane.held_since = None;
+            }
             let events: Vec<Event> = pane.terminal.events().collect();
             let mut titled = false;
             for event in events {
@@ -1174,7 +1191,11 @@ fn draw(block: &str, pane: &mut Pane, state: &Mutex<State>) -> bool {
     if let Err(error) = pane.copy.sync(&mut pane.terminal) {
         copy_failed(pane, state, &error);
     }
-    let Ok(mut frame) = pane.renderer.frame(&pane.terminal) else { return false };
+    let Ok(mut frame) = pane.renderer.frame(&pane.terminal) else {
+        // Not again until there is something new: retrying at once would spin.
+        pane.dirty = false;
+        return false;
+    };
     frame.selection_revision = pane.revision.max(pane.selection.revision);
     frame.search = pane.search.results(&pane.terminal).ok().flatten();
     frame.copy = pane.copy.view(&pane.terminal).ok().flatten();
@@ -1190,14 +1211,14 @@ fn draw(block: &str, pane: &mut Pane, state: &Mutex<State>) -> bool {
     }
 }
 
-/// Finish pending search work so copy mode jumps to the settled match.
-fn settle(pane: &mut Pane) {
+/// Finish pending search work so copy mode jumps to the settled match, restarting if search fails.
+pub(crate) fn settle(search: &mut search::Controller, terminal: &Terminal) {
     for _ in 0..10_000 {
-        match pane.search.update(&pane.terminal) {
+        match search.update(terminal) {
             Ok(true) => {}
             Ok(false) => return,
             Err(_) => {
-                pane.search = search::Controller::default();
+                *search = search::Controller::default();
                 return;
             }
         }
@@ -1316,14 +1337,11 @@ fn key_event(k: &Key) -> Option<key::Event> {
     Some(event)
 }
 
-/// Format paths as space-separated shell words (bare if safe, otherwise single-quoted).
-/// Returns `None` if empty or if any path is non-UTF-8 or contains control characters.
+/// Format paths as space-separated shell words, quoted as the core quotes them. `None` if empty, or
+/// if any path is not UTF-8 or holds a control or invisible formatting character.
 pub(crate) fn shell_words(paths: &[PathBuf]) -> Option<String> {
-    let word = |path: &PathBuf| {
-        let path = path.to_str().filter(|p| !p.is_empty() && !p.chars().any(char::is_control))?;
-        let bare = path.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+,:@%=".contains(c));
-        Some(if bare { path.to_owned() } else { format!("'{}'", path.replace('\'', r"'\''")) })
-    };
+    use rex_rune::{settings::recent_paths::refused, ssh::setup::quote_arg};
+    let word = |path: &PathBuf| path.to_str().filter(|p| !p.is_empty() && !p.chars().any(refused)).map(quote_arg);
     let words = paths.iter().map(word).collect::<Option<Vec<_>>>()?;
     (!words.is_empty()).then(|| words.join(" "))
 }
@@ -1339,6 +1357,7 @@ mod tests {
         assert_eq!(words(&["/tmp/a.png", "/tmp/b c.txt"]).as_deref(), Some("/tmp/a.png '/tmp/b c.txt'"));
         assert_eq!(words(&["/tmp/it's $HOME"]).as_deref(), Some(r"'/tmp/it'\''s $HOME'"));
         assert_eq!(words(&["/tmp/a\nrm -rf ~"]), None, "a newline would run a command");
+        assert_eq!(words(&["/tmp/\u{202e}gnp.exe"]), None, "a bidi mark would hide what it is");
         assert_eq!(words(&[]), None);
     }
 
@@ -1539,6 +1558,9 @@ mod tests {
         assert_eq!((tabs(&moved), moved.tab.as_ref()), (vec![before[1].clone(), before[0].clone()], Some(&before[1])));
         local.move_tab(&session, &before[1], None);
         assert_eq!(tabs(&local.snapshot()), before, "to the end");
+        local.move_tab(&session, &before[0], Some(&before[0]));
+        local.move_tab(&session, &before[0], Some("window:gone"));
+        assert_eq!(tabs(&local.snapshot()), before, "not before itself, nor a tab that closed");
         local.close_tab(&session, &before[1]);
         local.open(session.clone(), Some(before[0].clone()));
         let s = local.snapshot();

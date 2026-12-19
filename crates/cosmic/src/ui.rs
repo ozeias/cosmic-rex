@@ -83,9 +83,17 @@ pub fn word(a: &Agent) -> &'static str {
     }
 }
 
-fn muted<'a>(text: impl Into<std::borrow::Cow<'a, str>> + 'a) -> Element<'a, Message> {
-    let c = Color { a: 0.7, ..Color::from(theme::active().cosmic().on_bg_color()) };
-    widget::text::caption(text).class(theme::Text::Color(c)).into()
+pub(crate) fn muted<'a>(text: impl Into<std::borrow::Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    faint(text).into()
+}
+
+/// A container filled with `fill` of the ink, rounded by `radius`.
+pub(crate) fn well(fill: f32, radius: f32) -> theme::Container<'static> {
+    theme::Container::custom(move |t: &Theme| widget::container::Style {
+        background: Some(Background::Color(Color { a: fill, ..t.cosmic().on_bg_color().into() })),
+        border: Border { radius: radius.into(), ..Default::default() },
+        ..Default::default()
+    })
 }
 
 /// A quiet row: neutral text, a soft fill on hover, a stronger one when it is open. The accent is
@@ -471,7 +479,7 @@ fn activity_list<'a>(
                 .push(crate::icons::of(row.program).tile(22.0))
                 .push(text.width(Length::Fill));
             let lit = lit.as_ref().is_some_and(|(id, window)| row.id == id && row.window == window);
-            let open = Message::OpenAgent(row.id.to_owned(), row.session.to_owned(), row.window.to_owned());
+            let open = Message::OpenTab(crate::sidebar::TabRef { id: row.id.to_owned(), session: row.session.to_owned(), window: row.window.to_owned() });
             list = list.push(widget::button::custom(line.padding([6, 8])).width(Length::Fill).class(row_class(lit)).on_press(open));
         }
     }
@@ -625,19 +633,22 @@ pub struct FindBar {
     pub count: Option<(String, bool)>,
     pub can_step: bool,
     pub width: f32,
+    /// False under a dialog: libcosmic's modal passes keys on, and a click in the dialog never
+    /// reaches this field, so it is shown disabled, which also drops its focus.
+    pub open: bool,
 }
 
 /// Floating find bar for a pane (captures clicks so they don't reach the terminal).
 pub fn find_bar<'a>(bar: FindBar) -> Element<'a, Message> {
-    let FindBar { key, id, text, count, can_step, width } = bar;
+    let FindBar { key, id, text, count, can_step, width, open } = bar;
     let typed = key.clone();
     let field = widget::text_input("Search terminal", text)
         .id(id)
         .leading_icon(widget::icon::from_name("system-search-symbolic").size(14).into())
-        .on_input(move |t| Message::FindText(typed.clone(), t))
         .on_focus(Message::FindFocus(key.clone(), true))
         .on_unfocus(Message::FindFocus(key.clone(), false))
         .width(Length::Fill);
+    let field = if open { field.on_input(move |t| Message::FindText(typed.clone(), t)) } else { field };
     let count = count.map(|(words, none)| {
         let color = if none {
             Color::from(theme::active().cosmic().destructive_color())
@@ -739,6 +750,110 @@ fn progress<'a>(bar: Option<(Option<u8>, Tone)>) -> Element<'a, Message> {
     }
 }
 
+/// Right-click menu for a tab (`moves` indicates whether previous/next sessions can accept it).
+pub(crate) fn tab_menu(moves: (bool, bool)) -> Vec<widget::menu::Tree<Message>> {
+    use widget::menu::Item;
+    let step = |can: bool, label, command| {
+        if can { Item::Button(label, None, command) } else { Item::ButtonDisabled(label, None, command) }
+    };
+    widget::menu::items(
+        &std::collections::HashMap::new(),
+        vec![
+            Item::Button("New tab", None, TabCommand::New),
+            Item::Button("Rename…", None, TabCommand::Rename),
+            Item::Divider,
+            step(moves.0, "Move to previous session", TabCommand::MoveToSession(false)),
+            step(moves.1, "Move to next session", TabCommand::MoveToSession(true)),
+            Item::Divider,
+            Item::Button("Copy tab link", None, TabCommand::CopyLink),
+            Item::Divider,
+            Item::Button("Close tab", None, TabCommand::Close),
+        ],
+    )
+}
+
+/// Where a tab is drawn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabPlace {
+    /// A pill in the title bar: quiet until open or pointed at, with × on the open tab too.
+    TitleBar,
+    /// A row under its session in the sidebar, as in Rex: × only under the pointer.
+    Sidebar,
+}
+
+/// A tab as the title bar and the sidebar both draw it: program icons, name, activity word, room
+/// for ×, and progress bar, on a fill marking the open and the pointed-at tab. Click opens it,
+/// double-click renames, middle-click or × closes, and right-click opens its menu without
+/// reaching the window menu behind. Not a button: libcosmic moves a tooltip inside a button by the
+/// button's own position, which took ×'s "Close tab" far from it.
+pub(crate) fn tab<'a>(
+    t: crate::sidebar::TabRef,
+    tab: &TabItem<'a>,
+    place: TabPlace,
+    hovered: bool,
+    moves: (bool, bool),
+    online: bool,
+    width: Length,
+) -> Element<'a, Message> {
+    let sidebar = place == TabPlace::Sidebar;
+    // The same room either way, so the name never moves when the × comes and goes.
+    let close: Element<'a, Message> = if online && (hovered || (tab.active && !sidebar)) {
+        widget::button::icon(widget::icon::from_name("window-close-symbolic").size(12))
+            .padding(2)
+            .tooltip("Close tab")
+            .on_press(Message::AskCloseTab(t.clone()))
+            .into()
+    } else {
+        widget::space::horizontal().into()
+    };
+    let face = widget::row::with_capacity(4)
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .push_maybe((!tab.icons.is_empty()).then(|| crate::icons::stack(&tab.icons, TAB_TILE, tab.active)))
+        .push(one_line(widget::text::body(tab.label)).width(Length::Fill))
+        .push_maybe(tab.word.clone().map(|(word, k)| {
+            widget::text::caption(word).class(theme::Text::Color(tone(k, &theme::active())))
+        }))
+        .push(widget::container(close).center_x(Length::Fixed(20.0)));
+    let body = widget::container(widget::column![face, progress(tab.bar)])
+        .padding(if sidebar { [2, 8, 1, 8] } else { [5, 4, 3, 6] })
+        .width(width)
+        .class(capsule(tab.active, hovered, !sidebar));
+    let watched = widget::mouse_area(body)
+        .interaction(cosmic::iced::mouse::Interaction::Pointer)
+        .on_enter(Message::HoverOn(crate::sidebar::Hover::Tab(t.clone())))
+        .on_exit(Message::HoverOff(crate::sidebar::Hover::Tab(t.clone())));
+    if !online {
+        return watched.into();
+    }
+    let watched = watched.on_press(Message::OpenTab(t.clone())).on_double_click(Message::AskRenameTab(t.clone()));
+    // Takes the middle press, and stops right presses before libcosmic's title bar opens its window menu.
+    let claimed = crate::claim::claim(watched, Some(Message::AskCloseTab(t.clone())));
+    widget::context_menu(claimed, Some(tab_menu(moves)))
+        .on_open(Message::TabMenu(t))
+        .on_surface_action(Message::Surface)
+        .into()
+}
+
+/// Fill style for tabs and Hybrid sidebar session rows: a rounded capsule marking active and
+/// hovered items. Inactive title-bar tabs stay quiet until hovered and the active tab gets Rex's
+/// stronger border, while sidebar rows always read in full.
+pub(crate) fn capsule<'a>(active: bool, lit: bool, title_bar: bool) -> theme::Container<'a> {
+    theme::Container::custom(move |th: &Theme| {
+        let c = th.cosmic();
+        let on: Color = c.on_bg_color().into();
+        let text = if active || lit || !title_bar { 1.0 } else { 0.65 };
+        let fill = if active { 0.12 } else { 0.0 } + if lit { 0.06 } else { 0.0 };
+        let edge = if active && title_bar { 1.0 } else { 0.0 };
+        widget::container::Style {
+            text_color: Some(Color { a: text, ..on }),
+            background: Some(Background::Color(Color { a: fill, ..on })),
+            border: Border { color: Color { a: 0.14, ..on }, width: edge, radius: c.radius_xl().into() },
+            ..Default::default()
+        }
+    })
+}
+
 /// The tab strip, matching Rex: one tray across the title bar, the open tab a raised pill, the
 /// others plain with a hairline between inactive tabs. Each tab has its own right-click menu and
 /// closes via middle click or its × without reaching the window menu behind. The × shows on the
@@ -746,13 +861,14 @@ fn progress<'a>(bar: Option<(Option<u8>, Tone)>) -> Element<'a, Message> {
 /// previous and next sessions can accept a tab. Tabs narrow proportionally to fit `room` down to
 /// [`NARROWEST_TAB`], then scroll horizontally.
 pub fn tabs<'a>(
+    (id, session): (&str, &str),
     tabs: Vec<TabItem<'a>>,
-    hovered: Option<&str>,
+    hover: Option<&crate::sidebar::Hover>,
     new_tab: Option<Message>,
     moves: (bool, bool),
+    online: bool,
     room: f32,
 ) -> Element<'a, Message> {
-    use widget::menu;
     let natural = |tab: &TabItem| {
         let behind = (crate::icons::stack_width(tab.icons.len(), TAB_TILE) - TAB_TILE).max(0.0);
         let base = if tab.word.is_some() { 250.0 } else { 180.0 };
@@ -760,75 +876,20 @@ pub fn tabs<'a>(
     };
     let room = room - if new_tab.is_some() { 48.0 } else { 0.0 } - 8.0;
     let wanted: f32 = tabs.iter().map(natural).sum();
-    let squeeze = if wanted > room { (room / wanted).max(0.0) } else { 1.0 };
+    // The pixel before each tab comes out first, so tabs that fit once narrowed don't scroll.
+    let pills = (room - tabs.len() as f32).max(0.0);
+    let squeeze = if wanted > pills { pills / wanted } else { 1.0 };
+    let widths: Vec<f32> = tabs.iter().map(|tab| (natural(tab) * squeeze).max(NARROWEST_TAB).floor()).collect();
     let mut strip = widget::row::with_capacity(tabs.len() * 2).align_y(Alignment::Center);
-    for (i, tab) in tabs.iter().enumerate() {
+    for (i, (tab, width)) in tabs.iter().zip(&widths).enumerate() {
         let quiet_pair = i > 0 && !tab.active && !tabs[i - 1].active;
         strip = strip.push(if quiet_pair { divider() } else { widget::space::horizontal().width(1).into() });
-        // The same room either way, so the label never moves when the × comes and goes.
-        let close: Element<'a, Message> = if tab.active || hovered == Some(tab.id) {
-            widget::button::icon(widget::icon::from_name("window-close-symbolic").size(12))
-                .padding(2)
-                .tooltip("Close tab")
-                .on_press(Message::AskCloseTab(tab.id.to_owned()))
-                .into()
-        } else {
-            widget::space::horizontal().into()
-        };
-        let face = widget::row::with_capacity(4)
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .push_maybe((!tab.icons.is_empty()).then(|| crate::icons::stack(&tab.icons, TAB_TILE, tab.active)))
-            .push(
-                one_line(widget::text::body(tab.label))
-                    .width(Length::Fill)
-                    .align_y(cosmic::iced::alignment::Vertical::Center),
-            )
-            .push_maybe(tab.word.clone().map(|(word, k)| {
-                widget::text::caption(word).class(theme::Text::Color(tone(k, &theme::active())))
-            }))
-            .push(widget::container(close).center_x(Length::Fixed(20.0)));
-        let button = widget::button::custom(widget::column![face, progress(tab.bar)].spacing(0))
-            .padding([5, 4, 3, 6])
-            .width(Length::Fixed((natural(tab) * squeeze).max(NARROWEST_TAB).floor()))
-            .class(tab_class(tab.active))
-            .on_press(Message::Tab(tab.id.to_owned()));
-        let step = |can: bool, label, command| {
-            if can { menu::Item::Button(label, None, command) } else { menu::Item::ButtonDisabled(label, None, command) }
-        };
-        let items = menu::items(
-            &std::collections::HashMap::new(),
-            vec![
-                menu::Item::Button("New tab", None, TabCommand::New),
-                menu::Item::Button("Rename…", None, TabCommand::Rename),
-                menu::Item::Divider,
-                step(moves.0, "Move to previous session", TabCommand::MoveToSession(false)),
-                step(moves.1, "Move to next session", TabCommand::MoveToSession(true)),
-                menu::Item::Divider,
-                menu::Item::Button("Copy tab link", None, TabCommand::CopyLink),
-                menu::Item::Divider,
-                menu::Item::Button("Close tab", None, TabCommand::Close),
-            ],
-        );
-        let watched = widget::mouse_area(button)
-            .on_enter(Message::HoverTab(tab.id.to_owned()))
-            .on_exit(Message::LeaveTab(tab.id.to_owned()));
-        let claimed = crate::claim::claim(watched, Some(Message::AskCloseTab(tab.id.to_owned())));
-        strip = strip.push(
-            widget::context_menu(claimed, Some(items))
-                .on_open(Message::TabMenu(tab.id.to_owned()))
-                .on_surface_action(Message::Surface),
-        );
+        let t = crate::sidebar::TabRef { id: id.to_owned(), session: session.to_owned(), window: tab.id.to_owned() };
+        let hovered = crate::sidebar::Hover::tab(hover, &t);
+        strip = strip.push(self::tab(t, tab, TabPlace::TitleBar, hovered, moves, online, Length::Fixed(*width)));
     }
-    if let Some(on_press) = new_tab {
-        strip = strip.push(widget::space::horizontal().width(4)).push(
-            widget::button::icon(widget::icon::from_name("list-add-symbolic"))
-                .padding(6)
-                .tooltip("New tab")
-                .on_press(on_press),
-        );
-    }
-    let overflows = tabs.len() as f32 * NARROWEST_TAB > room;
+    // Scroll when laid-out tabs plus 1 px dividers exceed `room`, keeping New tab outside the scroll.
+    let overflows = widths.iter().sum::<f32>() + tabs.len() as f32 > room;
     let strip: Element<'a, Message> = if overflows {
         use cosmic::iced::widget::scrollable::{Direction, Scrollbar};
         let bar = Scrollbar::new().width(2).scroller_width(2);
@@ -836,7 +897,16 @@ pub fn tabs<'a>(
     } else {
         strip.into()
     };
-    widget::container(strip)
+    let mut tray = widget::row::with_capacity(3).align_y(Alignment::Center).push(strip);
+    if let Some(on_press) = new_tab {
+        tray = tray.push(widget::space::horizontal().width(4)).push(
+            widget::button::icon(widget::icon::from_name("list-add-symbolic"))
+                .padding(6)
+                .tooltip("New tab")
+                .on_press(on_press),
+        );
+    }
+    widget::container(tray)
         .padding(3)
         .class(theme::Container::custom(|t: &Theme| {
             let c = t.cosmic();
@@ -865,36 +935,7 @@ pub fn toast(note: &str) -> Element<'_, Message> {
 }
 
 fn divider<'a>() -> Element<'a, Message> {
-    widget::container(widget::space::vertical().height(16))
-        .width(1)
-        .class(theme::Container::custom(|t: &Theme| widget::container::Style {
-            background: Some(Background::Color(Color { a: 0.15, ..Color::from(t.cosmic().on_bg_color()) })),
-            ..Default::default()
-        }))
-        .into()
-}
-
-fn tab_class(active: bool) -> theme::Button {
-    let style = move |t: &Theme, fill: f32, text: f32| {
-        let c = t.cosmic();
-        let on: Color = c.on_bg_color().into();
-        let mut s = widget::button::Style::new();
-        s.background = Some(Background::Color(Color { a: fill, ..on }));
-        s.border_radius = c.radius_xl().into();
-        if active {
-            s.border_width = 1.0;
-            s.border_color = Color { a: 0.14, ..on };
-        }
-        s.text_color = Some(Color { a: text, ..on });
-        s
-    };
-    let (rest, text) = if active { (0.12, 1.0) } else { (0.0, 0.65) };
-    theme::Button::Custom {
-        active: Box::new(move |_, t| style(t, rest, text)),
-        disabled: Box::new(move |t| style(t, rest, 0.5)),
-        hovered: Box::new(move |_, t| style(t, rest + 0.06, 1.0)),
-        pressed: Box::new(move |_, t| style(t, rest + 0.1, 1.0)),
-    }
+    widget::container(widget::space::vertical().height(16)).width(1).class(well(0.15, 0.0)).into()
 }
 
 type Text<'a> = widget::Text<'a, Theme>;
@@ -947,7 +988,7 @@ impl widget::menu::Action for SessionCommand {
 }
 
 /// Context menu for a session at `index` of `count`. Pass `open = false` for the active session.
-fn session_menu(index: usize, count: usize, open: bool) -> Vec<widget::menu::Tree<Message>> {
+pub(crate) fn session_menu(index: usize, count: usize, open: bool) -> Vec<widget::menu::Tree<Message>> {
     use widget::menu::Item;
     let step = |can: bool, label, command| {
         if can { Item::Button(label, None, command) } else { Item::ButtonDisabled(label, None, command) }
@@ -984,137 +1025,6 @@ impl<'a> BoxRow<'a> {
             Some(_) => None,
         }
     }
-}
-
-pub fn sidebar<'a>(rows: Vec<BoxRow<'a>>, current: Option<&str>) -> Element<'a, Message> {
-    let mut list = widget::column::with_capacity(rows.len() * 4).spacing(2);
-    for row in rows {
-        let id = &row.config.id;
-        let online = row.now.is_some_and(|s| s.connected);
-        let mut head = widget::row::with_capacity(4)
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .push(monogram(row.config))
-            .push(widget::text::heading(row.config.label.as_str()).width(Length::Fill));
-        if let Some(badge) = row.badge() {
-            head = head.push(muted(badge));
-        }
-        let edit = widget::button::icon(widget::icon::from_name("edit-symbolic").symbolic(true))
-            .extra_small()
-            .tooltip("Edit name or address")
-            .on_press(Message::EditBox(id.clone()));
-        let key = row.config.is_ssh().then(|| {
-            widget::button::icon(widget::icon::from_name("dialog-password-symbolic").symbolic(true))
-                .extra_small()
-                .tooltip("SSH key")
-                .on_press(Message::KeySheet(id.clone()))
-        });
-        let new = online.then(|| {
-            widget::button::icon(widget::icon::from_name("list-add-symbolic").symbolic(true))
-                .extra_small()
-                .tooltip("New session")
-                .on_press(Message::NewSession(id.clone()))
-        });
-        list = list.push(
-            widget::row::with_capacity(4)
-                .spacing(2)
-                .align_y(Alignment::Center)
-                .push(
-                    widget::button::custom(head.padding([4, 4]))
-                        .width(Length::Fill)
-                        .class(row_class(false))
-                        .on_press(Message::SelectBox(id.clone())),
-                )
-                .push_maybe(new)
-                .push_maybe(key)
-                .push(edit),
-        );
-        let Some(now) = row.now else { continue };
-        if !online && !now.status.is_empty() {
-            list = list.push(widget::container(muted(now.status.as_str())).padding([0, 8, 4, 40]));
-        }
-        let count = now.sessions.len();
-        let mut sessions = Vec::with_capacity(count);
-        for (i, s) in now.sessions.iter().enumerate() {
-            let selected = online
-                && current == Some(id.as_str())
-                && now.session.as_deref() == Some(s.id.as_str());
-            // The agent that most needs a look speaks for its session.
-            let top = now.agents.iter().find(|a| a.session == s.id);
-            let news = top.map_or_else(String::new, edge);
-            let name = widget::row::with_capacity(2)
-                .spacing(8)
-                .push(one_line(widget::text::body(s.label.as_str())).width(Length::Fill))
-                .push(muted(news));
-            let says = match top {
-                Some(a) => match &a.message {
-                    Some(m) if a.state != AgentState::Idle => format!("{}: {m}", word(a)),
-                    _ => word(a).to_owned(),
-                },
-                None => s.about.clone(),
-            };
-            let lines = widget::column::with_capacity(2)
-                .push(name)
-                .push(one_line(faint(says)).width(Length::Fill));
-            let line = widget::row::with_capacity(3)
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .push(status(s.state))
-                .push(crate::icons::of(&s.program).tile(18.0))
-                .push(lines.width(Length::Fill));
-            // Sessions of an unreachable box are what was last seen, and can't be opened or changed.
-            let button = widget::button::custom(line.padding([2, 2, 2, 6]))
-                .width(Length::Fill)
-                .class(row_class(selected))
-                .on_press_maybe(online.then(|| Message::OpenSession(id.clone(), s.id.clone())));
-            sessions.push(if online {
-                widget::context_menu(button, Some(session_menu(i, count, true)))
-                    .on_open(Message::SessionMenu(id.clone(), s.id.clone()))
-                    .on_surface_action(Message::Surface)
-                    .into()
-            } else {
-                button.into()
-            });
-        }
-        let on_move = (online && count > 1).then(|| {
-            let (id, order): (String, Vec<String>) =
-                (id.clone(), now.sessions.iter().map(|s| s.id.clone()).collect());
-            move |row: usize, slot: usize| Message::MoveSession { id: id.clone(), session: order[row].clone(), slot }
-        });
-        list = list.push(crate::reorder::reorder(sessions, on_move));
-        if online && now.sessions.is_empty() {
-            list = list.push(widget::container(muted("No sessions")).padding([2, 8, 6, 40]));
-        }
-        list = list.push(widget::space::vertical().height(8));
-    }
-    let panel = widget::column::with_capacity(2)
-        .push(widget::scrollable(list).height(Length::Fill))
-        .push(
-            widget::button::custom(
-                widget::row::with_capacity(2)
-                    .spacing(8)
-                    .align_y(Alignment::Center)
-                    .push(widget::icon::from_name("list-add-symbolic").size(16))
-                    .push(widget::text::body("Add Remote Host…"))
-                    .padding([4, 4]),
-            )
-            .width(Length::Fill)
-            .class(row_class(false))
-            .on_press(Message::AddBox),
-        );
-    widget::container(panel)
-        .padding(12)
-        .width(Length::Fixed(280.0))
-        .height(Length::Fill)
-        .class(theme::Container::custom(|t: &Theme| {
-            let c = t.cosmic();
-            widget::container::Style {
-                // On the window itself, as in Rex: the panes are the raised surfaces.
-                text_color: Some(c.on_bg_color().into()),
-                ..Default::default()
-            }
-        }))
-        .into()
 }
 
 /// One queue across every box. A waiting row opens its answer sheet; others go to the pane.
@@ -1174,7 +1084,7 @@ pub fn inbox<'a>(items: Vec<(&'a BoxConfig, &'a Snapshot, &'a Agent)>) -> Elemen
                         if a.state == AgentState::Blocked {
                             Message::Ask(config.id.clone(), Box::new((*a).clone()))
                         } else {
-                            Message::OpenAgent(config.id.clone(), a.session.clone(), a.window.clone())
+                            Message::OpenTab(crate::sidebar::TabRef { id: config.id.clone(), session: a.session.clone(), window: a.window.clone() })
                         }
                     })),
             );
@@ -1301,6 +1211,8 @@ pub(crate) enum PaneCommand {
     Zoom,
     ClosePane,
     CloseTab,
+    /// Brings a Hidden toolbar back for good, as COSMIC Terminal's Show header does.
+    ShowToolbar,
 }
 
 impl widget::menu::Action for PaneCommand {
@@ -1318,12 +1230,14 @@ pub struct PaneMenu {
     pub can_zoom: bool,
     /// It is not the session's only pane.
     pub can_close: bool,
+    /// The toolbar is Hidden: offer Show toolbar.
+    pub toolbar_hidden: bool,
 }
 
 /// The pane menu, as most Linux terminals have it. Copy needs a selection; what reaches the
 /// program or the server needs a live pane.
 pub fn pane_menu(p: PaneMenu) -> Vec<widget::menu::Tree<Message>> {
-    let PaneMenu { selected, live, zoomed, can_zoom, can_close } = p;
+    let PaneMenu { selected, live, zoomed, can_zoom, can_close, toolbar_hidden } = p;
     use widget::menu::{Item, KeyBind, key_bind::Modifier};
     let when = |can: bool, label, command| {
         if can { Item::Button(label, None, command) } else { Item::ButtonDisabled(label, None, command) }
@@ -1339,9 +1253,7 @@ pub fn pane_menu(p: PaneMenu) -> Vec<widget::menu::Tree<Message>> {
         (keys("e"), PaneCommand::SplitDown),
         (keys("w"), PaneCommand::ClosePane),
     ]);
-    widget::menu::items(
-        &binds,
-        vec![
+    let mut items = vec![
             when(selected, "Copy", PaneCommand::Copy),
             when(live, "Paste", PaneCommand::Paste),
             Item::Button("Select all", None, PaneCommand::SelectAll),
@@ -1353,38 +1265,41 @@ pub fn pane_menu(p: PaneMenu) -> Vec<widget::menu::Tree<Message>> {
             Item::Divider,
             when(can_close, "Close pane", PaneCommand::ClosePane),
             Item::Button("Close tab", None, PaneCommand::CloseTab),
-        ],
-    )
+        ];
+    if toolbar_hidden {
+        items.extend([Item::Divider, Item::Button("Show toolbar", None, PaneCommand::ShowToolbar)]);
+    }
+    widget::menu::items(&binds, items)
 }
 
-/// The title bar's View menu: the terminal font, as Rex's own clients have it, and how much
-/// contrast text is kept at.
+/// The title bar's View menu: the terminal font, as Rex's own clients have it, and Settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ViewCommand {
     Bigger,
     Smaller,
     Reset,
-    Contrast(crate::contrast::Contrast),
-    Toolbar(Toolbar),
-    Page(crate::pages::Page),
+    Settings,
 }
 
-/// Where boxes and sessions appear: title-bar menu (Above) or left sidebar (Left).
+/// Where sessions and tabs appear: both in the title bar (Above), both in the sidebar (Left), or
+/// sessions in the sidebar and tabs in the title bar (Hybrid).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Toolbar {
     #[default]
     Above,
     Left,
+    Hybrid,
 }
 
 impl Toolbar {
-    pub const ALL: [Self; 2] = [Self::Above, Self::Left];
-    pub const LABELS: [&'static str; 2] = [Self::Above.label(), Self::Left.label()];
+    pub const ALL: [Self; 3] = [Self::Above, Self::Left, Self::Hybrid];
+    pub const LABELS: [&'static str; 3] = [Self::Above.label(), Self::Left.label(), Self::Hybrid.label()];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Above => "Above",
             Self::Left => "Left (sidebar)",
+            Self::Hybrid => "Hybrid",
         }
     }
 
@@ -1392,7 +1307,18 @@ impl Toolbar {
         match self {
             Self::Above => "above",
             Self::Left => "left",
+            Self::Hybrid => "hybrid",
         }
+    }
+
+    /// It has a sidebar, listing sessions.
+    pub fn sidebar(self) -> bool {
+        self != Self::Above
+    }
+
+    /// Its open sidebar lists each session's tabs, so the title bar drops them.
+    pub fn tabs_in_sidebar(self) -> bool {
+        self == Self::Left
     }
 
     pub fn from_key(key: &str) -> Option<Self> {
@@ -1428,6 +1354,7 @@ pub fn view_menu<'a>(v: ViewMenu) -> Element<'a, Message> {
         (ctrl("0"), ViewCommand::Reset),
         (ctrl("="), ViewCommand::Bigger),
         (ctrl("-"), ViewCommand::Smaller),
+        (ctrl(","), ViewCommand::Settings),
     ]);
     let items = widget::menu::items(
         &binds,
@@ -1438,7 +1365,7 @@ pub fn view_menu<'a>(v: ViewMenu) -> Element<'a, Message> {
             Item::Divider,
         ]
         .into_iter()
-        .chain(crate::pages::Page::SETTINGS.map(|p| Item::Button(p.menu_label(), None, ViewCommand::Page(p))))
+        .chain([Item::Button("Settings…", None, ViewCommand::Settings)])
         .collect(),
     );
     widget::menu::bar(vec![Tree::with_children(
@@ -1488,4 +1415,27 @@ pub fn tailnet<'a>(
         );
     }
     list.push(widget::container(widget::scrollable(rows)).max_height(220.0)).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layouts_save_by_key_and_only_left_lists_tabs_in_its_sidebar() {
+        for t in Toolbar::ALL {
+            assert_eq!(Toolbar::from_key(t.key()), Some(t));
+        }
+        assert_eq!(Toolbar::from_key("top"), None);
+        assert_eq!(Toolbar::ALL.map(Toolbar::sidebar), [false, true, true]);
+        assert_eq!(Toolbar::ALL.map(Toolbar::tabs_in_sidebar), [false, true, false], "Hybrid keeps them above");
+    }
+
+    #[test]
+    fn a_hidden_toolbar_comes_back_from_a_panes_menu() {
+        let menu = |toolbar_hidden| {
+            pane_menu(PaneMenu { selected: false, live: true, zoomed: false, can_zoom: true, can_close: true, toolbar_hidden }).len()
+        };
+        assert_eq!(menu(true), menu(false) + 2, "a divider and Show toolbar");
+    }
 }

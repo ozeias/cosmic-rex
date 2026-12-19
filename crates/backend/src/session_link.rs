@@ -12,11 +12,6 @@ pub struct SessionLink {
     pub tab: Option<String>,
 }
 
-/// Whether a launch argument starts with `rex:` (case-insensitive), validated later by [`Boxes::read_link`].
-pub fn looks_like_link(argument: &str) -> bool {
-    link::looks_like_link(argument)
-}
-
 impl BoxConfig {
     /// Formats a `rex://session` link for `session` (and optional tab `window`), stripping any
     /// password, query, or fragment. Returns `None` for local shells or unencodable IDs.
@@ -65,6 +60,7 @@ mod tests {
             connect_on_start: false,
             shell: None,
             folder: None,
+            icon: Default::default(),
         };
         Boxes::temporary(vec![
             make("here", &crate::local_endpoint()),
@@ -99,6 +95,5 @@ mod tests {
         assert!(boxes.read_link("https://example.org").is_err());
         let secret = "rex://session?host=local&session=hunter2%00";
         assert!(!refused(secret).contains("hunter2"), "a refusal never repeats the link");
-        assert!(looks_like_link("REX://session") && !looks_like_link("--demo"));
     }
 }

@@ -1,9 +1,9 @@
 //! What a frontend draws: plain data derived from the core's model.
 use crate::Frame;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use rex_rune::{
     connection::{
-        DEFAULT_TAB_LABEL, HostModel,
+        DEFAULT_TAB_LABEL, HostModel, TRANSFER_WINDOW_MIN_API_REVISION, UNDO_CLOSE_MIN_API_REVISION,
         activity::{BlockedKind, DesktopNotice, ProgramState, StatusRecord, TERMINAL, TerminalProgress},
     },
     layout,
@@ -62,10 +62,8 @@ pub struct Program {
 impl Program {
     /// Read a pane's program metadata (matching rex-rune's `PaneProgram::of`).
     fn of(m: &HostModel, block: &str) -> Self {
-        let named = m.activity.get(block).and_then(|records| deciding(records.values())).and_then(|r| r.app.as_deref());
-        let name = named.or_else(|| m.programs.get(block).map(String::as_str));
         Self {
-            name: name.map(|n| plain(n, 64)),
+            name: program_name(m, block, 64),
             executable: m.executables.get(block).map(|e| plain(e, 256)),
             script: m.scripts.get(block).map(|s| plain(s, 256)),
         }
@@ -92,6 +90,8 @@ pub struct Session {
     pub about: String,
     /// Program running in the focused pane of this client's active tab for this session.
     pub program: Program,
+    /// Cached tabs while [`crate::Host::list_tabs`] is active, or `None` until fetched.
+    pub tabs: Option<Vec<Tab>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -276,16 +276,15 @@ impl ServerView {
     fn new(m: &HostModel) -> Option<Self> {
         let info = &m.server_info;
         let process = info.process.reported();
-        let text = |s: &Option<String>, max| s.as_deref().map(|s| plain(s, max).trim().to_owned()).filter(|s| !s.is_empty());
         let view = Self {
-            version: text(&info.build.reported().and_then(|b| b.rex_version.clone()), 40),
+            version: text(info.build.reported().and_then(|b| b.rex_version.as_deref()), 40),
             revisions: info.api_revisions,
             api: m.protocol.api_revision.filter(|_| m.connected),
-            started: process.and_then(|p| p.started_at.as_deref()).and_then(unix_seconds),
+            started: process.and_then(|p| started(p.started_at.as_deref()?, SystemTime::now())),
             sessions: process.and_then(|p| p.session_count),
-            address: process.and_then(|p| text(&p.listeners.first().map(|l| l.endpoint.clone()), 300)),
-            tailscale: process.and_then(|p| text(&p.tailscale.as_ref().map(|t| t.state.clone()), 40)),
-            tailnet_name: process.and_then(|p| text(&p.tailscale.as_ref().and_then(|t| t.dns_name.clone()), 200)),
+            address: process.and_then(|p| text(p.listeners.first().map(|l| l.endpoint.as_str()), 300)),
+            tailscale: process.and_then(|p| text(p.tailscale.as_ref().map(|t| t.state.as_str()), 40)),
+            tailnet_name: process.and_then(|p| text(p.tailscale.as_ref()?.dns_name.as_deref(), 200)),
         };
         (view != Self::default()).then_some(view)
     }
@@ -296,52 +295,25 @@ impl ServerView {
     }
 }
 
-/// Parse an RFC 3339 timestamp into Unix seconds (returns None if invalid or before 1970).
-fn unix_seconds(text: &str) -> Option<u64> {
-    let b = text.as_bytes();
-    let digits = |from: usize, len: usize| -> Option<i64> {
-        let part = b.get(from..from + len)?;
-        part.iter().all(u8::is_ascii_digit).then(|| part.iter().fold(0, |n, d| n * 10 + i64::from(d - b'0')))
-    };
-    let (year, month, day) = (digits(0, 4)?, digits(5, 2)?, digits(8, 2)?);
-    let (hour, minute, second) = (digits(11, 2)?, digits(14, 2)?, digits(17, 2)?);
-    let separated = b.get(4) == Some(&b'-') && b.get(7) == Some(&b'-') && matches!(b.get(10), Some(b'T' | b't' | b' '));
-    if !separated || b.get(13) != Some(&b':') || b.get(16) != Some(&b':') {
-        return None;
-    }
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
-        return None;
-    }
-    let mut at = 19;
-    if b.get(at) == Some(&b'.') {
-        at += 1;
-        let start = at;
-        while b.get(at).is_some_and(u8::is_ascii_digit) {
-            at += 1;
-        }
-        if at == start {
-            return None;
-        }
-    }
-    let offset = match b.get(at) {
-        Some(b'Z' | b'z') if at + 1 == b.len() => 0,
-        Some(sign @ (b'+' | b'-')) if at + 6 == b.len() && b[at + 3] == b':' => {
-            let minutes = digits(at + 1, 2)? * 60 + digits(at + 4, 2)?;
-            if *sign == b'+' { minutes } else { -minutes }
-        }
-        _ => return None,
-    };
-    // Days from 1970-01-01 to the date (Howard Hinnant's days_from_civil).
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    u64::try_from(days * 86_400 + hour * 3600 + minute * 60 + second - offset * 60).ok()
+/// When a server says it started, in Unix seconds, read as the core reads report times: RFC 3339,
+/// a minute ahead of `wall` counting as now, and nothing over a year old.
+fn started(at: &str, wall: SystemTime) -> Option<u64> {
+    let since = wall.checked_sub(rex_rune::connection::activity::time::reported_elapsed(at, wall)?)?;
+    Some(since.duration_since(UNIX_EPOCH).ok()?.as_secs())
 }
 
 impl Snapshot {
+    /// Whether the connected Rex server can bring back a close.
+    pub fn can_undo_close(&self) -> bool {
+        self.api_at_least(UNDO_CLOSE_MIN_API_REVISION)
+    }
+    /// Whether the connected Rex server can move a tab to another session (API 22+).
+    pub fn can_transfer_tab(&self) -> bool {
+        self.api_at_least(TRANSFER_WINDOW_MIN_API_REVISION)
+    }
+    fn api_at_least(&self, min: u32) -> bool {
+        self.server.as_ref().and_then(|s| s.api).is_some_and(|api| api >= min)
+    }
     pub fn focused(&self) -> Option<&str> {
         self.panes.iter().find(|p| p.focused).map(|p| p.block.as_str())
     }
@@ -368,6 +340,7 @@ impl Snapshot {
                         .unwrap_or_default(),
                     about: focused.map_or_else(String::new, |b| pane_title(m, b)),
                     program: focused.and_then(|b| b.block_id.as_deref()).map_or_else(Program::default, |b| Program::of(m, b)),
+                    tabs: None,
                 }
             })
             .collect();
@@ -382,14 +355,7 @@ impl Snapshot {
             notice: m.notice.as_deref().map(|n| plain(n, 300)),
             sessions,
             session: m.selected.clone(),
-            tabs: m
-                .view()
-                .into_iter()
-                .flat_map(|v| &v.windows)
-                .filter_map(|w| {
-                    Some(Tab { id: w.window_id.clone()?, label: tab_label(m, w), programs: programs(m, w) })
-                })
-                .collect(),
+            tabs: m.view().map_or_else(Vec::new, |v| tabs(m, v)),
             no_tabs: m.view().is_some_and(|v| v.windows.is_empty()),
             ended: false,
             theme_declared: m.theme_declared,
@@ -407,7 +373,9 @@ impl Snapshot {
                             };
                             (t.frame.clone().map(Frame), link, t.copy_ended_epoch)
                         }
-                        None if creator(window, &p.block) == Some(TERMINAL) => (None, PaneLink::Loading, 0),
+                        None if layer_block(window, &p.block).and_then(|b| b.creator_name.as_deref()) == Some(TERMINAL) => {
+                            (None, PaneLink::Loading, 0)
+                        }
                         None => (None, PaneLink::NotTerminal, 0),
                     };
                     PaneView {
@@ -494,11 +462,7 @@ fn deciding<'a>(records: impl Iterator<Item = &'a StatusRecord>) -> Option<&'a S
 fn activity(m: &HostModel) -> Vec<TabActivity> {
     let mut all = Vec::new();
     for (session, view) in &m.views {
-        let session_label = m
-            .sessions
-            .iter()
-            .find(|s| &s.session_id == session)
-            .map_or_else(|| view.label.clone().unwrap_or_default(), |s| s.label.clone());
+        let session_label = session_label(m, session);
         for w in &view.windows {
             let Some(window) = &w.window_id else { continue };
             let blocks = || w.layers.iter().flat_map(|l| &l.blocks).filter_map(|b| b.block_id.as_deref());
@@ -509,7 +473,7 @@ fn activity(m: &HostModel) -> Vec<TabActivity> {
                 ages.collect::<Option<Vec<_>>>()?.into_iter().min_by(|a, b| a.cmp_start(*b))
             });
             let focused = focused_block(w).and_then(|b| b.block_id.as_deref());
-            let program = top.and_then(|r| r.app.as_deref()).or_else(|| m.programs.get(focused?).map(String::as_str));
+            let program = top.and_then(|r| text(r.app.as_deref(), 32)).or_else(|| text(m.programs.get(focused?).map(String::as_str), 32));
             // Prefer explicit terminal progress over status-record percentages.
             let clamp = |n: Option<u8>| n.map(|n| n.min(100));
             let progress = match blocks().filter_map(|b| m.progress.get(b).copied()).max_by_key(|p| p.rank()) {
@@ -523,11 +487,11 @@ fn activity(m: &HostModel) -> Vec<TabActivity> {
                 session: session.clone(),
                 window: window.clone(),
                 tab: tab_label(m, w),
-                session_label: plain(&session_label, 40),
+                session_label: session_label.clone(),
                 state: top.map_or(AgentState::Idle, |r| state(r.state)),
                 waiting_for: top.and_then(|r| r.kind).map(waiting_for),
-                message: top.and_then(|r| r.msg.as_deref().or(r.title.as_deref())).map(|t| plain(t, 200)),
-                program: program.map(|p| plain(p, 32)),
+                message: top.and_then(|r| text(r.msg.as_deref(), 200).or_else(|| text(r.title.as_deref(), 200))),
+                program,
                 live: top.is_some_and(|r| r.live),
                 reporting: top.is_some(),
                 progress,
@@ -537,22 +501,34 @@ fn activity(m: &HostModel) -> Vec<TabActivity> {
         }
     }
     // Preserve server order: sessions as listed, tabs as laid out (stable sort keeps each view's tab order).
-    let order = |s: &str| m.sessions.iter().position(|x| x.session_id == s).unwrap_or(usize::MAX);
+    let listed: std::collections::HashMap<&str, usize> = m.sessions.iter().enumerate().map(|(i, s)| (s.session_id.as_str(), i)).collect();
+    let order = |s: &str| listed.get(s).copied().unwrap_or(usize::MAX);
     all.sort_by(|a, b| order(&a.session).cmp(&order(&b.session)).then_with(|| a.session.cmp(&b.session)));
     all
 }
 
-fn creator<'a>(window: Option<&'a rexrs::api::session::Window>, block: &str) -> Option<&'a str> {
-    window?
-        .layers
-        .iter()
-        .flat_map(|l| &l.blocks)
-        .find(|b| b.block_id.as_deref() == Some(block))?
-        .creator_name
-        .as_deref()
+impl Snapshot {
+    /// Give each session the tabs the core has read for it.
+    pub(crate) fn list_tabs(&mut self, m: &HostModel) {
+        for s in &mut self.sessions {
+            // The open session's are read already, from the same view.
+            s.tabs = match m.views.get(&s.id) {
+                Some(_) if m.selected.as_ref() == Some(&s.id) => Some(self.tabs.clone()),
+                Some(v) => Some(tabs(m, v)),
+                None => None,
+            };
+        }
+    }
 }
 
-/// Collect a tab's pane programs, focused pane first (matching rex-rune's `tab_programs`).
+fn tabs(m: &HostModel, v: &rexrs::api::session::ViewResponse) -> Vec<Tab> {
+    let tab = |w: &rexrs::api::session::Window| {
+        Some(Tab { id: w.window_id.clone()?, label: tab_label(m, w), programs: programs(m, w) })
+    };
+    v.windows.iter().filter_map(tab).collect()
+}
+
+/// A tab's pane programs, focused pane first (matching rex-rune's `tab_programs`).
 fn programs(m: &HostModel, w: &rexrs::api::session::Window) -> Vec<Program> {
     let focused = focused_block(w).and_then(|b| b.block_id.as_deref());
     let rest = w.layers.iter().flat_map(|l| &l.blocks).filter_map(|b| b.block_id.as_deref()).filter(|b| Some(*b) != focused);
@@ -565,8 +541,9 @@ fn pane_title(m: &HostModel, block: &rexrs::api::session::LayerBlock) -> String 
     let label = block.label.as_deref().filter(|l| !l.is_empty());
     let flavor = block.flavor.as_deref().and_then(|f| f.rsplit('.').next());
     let default = block.creator_name.as_deref() == Some(TERMINAL) && label.is_none_or(|l| flavor == Some(l));
-    let title = default.then(|| m.title(block.block_id.as_deref()?)).flatten();
-    plain(title.or(label).unwrap_or(UNNAMED), 60)
+    // Each source is cleaned before it is chosen, so an invisible title falls through to the next.
+    let title = default.then(|| text(m.title(block.block_id.as_deref()?), 60)).flatten();
+    title.or_else(|| text(label, 60)).unwrap_or_else(|| UNNAMED.to_owned())
 }
 
 fn layer_block<'a>(
@@ -576,19 +553,9 @@ fn layer_block<'a>(
     window?.layers.iter().flat_map(|l| &l.blocks).find(|b| b.block_id.as_deref() == Some(block))
 }
 
-pub(crate) fn owner<'a>(m: &'a HostModel, session: &str, block: &str) -> Option<&'a str> {
-    m.views
-        .get(session)
-        .into_iter()
-        .flat_map(|v| &v.windows)
-        .flat_map(|w| &w.layers)
-        .flat_map(|l| &l.blocks)
-        .find(|b| b.block_id.as_deref() == Some(block))
-        .and_then(|b| b.owner.as_deref())
-}
-
 pub(crate) fn size(m: &HostModel, session: &str, block: &str) -> Size {
-    match owner(m, session, block) {
+    let mut blocks = m.views.get(session).into_iter().flat_map(|v| &v.windows).flat_map(|w| &w.layers).flat_map(|l| &l.blocks);
+    match blocks.find(|b| b.block_id.as_deref() == Some(block)).and_then(|b| b.owner.as_deref()) {
         None | Some("") => Size::Unclaimed,
         Some(id) if id == m.client_id => Size::Here,
         Some(_) => Size::Elsewhere,
@@ -631,61 +598,69 @@ fn focused_block(w: &rexrs::api::session::Window) -> Option<&rexrs::api::session
     blocks.clone().find(|b| b.block_id.is_some() && b.block_id.as_deref() == focused).or_else(|| blocks.next())
 }
 
-/// Tab label, falling back to the focused pane's terminal title when the tab is unnamed.
+/// The app its deciding status record names, else its foreground program, each cleaned to `max`
+/// before it is picked.
+fn program_name(m: &HostModel, block: &str, max: usize) -> Option<String> {
+    let named = m.activity.get(block).and_then(|records| deciding(records.values())).and_then(|r| r.app.as_deref());
+    text(named, max).or_else(|| text(m.programs.get(block).map(String::as_str), max))
+}
+
+/// Tab label. An unnamed tab shows its focused pane's terminal title, else what that pane runs, else "Shell":
+/// the server's "Window xxxxxxxx" is an id, and the core reads titles only for the session on screen.
 fn tab_label(m: &HostModel, w: &rexrs::api::session::Window) -> String {
-    let label = w.label.as_deref().filter(|l| !l.is_empty());
-    let title = default_tab_label(w).then(|| focused_block(w).and_then(|b| m.title(b.block_id.as_deref()?))).flatten();
-    plain(title.or(label).unwrap_or(UNNAMED), 40)
+    let label = w.label.as_deref().filter(|_| !default_tab_label(w));
+    let block = || focused_block(w).and_then(|b| b.block_id.as_deref());
+    let shown = text(label, 40).or_else(|| block().and_then(|b| text(m.title(b), 40).or_else(|| program_name(m, b, 40))));
+    shown.unwrap_or_else(|| DEFAULT_TAB_LABEL.to_owned())
 }
 
 fn agents(m: &HostModel) -> Vec<Agent> {
     let mut all = Vec::new();
     for (session, view) in &m.views {
         // The session list follows renames; a cached view can lag behind.
-        let label = m
-            .sessions
-            .iter()
-            .find(|s| &s.session_id == session)
-            .map_or_else(|| view.label.clone().unwrap_or_default(), |s| s.label.clone());
+        let label = session_label(m, session);
         for w in &view.windows {
             let Some(window) = &w.window_id else { continue };
-            for block in w.layers.iter().flat_map(|l| &l.blocks).filter_map(|b| b.block_id.as_ref())
-            {
-                let Some(r) = m.activity.get(block).and_then(|records| deciding(records.values())) else {
-                    continue;
-                };
-                let mut agent = agent(r, session, window, block, &label, &tab_label(m, w));
-                agent.program = Program::of(m, block);
-                all.push(agent);
+            let blocks = w.layers.iter().flat_map(|l| &l.blocks).filter_map(|b| b.block_id.as_ref());
+            let reports = blocks.filter_map(|block| Some((block, deciding(m.activity.get(block)?.values())?))).collect::<Vec<_>>();
+            if reports.is_empty() {
+                continue;
             }
+            let place = format!("{label} / {}", tab_label(m, w));
+            all.extend(reports.into_iter().map(|(block, r)| agent(r, session, window, block, place.clone(), Program::of(m, block))));
         }
     }
     all.sort_by(Agent::by_urgency);
     all
 }
 
-fn agent(
-    r: &StatusRecord,
-    session: &str,
-    window: &str,
-    block: &str,
-    session_label: &str,
-    tab: &str,
-) -> Agent {
+fn agent(r: &StatusRecord, session: &str, window: &str, block: &str, place: String, program: Program) -> Agent {
     Agent {
         session: session.to_owned(),
         window: window.to_owned(),
         block: block.to_owned(),
         state: state(r.state),
         waiting_for: r.kind.map(waiting_for),
-        app: plain(r.app.as_deref().unwrap_or("program"), 32),
-        message: r.msg.as_deref().or(r.title.as_deref()).map(|t| plain(t, 200)),
-        place: format!("{} / {tab}", plain(session_label, 40)),
+        app: text(r.app.as_deref(), 32).unwrap_or_else(|| "program".to_owned()),
+        message: text(r.msg.as_deref(), 200).or_else(|| text(r.title.as_deref(), 200)),
+        place,
         since: r.age.and_then(|a| a.observed.checked_sub(a.initial)),
         progress: r.progress,
         live: r.live,
-        program: Program::default(),
+        program,
     }
+}
+
+/// [`plain`] text without the spaces around it, or `None` when nothing is left.
+pub(crate) fn text(value: Option<&str>, max: usize) -> Option<String> {
+    let shown = plain(value?.trim(), max);
+    let shown = shown.trim();
+    (!shown.is_empty()).then(|| shown.to_owned())
+}
+
+/// What a person typed, to send on: no control characters, at most `max` of them.
+pub(crate) fn typed(value: &str, max: usize) -> String {
+    value.chars().filter(|c| !c.is_control()).take(max).collect()
 }
 
 /// Terminal text made safe to show in a label: no control, direction or invisible characters,
@@ -767,14 +742,15 @@ mod tests {
 
     #[test]
     fn server_times_are_read_as_rfc_3339_and_nothing_else() {
-        assert_eq!(unix_seconds("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(unix_seconds("2026-12-11T22:22:25.508038979Z"), Some(1_797_027_745));
-        assert_eq!(unix_seconds("2026-12-11T23:22:25+01:00"), Some(1_797_027_745), "an offset is taken off");
-        assert_eq!(unix_seconds("2024-02-29T12:00:00-03:30"), Some(1_709_220_600));
-        for bad in ["", "yesterday", "2026-12-11", "2026-13-01T00:00:00Z", "2026-12-11T22:22:25", "2026-12-11T22:22:25.Z",
-            "2026-12-11T22:22:25Zjunk", "1969-12-31T23:59:59Z", "2026-12-11T24:00:00Z", "２026-12-11T22:22:25Z"]
+        let wall = UNIX_EPOCH + std::time::Duration::from_secs(1_797_027_745 + 3600);
+        assert_eq!(started("2026-12-11T22:22:25.508038979Z", wall), Some(1_797_027_745));
+        assert_eq!(started("2026-12-11T23:22:25+01:00", wall), Some(1_797_027_745), "an offset is taken off");
+        assert_eq!(started("2026-12-11T23:23:25Z", wall), Some(1_797_031_345), "a minute ahead is now");
+        for bad in ["", "yesterday", "2026-12-11", "2026-13-01T00:00:00Z", "2026-02-31T00:00:00Z", "2026-12-11T22:22:60Z",
+            "2026-12-11T22:22:25", "2026-12-11T22:22:25.Z", "2026-12-11T22:22:25Zjunk", "2026-12-11T24:00:00Z", "２026-12-11T22:22:25Z",
+            "2026-12-11T23:24:26Z", "2025-12-01T00:00:00Z"]
         {
-            assert_eq!(unix_seconds(bad), None, "{bad:?}");
+            assert_eq!(started(bad, wall), None, "{bad:?}");
         }
     }
 
@@ -802,7 +778,7 @@ mod tests {
         let view = ServerView::new(&m).unwrap();
         assert_eq!(view.api, Some(ours));
         assert_eq!(view.version.as_deref(), Some("1.0.1"), "control and bidi characters are dropped");
-        assert_eq!((view.started, view.sessions), (Some(1_797_027_745), Some(6)));
+        assert_eq!(view.sessions, Some(6), "its start time is read by `started`, against the clock");
         assert_eq!(view.address.as_deref(), Some("unix:///run/rex.sock"));
         assert_eq!((view.tailscale.as_deref(), view.tailnet_name.as_deref()), (Some("running"), Some("box.tail1.ts.net")));
         assert_eq!(view.compatibility(), Some(Compatibility::Full));
@@ -881,7 +857,7 @@ mod tests {
         assert_eq!(s.agents[0].state, AgentState::Blocked);
         assert_eq!(s.agents[0].waiting_for, Some(WaitingFor::Permission));
         assert_eq!(s.agents[0].message.as_deref(), Some("Run tests?"));
-        assert_eq!(s.agents[0].place, "work / Shell");
+        assert_eq!(s.agents[0].place, "work / claude-code", "an unnamed tab shows what its pane runs");
         assert_eq!(s.agents[1].app, "cargo");
         assert_eq!(s.sessions[0].state, AgentState::Blocked);
         assert_eq!(s.sessions[1].state, AgentState::Idle);
@@ -896,7 +872,7 @@ mod tests {
         let tab = |m: &HostModel| Snapshot::new(m).activity.into_iter().next().expect("one tab");
         let t = tab(&m);
         assert_eq!((t.session.as_str(), t.window.as_str()), ("session:a", "window:1"));
-        assert_eq!((t.tab.as_str(), t.session_label.as_str()), ("Shell", "work"));
+        assert_eq!((t.tab.as_str(), t.session_label.as_str()), ("claude-code", "work"));
         assert_eq!((t.state, t.waiting_for), (AgentState::Blocked, Some(WaitingFor::Permission)));
         assert_eq!(t.message.as_deref(), Some("Run tests?"), "plain text only");
         assert_eq!(t.program.as_deref(), Some("claude-code"));
@@ -988,7 +964,7 @@ mod tests {
         let first = ProgramNotice {
             session: "session:a".into(),
             window: Some("window:1".into()),
-            tab: Some("Shell".into()),
+            tab: Some("claude-code".into()),
             session_label: "work".into(),
             title: "Build done".into(),
             body: "allgreen".into(),
@@ -1017,8 +993,18 @@ mod tests {
         assert_eq!(named(&mut m, other, Some("Window c559dae3")), "Window c559dae3", "named after another window");
         assert_eq!(named(&mut m, id, Some("Work")), "Work", "a chosen name");
         m.titles.clear();
-        assert_eq!(named(&mut m, id, Some("Window c559dae3")), "Window c559dae3", "no title: the label");
-        assert_eq!(named(&mut m, id, None), "Terminal");
+        m.activity.clear();
+        m.programs.insert("block:2".into(), "htop".into());
+        assert_eq!(named(&mut m, id, Some("Window c559dae3")), "htop", "no title: what its pane runs");
+        m.titles.insert("block:2".into(), ("\u{200b} \u{202e}".into(), None));
+        assert_eq!(named(&mut m, id, None), "htop", "an invisible title is no title");
+        assert_eq!(named(&mut m, id, Some(" \u{2066}")), "htop", "nor is an invisible name");
+        m.titles.clear();
+        assert_eq!(named(&mut m, id, None), "htop");
+        assert_eq!(named(&mut m, other, Some("Window c559dae3")), "Window c559dae3", "a chosen name still wins");
+        m.programs.clear();
+        assert_eq!(named(&mut m, id, Some("Window c559dae3")), "Shell", "nothing read yet: not the server's id");
+        assert_eq!(named(&mut m, id, None), "Shell");
     }
 
     #[test]
@@ -1034,6 +1020,8 @@ mod tests {
         assert_eq!(titled(&mut m, None), "htop");
         assert_eq!(titled(&mut m, Some("shell")), "htop");
         assert_eq!(titled(&mut m, Some("logs")), "logs", "a chosen name");
+        m.titles.insert("block:2".into(), ("\u{200b}".into(), None));
+        assert_eq!(titled(&mut m, Some("shell")), "shell", "an invisible title falls through to the label");
         m.titles.clear();
         assert_eq!(titled(&mut m, Some("shell")), "shell");
         assert_eq!(titled(&mut m, None), "Terminal");

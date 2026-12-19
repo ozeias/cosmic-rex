@@ -129,21 +129,20 @@ pub fn entries(cx: Context, actions: &[ServerAction]) -> Vec<Entry> {
         entry(C::Inbox, "Inbox", Some(Shortcut::Agents)),
         entry(C::Activity, "Show activity", None),
     ]);
-    let other = match cx.toolbar {
-        Toolbar::Above => Toolbar::Left,
-        Toolbar::Left => Toolbar::Above,
-    };
-    all.push(entry(C::Toolbar(other), &format!("Toolbar layout: {}", other.label()), None));
+    for other in Toolbar::ALL.into_iter().filter(|t| *t != cx.toolbar) {
+        all.push(entry(C::Toolbar(other), &format!("Toolbar layout: {}", other.label()), None));
+    }
     if cx.reveal {
         all.push(entry(C::Key(Shortcut::RevealToolbar), "Reveal toolbar", Some(Shortcut::RevealToolbar)));
     }
-    all.extend(Page::SETTINGS.map(|page| entry(C::Page(page), page.menu_label(), None)));
+    all.push(entry(C::Key(Shortcut::Settings), "Settings…", Some(Shortcut::Settings)));
+    all.extend(Page::SIDEBAR.map(|page| entry(C::Page(page), &format!("Settings: {}", page.title()), None)));
     all.push(entry(C::AddHost, "Add Remote Host…", None));
     all.push(entry(C::TestNotification, "Send test notification", None));
     let folded = |label: &str| label.trim_end_matches('…').trim().to_lowercase();
+    let mut taken: std::collections::HashSet<String> = all.iter().map(|e| folded(&e.label)).collect();
     for action in actions {
-        let title = folded(&action.title);
-        if (action.pane && !(cx.session && cx.pane)) || all.iter().any(|e| folded(&e.label) == title) {
+        if (action.pane && !(cx.session && cx.pane)) || !taken.insert(folded(&action.title)) {
             continue;
         }
         all.push(Entry {
@@ -217,6 +216,9 @@ pub fn pick_rows(items: &[PromptItem], filter: &str, multiple: bool, allow_other
     rows.extend(
         (items.iter())
             .filter(|item| {
+                if words.is_empty() {
+                    return true;
+                }
                 let all = [Some(&item.title), item.subtitle.as_ref(), item.detail.as_ref()];
                 let all = all.into_iter().flatten().map(|t| t.to_lowercase()).collect::<Vec<_>>().join(" ");
                 words.iter().all(|w| all.contains(w))
@@ -243,13 +245,16 @@ mod tests {
     fn only_commands_that_can_act_are_listed_with_their_keys() {
         let bare = entries(Context::default(), &[]);
         assert!(!labels(&bare).contains(&"New tab") && !labels(&bare).contains(&"Change session…"), "no box on screen");
-        assert!(labels(&bare).contains(&"Notifications…") && labels(&bare).contains(&"Toolbar layout: Left (sidebar)"));
+        assert!(labels(&bare).contains(&"Toolbar layout: Left (sidebar)"));
+        assert!(labels(&bare).contains(&"Settings…") && labels(&bare).contains(&"Settings: Notifications"), "Settings, and each page");
         let session = entries(Context { shown: true, session: true, pane: false, toolbar: Toolbar::Above, ..Context::default() }, &[]);
         assert!(labels(&session).contains(&"Close session") && !labels(&session).contains(&"Close tab"), "no pane");
         assert!(labels(&session).contains(&"New tab"), "a session kept with no tabs gets one");
         assert!(!labels(&session).contains(&"Undo close") && !labels(&session).contains(&"Reveal toolbar"));
         let full = entries(Context { shown: true, session: true, pane: true, toolbar: Toolbar::Left, ..Context::default() }, &[]);
         assert!(labels(&full).contains(&"Split pane right") && labels(&full).contains(&"Toolbar layout: Above"));
+        let layouts = |l: &[&str]| l.iter().filter(|l| l.starts_with("Toolbar layout: ")).count();
+        assert_eq!((layouts(&labels(&full)), labels(&full).contains(&"Toolbar layout: Left (sidebar)")), (2, false), "the other two");
         let keys = |label: &str| full.iter().find(|r| r.label == label).and_then(|r| r.hint.clone());
         assert_eq!(keys("Split pane right").as_deref(), Some("Ctrl+Shift+D"));
         assert_eq!(keys("Larger text").as_deref(), Some("Ctrl+="));

@@ -20,12 +20,14 @@ pub struct TailnetMachine {
 }
 
 impl TailnetMachine {
+    /// The names come from the other machines, so they are shown as plain text of a sane length.
+    /// The endpoint is checked like a typed address when a box is made from it.
     fn from(machine: Machine) -> Self {
         Self {
             endpoint: machine.ssh_endpoint("", ""),
-            os: machine.os_name().to_owned(),
-            name: machine.name,
-            address: machine.address,
+            os: crate::plain(machine.os_name(), 40),
+            name: crate::plain(&machine.name, 100),
+            address: crate::plain(&machine.address, 255),
             online: machine.online,
             tailscale_ssh: machine.ssh,
         }

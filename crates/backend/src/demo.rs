@@ -228,10 +228,16 @@ impl Demo {
         Self { sources, ticks: 0, build: Duration::ZERO }
     }
 
+    /// The pane the stress test writes to: the busy one, or with none the last.
+    fn busy(&self) -> usize {
+        (self.sources.iter().position(|s| s.block == "demo:busy")).unwrap_or(self.sources.len().saturating_sub(1))
+    }
+
     /// Full-screen coloured output every tick: worse than any agent, about a busy `cat`.
     pub fn tick(&mut self) {
         self.ticks += 1;
-        let busy = &mut self.sources[1];
+        let at = self.busy();
+        let Some(busy) = self.sources.get_mut(at) else { return };
         let mut out = String::new();
         for i in 0..busy.frame.rows() as u64 {
             let n = self.ticks * 7 + i;
@@ -257,11 +263,7 @@ impl Demo {
     pub fn search(&mut self, block: &str, text: &str) {
         for s in self.sources.iter_mut().filter(|s| s.block == block) {
             if s.search.set_needle(Some(&s.terminal), crate::host::search_text(text)).is_ok() {
-                for _ in 0..10_000 {
-                    if !s.search.update(&s.terminal).unwrap_or(false) {
-                        break;
-                    }
-                }
+                crate::local::settle(&mut s.search, &s.terminal);
             }
             s.render();
         }
@@ -286,6 +288,10 @@ impl Demo {
         }
     }
 
+    pub fn shows(&self, block: &str) -> bool {
+        self.sources.iter().any(|s| s.block == block)
+    }
+
     pub fn panes(&self) -> Vec<PaneView> {
         self.sources
             .iter()
@@ -308,7 +314,7 @@ impl Demo {
     }
 
     pub fn report(&self, wall: Duration, shaped: u64) {
-        let f = &self.sources[1].frame;
+        let Some(f) = self.sources.get(self.busy()).map(|s| &s.frame) else { return };
         println!(
             "wall {:.1}s, {} updates ({:.1}/s), grid {}x{}, rows shaped {shaped}, frame build {:.2} ms each",
             wall.as_secs_f64(),
@@ -334,6 +340,7 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
         connect_on_start: false,
         shell: None,
         folder: None,
+        icon: Default::default(),
     };
     let session = |id: &str, state, runs: &str| Session {
         id: id.into(),
@@ -341,6 +348,7 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
         state,
         about: "zsh ~/src".into(),
         program: program(runs),
+        tabs: None,
     };
     let agent = |session: &str, tab: &str, state, waiting_for, app: &str, message: &str| Agent {
         session: session.into(),
@@ -375,15 +383,17 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
         since: std::time::Instant::now().checked_sub(Duration::from_secs(60 * minutes)),
         icon: program(runs),
     };
+    let with = |s: Session, tabs: Vec<Tab>| Session { tabs: Some(tabs), ..s };
+    let refactor = vec![tab("tests", &["claude-code", "cargo"]), tab("server", &["python", "redis-cli"]), tab("shell", &["lazygit", "zsh"])];
     let studio = Snapshot {
         connected: true,
         sessions: vec![
-            session("api-refactor", S::Blocked, "claude-code"),
-            session("billing-migration", S::Working, "codex"),
-            session("docs-site", S::Idle, "node"),
+            with(session("api-refactor", S::Blocked, "claude-code"), refactor.clone()),
+            with(session("billing-migration", S::Working, "codex"), vec![tab("run", &["codex"])]),
+            with(session("docs-site", S::Idle, "node"), vec![tab("build", &["node"]), tab("review", &["claude-code"])]),
         ],
         session: Some("api-refactor".into()),
-        tabs: vec![tab("tests", &["claude-code", "cargo"]), tab("server", &["python", "redis-cli"]), tab("shell", &["lazygit", "zsh"])],
+        tabs: refactor,
         tab: Some("tests".into()),
         tab_panes: 2,
         agents: vec![
@@ -415,7 +425,10 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
     };
     let forge = Snapshot {
         connected: true,
-        sessions: vec![session("infra", S::Blocked, "terraform"), session("nightly-evals", S::Done, "uv")],
+        sessions: vec![
+            with(session("infra", S::Blocked, "terraform"), vec![tab("plan", &["codex"]), tab("apply", &["terraform"])]),
+            with(session("nightly-evals", S::Done, "uv"), vec![tab("run", &["claude-code"])]),
+        ],
         session: Some("infra".into()),
         agents: vec![
             agent("infra", "plan", S::Blocked, Some(WaitingFor::Question), "codex", "Two modules define the same bucket. Which one should own it?"),
@@ -438,7 +451,7 @@ pub fn sample() -> (Vec<crate::BoxConfig>, Vec<(String, crate::Snapshot)>) {
     let here = BoxConfig { endpoint: crate::LOCAL.into(), ..config(4, "Shells in this app", "SH") };
     let local = Snapshot {
         connected: true,
-        sessions: vec![Session { about: "htop".into(), ..session("Shell", S::Idle, "htop") }],
+        sessions: vec![with(Session { about: "htop".into(), ..session("Shell", S::Idle, "htop") }, vec![tab("htop", &["htop"])])],
         ..Default::default()
     };
     (
