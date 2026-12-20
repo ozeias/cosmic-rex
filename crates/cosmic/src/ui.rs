@@ -87,11 +87,14 @@ pub(crate) fn muted<'a>(text: impl Into<std::borrow::Cow<'a, str>> + 'a) -> Elem
     faint(text).into()
 }
 
-/// A container filled with `fill` of the ink, rounded by `radius`.
-pub(crate) fn well(fill: f32, radius: f32) -> theme::Container<'static> {
+/// Theme corner radius getter (follows COSMIC's Round, Slightly round, or Square style).
+pub(crate) type Corners = fn(&cosmic::cosmic_theme::Theme) -> [f32; 4];
+
+/// Container tinted by `fill` using the theme's `radius`.
+pub(crate) fn well(fill: f32, radius: Corners) -> theme::Container<'static> {
     theme::Container::custom(move |t: &Theme| widget::container::Style {
         background: Some(Background::Color(Color { a: fill, ..t.cosmic().on_bg_color().into() })),
-        border: Border { radius: radius.into(), ..Default::default() },
+        border: Border { radius: radius(t.cosmic()).into(), ..Default::default() },
         ..Default::default()
     })
 }
@@ -935,7 +938,7 @@ pub fn toast(note: &str) -> Element<'_, Message> {
 }
 
 fn divider<'a>() -> Element<'a, Message> {
-    widget::container(widget::space::vertical().height(16)).width(1).class(well(0.15, 0.0)).into()
+    widget::container(widget::space::vertical().height(16)).width(1).class(well(0.15, cosmic::cosmic_theme::Theme::radius_0)).into()
 }
 
 type Text<'a> = widget::Text<'a, Theme>;
@@ -1195,7 +1198,9 @@ pub fn answer<'a>(s: Sheet<'a>) -> Element<'a, Message> {
             widget::button::standard(if s.outcome.is_some() { "Close" } else { "Cancel" })
                 .on_press(Message::CancelDialog),
         )
-        .width(620)
+        // Shrink below 620 px in narrow windows such as Settings at minimum size.
+        .width(cosmic::iced::Length::Fill)
+        .max_width(620.0)
         .into()
 }
 

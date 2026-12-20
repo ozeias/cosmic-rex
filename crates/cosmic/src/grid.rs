@@ -1786,7 +1786,7 @@ fn notice(link: PaneLink, down: Duration) -> Option<&'static str> {
     }
 }
 
-fn text_width(text: &str, size: f32) -> f32 {
+pub(crate) fn text_width(text: &str, size: f32) -> f32 {
     use cosmic::iced::advanced::text::{self, Paragraph as _};
     let text = text::Text {
         content: text,

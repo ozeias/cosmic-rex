@@ -75,9 +75,20 @@ impl Defaults {
     }
 }
 
-/// Build a libcosmic theme from a Rex chrome palette, preserving system corner radii and spacing.
+/// Build a libcosmic theme from a Rex chrome palette while preserving the system's corner radii,
+/// spacing, and frosted glass settings so translucent panes can show the desktop behind them.
 pub fn app_theme(c: &Chrome, system: &cosmic_theme::Theme) -> cosmic::Theme {
-    let builder = if c.dark { ThemeBuilder::dark() } else { ThemeBuilder::light() };
+    let base = if c.dark { ThemeBuilder::dark() } else { ThemeBuilder::light() };
+    let builder = ThemeBuilder {
+        frosted: system.frosted,
+        frosted_windows: system.frosted_windows,
+        frosted_system_interface: system.frosted_system_interface,
+        frosted_panel: system.frosted_panel,
+        frosted_applets: system.frosted_applets,
+        frosted_maximized_apps: system.frosted_maximized_apps,
+        alpha_map: system.alpha_map,
+        ..base
+    };
     let theme = builder
         .corner_radii(system.corner_radii)
         .spacing(system.spacing)
@@ -287,7 +298,13 @@ mod tests {
         assert_eq!(hex(t.bg_color()), rose.chrome.ground);
         assert_eq!(hex(t.accent_color()), rose.chrome.accent);
         assert!(t.is_dark);
-        assert_eq!(t.corner_radii, system.corner_radii, "the desktop's shapes stay");
+        assert_eq!(t.corner_radii, system.corner_radii, "preserves system corner radii");
+        assert!(!t.frosted_windows, "preserves opaque window setting");
+        let mut frosted = system.clone();
+        frosted.frosted_windows = true;
+        let glass = look.app_theme(&frosted);
+        assert!(glass.cosmic().frosted_windows, "preserves frosted windows setting");
+        assert!(glass.cosmic().background(true).base.alpha < 1.0, "frosted window background should be translucent");
         let marks = look.marks();
         assert_eq!((marks.selection, marks.cursor_text), (rose.colors.selection_background, rose.colors.cursor_text));
         let light = rex_backend::Library::from_env().load("rex/merino-light").unwrap();

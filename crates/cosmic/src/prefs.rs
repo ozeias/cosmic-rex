@@ -1,19 +1,19 @@
-//! Settings: a window over the app with a sidebar of pages, Back and Forward through the pages
-//! visited, and Search Settings. Sizes, history and search ranking follow rex-rune's own client
-//! (`settings_shell.rs`, `settings_nav.rs`, MIT), adapted.
+//! Standalone Settings window with a page sidebar, Back/Forward history, and Search Settings.
+//! Sizing, history, and search ranking are adapted from rex-rune (`settings_shell.rs`, `settings_nav.rs`, MIT).
 use crate::{
     Message, grid,
     pages::{self, Page},
 };
 use cosmic::{
     Element,
-    iced::{Alignment, Background, Color, Length},
+    cosmic_theme::Theme as CosmicTheme,
+    iced::{Alignment, Background, Border, Length, Size, window},
     theme, widget,
 };
 
-/// Settings' size before the window clamps it.
 const WIDTH: f32 = 816.0;
 const HEIGHT: f32 = 680.0;
+const MIN: Size = Size::new(600.0, 420.0);
 const SIDEBAR: f32 = 204.0;
 const HEADER: f32 = 56.0;
 /// How many pages Back can reach.
@@ -68,7 +68,7 @@ impl Stop {
 
 #[derive(Clone, Debug)]
 pub enum Act {
-    /// Open on a stop, or where it was left. With no stop, close it again if open.
+    /// Open Settings (or bring it forward if already open), optionally navigating to a specific stop.
     Open(Option<Stop>),
     Go(Stop),
     Back,
@@ -80,6 +80,10 @@ pub enum Act {
     Hit(usize),
     Filter(String),
     Typing(bool),
+    /// Escape pressed in Settings (`true` when no widget in the window handled it).
+    Escape(bool),
+    /// Start dragging the Settings window from its header.
+    Drag,
     Close,
 }
 
@@ -414,37 +418,63 @@ fn initials(query: &str, label: &str) -> bool {
     !query.is_empty() && query.len() <= INITIALS_MAX && from(&query, &label, &starts, 0)
 }
 
+/// Window settings for Settings: borderless and grouped under the same application ID.
+pub fn window(app_id: &str) -> window::Settings {
+    let mut settings = window::Settings {
+        size: Size::new(WIDTH, HEIGHT),
+        min_size: Some(MIN),
+        decorations: false,
+        transparent: true,
+        ..Default::default()
+    };
+    settings.platform_specific.application_id = app_id.to_owned();
+    settings
+}
+
 pub struct View<'a> {
     pub nav: &'a Nav,
     pub title: &'static str,
     pub page: Element<'a, Message>,
     /// Status text shown under the Server sidebar entry.
     pub server: &'static str,
-    pub window: (f32, f32),
+    /// Whether the window frame uses rounded corners.
+    pub round: bool,
 }
 
-/// The Settings window, centered over a dimmed app.
+/// Settings window layout: sidebar alongside the header and active page.
 pub fn view(v: View<'_>) -> Element<'_, Message> {
-    let (w, h) = v.window;
-    let width = WIDTH.min(w * 0.92);
-    let height = HEIGHT.min(h - 48.0).max(240.0);
     let body = widget::scrollable(widget::container(v.page).padding([4, 20, 24, 20]).width(Length::Fill))
         .id(page_id())
         .height(Length::Fill);
     let content = widget::column::with_capacity(2).width(Length::Fill).push(header(v.nav, v.title)).push(body);
     let frame = widget::row::with_capacity(3)
-        .push(sidebar(v.nav, v.server, SIDEBAR.min(width * 0.3)))
+        .push(sidebar(v.nav, v.server, SIDEBAR))
         .push(widget::divider::vertical::default())
         .push(content);
-    let card = widget::container(frame)
-        .width(Length::Fixed(width))
-        .height(Length::Fixed(height))
-        .class(theme::Container::Dialog(true));
-    widget::container(card)
-        .center(Length::Fill)
-        .class(theme::Container::custom(|_| widget::container::Style {
-            background: Some(Background::Color(Color { a: 0.3, ..Color::BLACK })),
-            ..Default::default()
+    framed(frame, v.round)
+}
+
+/// Wrap `content` in the Settings window frame with matching corner radii and border.
+pub fn framed<'a>(content: impl Into<Element<'a, Message>>, round: bool) -> Element<'a, Message> {
+    widget::container(content)
+        .padding(1)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .class(theme::Container::custom(move |t| {
+            let cosmic = t.cosmic();
+            let primary = cosmic.primary(false);
+            let radius = if round { cosmic.radius_s().map(|x| if x < 4.0 { x } else { x + 4.0 }) } else { cosmic.radius_0() };
+            widget::container::Style {
+                icon_color: Some(primary.on.into()),
+                text_color: Some(primary.on.into()),
+                background: Some(Background::Color(primary.base.into())),
+                border: Border {
+                    color: cosmic.bg_divider().into(),
+                    width: 1.0,
+                    radius: radius.into(),
+                },
+                ..Default::default()
+            }
         }))
         .into()
 }
@@ -523,7 +553,7 @@ fn entry<'a>(content: impl Into<Element<'a, Message>>, height: f32, on: bool, ac
     widget::button::custom(widget::container(content).center_y(Length::Fixed(height)).width(Length::Fill))
         .padding([0, 6])
         .width(Length::Fill)
-        .class(pages::tinted(8.0, if on { 0.10 } else { 0.0 }))
+        .class(pages::tinted(CosmicTheme::radius_s, if on { 0.10 } else { 0.0 }))
         .on_press(Message::Settings(act))
         .into()
 }
@@ -531,15 +561,15 @@ fn entry<'a>(content: impl Into<Element<'a, Message>>, height: f32, on: bool, ac
 /// A page's tile: its icon in white on its color. Sub-pages wear their parent's.
 fn tile(page: Page) -> Element<'static, Message> {
     let (icon, tint) = page.look();
-    pages::badge(icon, tint, 24.0, 6.0)
+    pages::badge(icon, tint, 24.0, CosmicTheme::radius_s)
 }
 
-/// Back and Forward in one pill, the title, and Close.
+/// Settings header with Back/Forward pill, title, and Close button (draggable as title bar).
 fn header<'a>(nav: &Nav, title: &'static str) -> Element<'a, Message> {
     let history = |icon: &'static str, tip: &'static str, act: Act, can: bool| {
         let button = widget::button::custom(widget::icon::from_name(icon).size(16).icon())
             .padding([6, 10])
-            .class(pages::tinted(14.0, 0.0))
+            .class(pages::tinted(CosmicTheme::radius_xl, 0.0))
             .on_press_maybe(can.then_some(Message::Settings(act)));
         widget::tooltip(button, widget::text::body(tip), widget::tooltip::Position::Bottom)
     };
@@ -549,27 +579,26 @@ fn header<'a>(nav: &Nav, title: &'static str) -> Element<'a, Message> {
         .push(history("go-previous-symbolic", "Back · Alt+Left", Act::Back, nav.can(-1)))
         .push(rule)
         .push(history("go-next-symbolic", "Forward · Alt+Right", Act::Forward, nav.can(1)));
-    let pill = widget::container(pill).padding(1).class(crate::ui::well(0.06, 15.0));
-    widget::row::with_capacity(4)
+    let pill = widget::container(pill).padding(1).class(crate::ui::well(0.06, CosmicTheme::radius_xl));
+    let row = widget::row::with_capacity(4)
         .height(Length::Fixed(HEADER))
         .padding([0, 20])
         .spacing(14)
         .align_y(Alignment::Center)
         .push(pill)
         .push(widget::text::title4(title).width(Length::Fill))
-        .push(widget::button::icon(widget::icon::from_name("window-close-symbolic")).tooltip("Close").on_press(Message::Settings(Act::Close)))
-        .into()
+        .push(widget::button::icon(widget::icon::from_name("window-close-symbolic")).tooltip("Close").on_press(Message::Settings(Act::Close)));
+    widget::mouse_area(row).on_drag(Message::Settings(Act::Drag)).into()
 }
 
 /// Settings keyboard shortcuts: Alt+Left/Right (and mouse Back/Forward) step through history
 /// regardless of focus, and Up/Down walk results while `walks` is true (the search field submits
-/// Enter directly). Reclaims Ctrl+, when a text input captures it so Settings can still toggle closed.
+/// Enter directly).
 pub fn key(event: cosmic::iced::Event, status: cosmic::iced::event::Status, walks: bool) -> Option<Message> {
-    use crate::grid::{Shortcut, shortcut};
     use cosmic::iced::{Event, event::Status, keyboard, mouse};
     use keyboard::{Key, key::Named};
     let act = match event {
-        Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, repeat, .. }) => {
+        Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
             let alt = modifiers.alt() && !modifiers.control() && !modifiers.shift() && !modifiers.logo();
             let plain = walks && status == Status::Ignored && modifiers.is_empty();
             match key {
@@ -577,9 +606,6 @@ pub fn key(event: cosmic::iced::Event, status: cosmic::iced::event::Status, walk
                 Key::Named(Named::ArrowRight) if alt => Act::Forward,
                 Key::Named(Named::ArrowUp) if plain => Act::Move(-1),
                 Key::Named(Named::ArrowDown) if plain => Act::Move(1),
-                _ if status == Status::Captured && !repeat => {
-                    return (shortcut(&physical_key, modifiers) == Some(Shortcut::Settings)).then_some(Message::Key(Shortcut::Settings));
-                }
                 _ => return None,
             }
         }

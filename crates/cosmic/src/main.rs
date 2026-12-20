@@ -127,11 +127,6 @@ fn palette_list() -> widget::Id {
 fn find_input(key: &FindKey) -> widget::Id {
     widget::Id::new(format!("find:{}:{}", key.0, key.1))
 }
-/// Clear widget text-input focus so keystrokes return to terminals.
-fn unfocus<M: Send + 'static>() -> cosmic::iced::Task<M> {
-    use cosmic::iced::{core::widget::operation::focusable, runtime};
-    runtime::task::effect(runtime::Action::widget(focusable::unfocus()))
-}
 
 /// `(box_id, block_id)` key for per-pane find state.
 type FindKey = (String, String);
@@ -409,6 +404,12 @@ enum Message {
     TestNotification,
     Notified(notify::Event),
     WindowFocus(cosmic::iced::window::Id, bool),
+    WindowOpened(cosmic::iced::window::Id),
+    /// Window maximized, fullscreen, or tiled state (controls square corners).
+    WindowSharp(cosmic::iced::window::Id, bool),
+    WindowClosed(cosmic::iced::window::Id),
+    /// Input or scale change tagged with its window id so Settings stays isolated from the main window.
+    Heard(cosmic::iced::window::Id, Box<Message>),
     MoveBox(String, usize),
     Copy(String),
     AddBox,
@@ -615,8 +616,8 @@ struct App {
     default_font: String,
     fonts: Vec<String>,
     all_fonts: bool,
-    /// Settings while open: its page, history and search.
-    settings_nav: Option<prefs::Nav>,
+    /// Active Settings window and its navigation state.
+    settings_window: Option<(cosmic::iced::window::Id, prefs::Nav)>,
     /// Where Settings was when it closed, to open there again.
     settings_last: prefs::Stop,
     vim: bool,
@@ -795,7 +796,7 @@ impl App {
             if let Some(find) = self.finds.get_mut(&key) {
                 find.focused = false;
             }
-            return unfocus();
+            return self.unfocus();
         }
         if !self.panes().iter().any(|p| p.block == key.1 && p.live() && p.frame.is_some()) {
             self.pane_problem = Some("Copy mode needs a connected terminal with something in it.".to_owned());
@@ -810,7 +811,7 @@ impl App {
             find.focused = false;
         }
         self.copy = Some(session);
-        Task::batch([ended, begun, unfocus()])
+        Task::batch([ended, begun, self.unfocus()])
     }
 
     fn send_copy(&mut self, key: &FindKey, epoch: u64, op: CopyOp, rows: Option<u16>) -> Task<Message> {
@@ -946,7 +947,7 @@ impl App {
             find.last = text;
             find.focused = false;
         }
-        Task::batch([unfocus(), self.copy_op(CopyOp::ToMatch)])
+        Task::batch([self.unfocus(), self.copy_op(CopyOp::ToMatch)])
     }
 
     fn search_closed(&mut self, key: &FindKey) {
@@ -978,7 +979,7 @@ impl App {
         let Some(text) = frame.selected_text() else { return Task::none() };
         let primary = clipboard::write_primary(text.to_owned());
         // Only write the clipboard while this window is focused, matching the core.
-        if !self.copy_on_select || self.focus.is_empty() {
+        if !self.copy_on_select || !self.main_focused() {
             return primary;
         }
         self.shine_on(&id, grid::Shine::selection(&block, &frame));
@@ -1070,9 +1071,10 @@ impl App {
         let Some(host) = self.boxes.host(&id) else { return Task::none() };
         host.run(label, program);
         self.dialog = None;
-        let closed = self.prefs(prefs::Act::Close);
+        // Show the terminal in the main window while leaving Settings open.
+        let raised = self.core.main_window_id().map_or_else(Task::none, |main| self.raise(main));
         let shown = self.show_box(&id);
-        Task::batch([closed, shown, self.refresh()])
+        Task::batch([raised, shown, self.refresh()])
     }
 
     /// Connect this box again now, after a step that may have fixed it.
@@ -1174,7 +1176,7 @@ impl App {
         let bells = std::mem::take(&mut self.now[at].1.bells);
         let notices = std::mem::take(&mut self.now[at].1.notices);
         let now = &self.now[at].1;
-        let in_front = !self.focus.is_empty() && self.current.as_deref() == Some(id);
+        let in_front = self.main_focused() && self.current.as_deref() == Some(id);
         let seen = |session: &str, window: &str| {
             in_front && now.session.as_deref() == Some(session) && now.tab.as_deref() == Some(window)
         };
@@ -1212,7 +1214,7 @@ impl App {
         // Only the active box in a focused window claims pane sizes.
         for c in self.boxes.iter() {
             if let Some(host) = self.boxes.host(&c.id) {
-                host.set_in_front(!self.focus.is_empty() && self.current.as_ref() == Some(&c.id));
+                host.set_in_front(self.main_focused() && self.current.as_ref() == Some(&c.id));
             }
         }
         let now = &self.now;
@@ -1353,9 +1355,61 @@ impl App {
         self.modal() || self.switcher.is_some() || self.palette_shown() || self.activity.is_some()
     }
 
-    /// A dialog or Settings is over the app.
+    /// Whether a modal dialog is open (shown in both windows).
     fn modal(&self) -> bool {
-        self.dialog.is_some() || self.settings_nav.is_some()
+        self.dialog.is_some()
+    }
+
+    fn settings_id(&self) -> Option<cosmic::iced::window::Id> {
+        self.settings_window.as_ref().map(|(id, _)| *id)
+    }
+
+    /// True when a non-Settings window (main window or its popup) has keyboard focus.
+    fn main_focused(&self) -> bool {
+        self.focus.iter().any(|w| Some(*w) != self.settings_id())
+    }
+
+    /// Bring window `id` forward, requesting a Wayland activation token from the focused window.
+    fn raise(&self, id: cosmic::iced::window::Id) -> Task<Message> {
+        use cosmic::iced::platform_specific::shell::commands::activation;
+        let token = activation::request_token(Some(Self::APP_ID.into()), self.focus.last().copied());
+        let activate = token.then(move |token| token.map_or_else(Task::none, |token| activation::activate(id, token)));
+        Task::batch([cosmic::iced::window::gain_focus(id), activate])
+    }
+
+    /// Focus Settings search and clear main-window find focus (widget focus operations reach all windows).
+    fn focus_search(&mut self) -> Task<Message> {
+        self.finds.blur();
+        widget::text_input::focus(prefs::search_id())
+    }
+
+    /// Focus a main-window text field and clear Settings search typing state.
+    fn focus_field(&mut self, id: widget::Id) -> Task<Message> {
+        self.search_lost();
+        widget::text_input::focus(id)
+    }
+
+    /// Clear text-input focus across all windows so keystrokes return to terminals.
+    fn unfocus(&mut self) -> Task<Message> {
+        use cosmic::iced::{core::widget::operation::focusable, runtime};
+        self.search_lost();
+        runtime::task::effect(runtime::Action::widget(focusable::unfocus()))
+    }
+
+    fn search_lost(&mut self) {
+        if let Some((_, nav)) = &mut self.settings_window {
+            nav.set_typing(false);
+        }
+    }
+
+    /// Clear Settings state and drop its window from the focus list when closing or closed.
+    fn settings_closed(&mut self) {
+        if let Some((id, nav)) = self.settings_window.take() {
+            self.settings_last = nav.at().clone();
+            self.host_panel = None;
+            self.focus.retain(|w| *w != id);
+            self.track_all();
+        }
     }
 
     fn send_files(&mut self, id: &str, block: &str, paths: Result<Vec<std::path::PathBuf>, String>) {
@@ -1529,7 +1583,7 @@ impl App {
 
     fn find_act(&mut self, key: &FindKey, act: find::Act) -> Task<Message> {
         match (act, &mut self.demo) {
-            (find::Act::Focus, _) => return widget::text_input::focus(find_input(key)),
+            (find::Act::Focus, _) => return self.focus_field(find_input(key)),
             (find::Act::Search(text), Some(demo)) => demo.search(&key.1, &text),
             (find::Act::Step(older), Some(demo)) => demo.search_step(&key.1, older),
             (find::Act::Search(text), None) => {
@@ -1670,7 +1724,7 @@ impl App {
         tasks.push(self.follow_link(id));
         // Only honor program clipboard writes while this window is focused, showing this box, and uncovered.
         if let Some(text) = copied
-            && !self.focus.is_empty()
+            && self.main_focused()
             && self.current.as_deref() == Some(id)
             && !self.covered()
         {
@@ -1710,7 +1764,7 @@ impl App {
             self.switcher = None;
             self.activity = None;
             self.palette = Some(Palette { filter: prompt.value.clone().unwrap_or_default(), cursor: None, ask: Some(ask) });
-            tasks.push(widget::text_input::focus(palette_filter()));
+            tasks.push(self.focus_field(palette_filter()));
         }
         Task::batch(tasks)
     }
@@ -1823,26 +1877,55 @@ impl App {
     }
 
     fn prefs(&mut self, act: prefs::Act) -> Task<Message> {
+        use cosmic::iced::window;
         use prefs::{Act, Stop};
-        let Some(nav) = &mut self.settings_nav else {
+        let Some((id, nav)) = &mut self.settings_window else {
             let Act::Open(stop) = act else { return Task::none() };
             let stop = stop.unwrap_or_else(|| self.settings_last.clone());
             self.switcher = None;
             self.activity = None;
             self.close_palette();
-            self.settings_nav = Some(prefs::Nav::new(stop.clone()));
-            let focus = widget::text_input::focus(prefs::search_id());
-            return Task::batch([self.visit(&stop), focus]);
+            // Open via libcosmic so the window tracks theme corners with blur disabled.
+            let (id, open) = cosmic::surface::action::app_window::<Self>(
+                |_| cosmic::surface::action::LiveSettings { blur: Some(false), ..Default::default() },
+                |_| prefs::window(Self::APP_ID),
+                None,
+            );
+            self.settings_window = Some((id, prefs::Nav::new(stop.clone())));
+            let title = self.set_window_title("Settings".into(), id);
+            return Task::batch([cosmic::task::message(cosmic::Action::Surface(open)), title, self.visit(&stop)]);
         };
+        let id = *id;
         let moved = match act {
-            Act::Open(None) | Act::Close => {
-                self.settings_last = nav.at().clone();
-                self.settings_nav = None;
-                // Unsaved host edits go with Settings.
-                self.host_panel = None;
-                return Task::none();
+            Act::Open(stop) => {
+                if !stop.is_some_and(|stop| nav.go(stop)) {
+                    return self.raise(id);
+                }
+                let stop = nav.at().clone();
+                return Task::batch([self.raise(id), self.visit(&stop)]);
             }
-            Act::Open(Some(stop)) | Act::Go(stop) => nav.go(stop),
+            Act::Close => {
+                self.settings_closed();
+                return window::close(id);
+            }
+            Act::Drag => return window::drag(id),
+            Act::Escape(free) => {
+                // Already consumed by a dropdown or text input in this window.
+                if !free {
+                    return Task::none();
+                }
+                if self.dialog.is_some() {
+                    self.dialog = None;
+                    return Task::none();
+                }
+                if !nav.searching() {
+                    return self.prefs(Act::Close);
+                }
+                nav.set_search(String::new());
+                nav.set_typing(true);
+                return self.focus_search();
+            }
+            Act::Go(stop) => nav.go(stop),
             Act::Back => nav.step(-1).is_some(),
             Act::Forward => nav.step(1).is_some(),
             Act::Search(text) => {
@@ -1935,7 +2018,7 @@ impl App {
             Page::Working | Page::Blocked | Page::Error | Page::Done => pages::state(self.notifications, page.state().unwrap_or_default()),
             Page::Terminal => pages::terminal(self.terminal_page()),
             Page::Font => pages::font(self.terminal_page()),
-            Page::Shortcuts => pages::shortcuts(self.settings_nav.as_ref().map_or("", prefs::Nav::filter)),
+            Page::Shortcuts => pages::shortcuts(self.settings_window.as_ref().map_or("", |(_, nav)| nav.filter())),
         };
         (page.title(), body)
     }
@@ -2372,7 +2455,7 @@ impl Application for App {
             default_font,
             fonts: Vec::new(),
             all_fonts,
-            settings_nav: None,
+            settings_window: None,
             settings_last: prefs::Stop::default(),
             vim,
             login: autostart::path().map(|path| {
@@ -2618,14 +2701,49 @@ impl Application for App {
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
-        let Some(dialog) = &self.dialog else {
-            let nav = self.settings_nav.as_ref()?;
-            let (title, page) = self.settings_page(nav.at());
-            let window = (self.width, self.height);
-            return Some(prefs::view(prefs::View { nav, title, page, server: self.server_word(), window }));
+        self.dialog.as_ref().map(|dialog| self.dialog_view(dialog))
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        self.subscriptions()
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.step(message);
+        // Dialogs replace the Settings page and unfocus its search field without emitting on_unfocus.
+        if self.dialog.is_some()
+            && let Some((_, nav)) = &mut self.settings_window
+        {
+            nav.set_typing(false);
+        }
+        task
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        self.main_view()
+    }
+
+    fn view_window(&self, id: cosmic::iced::window::Id) -> Element<'_, Message> {
+        // A closing window may receive one final view pass.
+        let Some((_, nav)) = self.settings_window.as_ref().filter(|(window, _)| *window == id) else {
+            return widget::space::horizontal().into();
         };
+        // Match libcosmic's window corner state.
+        let round = !self.core.window.sharp_corners;
+        // Show open dialogs in Settings too so they can be answered from either window.
+        if let Some(dialog) = &self.dialog {
+            let sheet = widget::scrollable(widget::container(self.dialog_view(dialog)).center_x(Length::Fill).padding(12));
+            return prefs::framed(widget::container(sheet).center(Length::Fill), round);
+        }
+        let (title, page) = self.settings_page(nav.at());
+        prefs::view(prefs::View { nav, title, page, server: self.server_word(), round })
+    }
+}
+
+impl App {
+    fn dialog_view<'a>(&'a self, dialog: &'a Dialog) -> Element<'a, Message> {
         let cancel = || widget::button::standard("Cancel").on_press(Message::CancelDialog);
-        Some(match dialog {
+        match dialog {
             Dialog::Add { label, address, shell, folder, error, tailnet } => {
                 let local = address.trim().eq_ignore_ascii_case(rex_backend::LOCAL);
                 let mut form = widget::column::with_capacity(5)
@@ -2860,10 +2978,10 @@ impl Application for App {
                 .body(body.as_str())
                 .primary_action(widget::button::standard("Done").on_press(Message::CancelDialog))
                 .into(),
-        })
+        }
     }
 
-    fn subscription(&self) -> Subscription<Message> {
+    fn subscriptions(&self) -> Subscription<Message> {
         let mut all: Vec<_> = self
             .boxes
             .wakes()
@@ -2886,26 +3004,34 @@ impl Application for App {
             all.push(Subscription::run(sleep::resumes).map(|()| Message::Resumed));
             all.push(Subscription::run_with(notify::Worker(self.notifier.1.clone()), notify::run).map(Message::Notified));
         }
+        // Tag events with their window id so this listener stays static and never drops events on rebuild.
         all.push(cosmic::iced::event::listen_with(|event, status, window| {
             use cosmic::iced::{Event, event::Status, keyboard};
-            match event {
-                Event::Window(cosmic::iced::window::Event::Rescaled(f)) => Some(Message::Scale(f)),
-                Event::Window(cosmic::iced::window::Event::Focused) => Some(Message::WindowFocus(window, true)),
-                // A popup can close without saying it lost focus first.
-                Event::Window(cosmic::iced::window::Event::Unfocused | cosmic::iced::window::Event::Closed) => {
-                    Some(Message::WindowFocus(window, false))
+            let message = match event {
+                Event::Window(cosmic::iced::window::Event::Focused) => return Some(Message::WindowFocus(window, true)),
+                Event::Window(cosmic::iced::window::Event::Unfocused) => return Some(Message::WindowFocus(window, false)),
+                Event::Window(cosmic::iced::window::Event::Opened { .. }) => return Some(Message::WindowOpened(window)),
+                Event::Window(cosmic::iced::window::Event::Closed) => return Some(Message::WindowClosed(window)),
+                Event::PlatformSpecific(cosmic::iced::event::PlatformSpecific::Wayland(cosmic::iced::event::wayland::Event::Window(
+                    cosmic::iced::event::wayland::WindowEvent::WindowState(state),
+                ))) => {
+                    use cosmic::cctk::sctk::reexports::csd_frame::WindowState as S;
+                    let tiled = S::TILED | S::TILED_LEFT | S::TILED_RIGHT | S::TILED_TOP | S::TILED_BOTTOM;
+                    return Some(Message::WindowSharp(window, state.intersects(S::MAXIMIZED | S::FULLSCREEN | tiled)));
                 }
+                Event::Window(cosmic::iced::window::Event::Rescaled(f)) => Message::Scale(f),
                 Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) => {
-                    Some(Message::Escape(status == Status::Ignored))
+                    Message::Escape(status == Status::Ignored)
                 }
                 // Handle app shortcuts when no terminal consumed the key.
                 Event::Keyboard(keyboard::Event::KeyPressed { physical_key, modifiers, repeat: false, .. })
                     if status == Status::Ignored =>
                 {
-                    grid::shortcut(&physical_key, modifiers).map(Message::Key)
+                    Message::Key(grid::shortcut(&physical_key, modifiers)?)
                 }
-                _ => None,
-            }
+                _ => return None,
+            };
+            Some(heard(window, message))
         }));
         if self.tabs.toolbar != look::ToolbarBehavior::Always
             && let Some(main) = self.core.main_window_id()
@@ -2929,28 +3055,29 @@ impl Application for App {
                 _ => None,
             }));
         }
-        if self.switcher.is_some() {
-            all.push(cosmic::iced::event::listen_with(|event, status, _| {
+        if self.switcher.is_some() && self.dialog.is_none() {
+            all.push(cosmic::iced::event::listen_with(|event, status, window| {
                 menu_key(event, status, |s| {
                     matches!(s, Shortcut::Number(_) | Shortcut::Sessions | Shortcut::NewSession | Shortcut::Palette)
                 })
+                .map(|message| heard(window, message))
             }));
         }
-        if self.palette_shown() || self.activity.is_some() {
-            all.push(cosmic::iced::event::listen_with(|event, status, _| {
-                menu_key(event, status, |s| matches!(s, Shortcut::Sessions | Shortcut::Palette))
+        if (self.palette_shown() || self.activity.is_some()) && self.dialog.is_none() {
+            all.push(cosmic::iced::event::listen_with(|event, status, window| {
+                menu_key(event, status, |s| matches!(s, Shortcut::Sessions | Shortcut::Palette)).map(|message| heard(window, message))
             }));
         }
         if self.find_focused().is_some() {
-            all.push(cosmic::iced::event::listen_with(|event, status, _| find_key(event, status)));
+            all.push(cosmic::iced::event::listen_with(|event, status, window| find_key(event, status).map(|message| heard(window, message))));
         }
-        if let Some(nav) = &self.settings_nav
+        if let Some((_, nav)) = &self.settings_window
             && self.dialog.is_none()
         {
             all.push(if nav.walks() {
-                cosmic::iced::event::listen_with(|event, status, _| prefs::key(event, status, true))
+                cosmic::iced::event::listen_with(|event, status, window| prefs::key(event, status, true).map(|m| heard(window, m)))
             } else {
-                cosmic::iced::event::listen_with(|event, status, _| prefs::key(event, status, false))
+                cosmic::iced::event::listen_with(|event, status, window| prefs::key(event, status, false).map(|m| heard(window, m)))
             });
         }
         if self.args.stress {
@@ -2964,7 +3091,7 @@ impl Application for App {
         Subscription::batch(all)
     }
 
-    fn update(&mut self, message: Message) -> Task<Message> {
+    fn step(&mut self, message: Message) -> Task<Message> {
         // Neither an overlay's field taking the keyboard nor its pane leaving the screen unfocuses a find bar.
         if self.finds.holding().is_some() && self.find_focused().is_none() {
             self.finds.blur();
@@ -2982,7 +3109,7 @@ impl Application for App {
                 // Close the active session once its last program exits, leaving client-initiated
                 // closes alone so Undo close still works.
                 let emptied = self.tabs.last_tab == look::LastTab::CloseSession
-                    && !self.focus.is_empty()
+                    && self.main_focused()
                     && self.current.as_ref() == Some(&id)
                     && new.ended
                     && !(before.ended && before.session == new.session);
@@ -3383,20 +3510,11 @@ impl Application for App {
             }
             Message::CloseInbox => return self.slide(|core| core.set_show_context(false)),
             Message::Settings(act) => return self.prefs(act),
-            // A confirmation first, then Settings' search, then Settings, then the menus.
+            // Close dialogs first, then menus (Settings handles its own Escape via prefs::Act::Escape).
             Message::Escape(free) => {
                 if self.dialog.is_some() {
                     if free {
                         self.dialog = None;
-                    }
-                } else if let Some(nav) = &mut self.settings_nav {
-                    if free && nav.searching() {
-                        nav.set_search(String::new());
-                        nav.set_typing(true);
-                        return widget::text_input::focus(prefs::search_id());
-                    }
-                    if free {
-                        return self.prefs(prefs::Act::Close);
                     }
                 } else if self.switcher.is_some() || self.activity.is_some() || self.palette.is_some() || (free && self.reveal.held) {
                     return self.update(Message::CloseMenu);
@@ -3590,6 +3708,39 @@ impl Application for App {
                     self.focus.push(window);
                 }
                 self.track_all();
+            }
+            // A popup can close without emitting an Unfocused event first.
+            Message::WindowClosed(window) => {
+                if self.settings_id() == Some(window) {
+                    self.settings_closed();
+                }
+                return self.update(Message::WindowFocus(window, false));
+            }
+            // libcosmic only updates corner radius on the window whose state changed, so sync Settings with the main window.
+            Message::WindowSharp(window, sharp) => {
+                if let Some(id) = self.settings_id().filter(|_| self.core.main_window_is(window)) {
+                    let corners = self.core.corners(&cosmic::theme::active(), !sharp);
+                    return cosmic::iced::platform_specific::shell::commands::corner_radius::corner_radius(id, corners).discard();
+                }
+            }
+            Message::WindowOpened(window) => {
+                if self.settings_id() == Some(window) {
+                    return self.focus_search();
+                }
+            }
+            Message::Heard(window, heard) => {
+                if self.settings_id() == Some(window) {
+                    return match *heard {
+                        Message::Escape(free) => self.prefs(prefs::Act::Escape(free)),
+                        Message::Settings(act) => self.prefs(act),
+                        // Ignore main-window shortcuts, menu keys, and find keys in Settings.
+                        _ => Task::none(),
+                    };
+                }
+                // Drop events from popup surfaces and ignore Settings actions on the main window.
+                if self.core.main_window_is(window) && !matches!(*heard, Message::Settings(_)) {
+                    return self.update(*heard);
+                }
             }
             Message::MoveBox(id, slot) => {
                 self.problem = self.boxes.move_box(&id, slot).err();
@@ -3806,7 +3957,7 @@ impl Application for App {
                     self.close_palette();
                     self.activity = None;
                     self.switcher = Some(Switcher::default());
-                    return widget::text_input::focus(switcher_filter());
+                    return self.focus_field(switcher_filter());
                 }
             }
             // Close the filter menu first on Escape or outside click without closing the Activity popover.
@@ -3814,7 +3965,7 @@ impl Application for App {
                 if let Some(open) = &mut self.activity {
                     open.menu = false;
                 }
-                return widget::text_input::focus(activity_filter());
+                return self.focus_field(activity_filter());
             }
             Message::CloseMenu => {
                 self.switcher = None;
@@ -3822,7 +3973,7 @@ impl Application for App {
                 self.reveal.held = false;
                 self.close_palette();
             }
-            Message::FocusSwitcher => return widget::text_input::focus(switcher_filter()),
+            Message::FocusSwitcher => return self.focus_field(switcher_filter()),
             Message::SwitcherFilter(text) => {
                 if let Some(open) = &mut self.switcher {
                     *open = Switcher { filter: text, cursor: None };
@@ -3890,10 +4041,10 @@ impl Application for App {
                     self.switcher = None;
                     self.close_palette();
                     self.activity = Some(Activity::default());
-                    return widget::text_input::focus(activity_filter());
+                    return self.focus_field(activity_filter());
                 }
             }
-            Message::FocusActivity => return widget::text_input::focus(activity_filter()),
+            Message::FocusActivity => return self.focus_field(activity_filter()),
             Message::ActivityFilter(text) => {
                 if let Some(open) = &mut self.activity {
                     *open = Activity { filter: text, ..Activity::default() };
@@ -3938,10 +4089,10 @@ impl Application for App {
                     self.switcher = None;
                     self.activity = None;
                     self.palette = Some(Palette::default());
-                    return widget::text_input::focus(palette_filter());
+                    return self.focus_field(palette_filter());
                 }
             }
-            Message::FocusPalette => return widget::text_input::focus(palette_filter()),
+            Message::FocusPalette => return self.focus_field(palette_filter()),
             Message::PaletteFilter(text) => {
                 if let Some(open) = &mut self.palette {
                     open.filter = text;
@@ -4002,11 +4153,11 @@ impl Application for App {
             }
             Message::FocusFind(key) => {
                 if self.finds.take_keyboard(key.clone()) {
-                    return widget::text_input::focus(find_input(&key));
+                    return self.focus_field(find_input(&key));
                 }
             }
-            // Let active dialogs handle their own keyboard input, while Settings' shortcut still closes it.
-            Message::Key(shortcut) if self.dialog.is_none() && (self.settings_nav.is_none() || shortcut == Shortcut::Settings) => {
+            // Let active dialogs handle their own keyboard input.
+            Message::Key(shortcut) if self.dialog.is_none() => {
                 return self.shortcut(shortcut);
             }
             Message::Key(_) => {}
@@ -4054,7 +4205,7 @@ impl Application for App {
                     panel.reset(&config);
                 }
                 // Back where it was opened from, or else the page that lists it.
-                let Some(nav) = &self.settings_nav else { return Task::none() };
+                let Some((_, nav)) = &self.settings_window else { return Task::none() };
                 let act = if nav.can(-1) { prefs::Act::Back } else { prefs::Act::Go(prefs::Stop::Page(nav.at().section())) };
                 return self.prefs(act);
             }
@@ -4108,7 +4259,7 @@ impl Application for App {
                 if self.host_panel.as_ref().is_some_and(|p| p.id == id) {
                     self.host_panel = None;
                 }
-                if let Some(nav) = &mut self.settings_nav {
+                if let Some((_, nav)) = &mut self.settings_window {
                     nav.forget_host(&id);
                 }
                 if matches!(&self.settings_last, prefs::Stop::Host(host, _) if *host == id) {
@@ -4242,7 +4393,8 @@ impl Application for App {
                 if let Some(demo) = self.demo.as_ref().filter(|_| self.args.stress) {
                     demo.report(self.started.elapsed(), self.cache.shaped.get());
                 }
-                match (self.args.screenshot.is_some(), self.core.main_window_id()) {
+                // Prefer the Settings window when opened via --page.
+                match (self.args.screenshot.is_some(), self.settings_id().or(self.core.main_window_id())) {
                     (true, Some(id)) => {
                         return cosmic::iced::window::screenshot(id)
                             .map(|s| cosmic::Action::App(Message::Captured(s)));
@@ -4266,7 +4418,7 @@ impl Application for App {
         Task::none()
     }
 
-    fn view(&self) -> Element<'_, Message> {
+    fn main_view(&self) -> Element<'_, Message> {
         // Permanent anchor keeps the screen tree stable when toggling the palette. It must be at
         // least 1 px tall: a popover on a zero-height anchor never draws its popup.
         let mut strip = widget::popover(widget::space::horizontal().width(Length::Fill).height(Length::Fixed(1.0)))
@@ -4301,9 +4453,7 @@ impl Application for App {
         }
         layers.into()
     }
-}
 
-impl App {
     /// Whether closing tab `window` should also close its Rex session: no other tab of it is left,
     /// on screen or not.
     fn last_tab_ends_session(&self, id: &str, session: &str, window: &str) -> bool {
@@ -4622,7 +4772,7 @@ impl App {
             .map(|(_, block, _)| block.clone())
             .collect();
         let tab = Tab {
-            active: !self.focus.is_empty(),
+            active: self.main_focused(),
             keyboard: !self.modal()
                 && self.switcher.is_none()
                 && self.activity.is_none()
@@ -4733,6 +4883,10 @@ fn cosmic_monospace() -> Option<String> {
     let config = cosmic::cosmic_config::Config::new("com.system76.CosmicTk", 1).ok()?;
     let font = config.get::<cosmic::cosmic_theme::FontConfig>("monospace_font").ok()?;
     Some(font.family).filter(|f| !f.trim().is_empty() && f.len() <= FAMILY_MAX)
+}
+
+fn heard(window: cosmic::iced::window::Id, message: Message) -> Message {
+    Message::Heard(window, Box::new(message))
 }
 
 /// Handle navigation and reclaimed shortcuts while the session menu or palette is open.

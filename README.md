@@ -6,7 +6,7 @@ An unofficial [Rex](https://www.superlogical.com/rex) client for the COSMIC desk
 
 ## What it does
 
-- **Settings.** View → Settings… (Ctrl+,) opens a modal window over the app matching Rex's layout: a sidebar of pages (Server with its state, General, Remote Hosts, Interface, Themes, Terminal, Shortcuts, and Notifications), Back and Forward history (Alt+Left and Alt+Right, or mouse side buttons), and Search Settings, which finds pages by name or topic and settings by label, initials ("fsize" finds Font size), or description (Up, Down, and Enter navigate results). Escape clears the search, then closes Settings. Nothing you type reaches a terminal while it is open, and it reopens where you left off. Changes apply immediately and are saved between runs.
+- **Settings.** View → Settings… (Ctrl+,) opens Settings in its own window (drag its header to move, resize from its edges) matching Rex's layout: a sidebar of pages (Server with its state, General, Remote Hosts, Interface, Themes, Terminal, Shortcuts, and Notifications), Back and Forward history (Alt+Left and Alt+Right, or mouse side buttons), and Search Settings, which finds pages by name or topic and settings by label, initials ("fsize" finds Font size), or description (Up, Down, and Enter navigate results). Escape clears the search, then closes Settings. Ctrl+, brings an open Settings window forward, and it reopens where you left off. Changes apply immediately and are saved between runs.
   - Pages follow the macOS layout: bold headings over cards of rows, small print under cards, and rows with a ">" that open sub-pages (Back returns).
   - **General** shows this app's version, the Rex server's version, and the license, plus Open Cosmic Rex at login.
   - **Notifications**: Program Activity toggles tab activity and desktop notifications, and lists Working, Blocked, Error, and Done with where each appears. Each opens a sub-page configuring whether it notifies (Blocked, Error, and Done by default) and, for Working, its tab label. System Notifications covers terminal notifications (OSC 9 and OSC 777), machines needing attention, and a test button.
@@ -79,7 +79,7 @@ An unofficial [Rex](https://www.superlogical.com/rex) client for the COSMIC desk
 | ↑ / ↓, Ctrl+J / Ctrl+K | Move selection in the session menu, palette, or Activity list (Enter opens or runs it) |
 | Ctrl+Shift+N | New session on the active machine |
 | Ctrl+= / Ctrl+- / Ctrl+0 | Larger / smaller / default text size (also in the View menu) |
-| Ctrl+, | Settings (again to close) |
+| Ctrl+, | Settings (brings it forward when open) |
 | Ctrl+Shift+B | Show or hide the sidebar (Left layout) |
 | Ctrl+Alt+Shift+T | Toggle the floating toolbar when its row is hidden |
 | Ctrl+click | Open the link under the pointer |

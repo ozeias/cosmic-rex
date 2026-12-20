@@ -16,6 +16,7 @@ use std::borrow::Cow;
 
 use cosmic::{
     Element,
+    cosmic_theme::Theme as CosmicTheme,
     iced::{Alignment, Background, Border, Color, Length},
     theme,
     widget::{self, settings},
@@ -193,13 +194,13 @@ fn choice<'a, T: PartialEq + Copy + Send + Sync + 'static>(
     widget::dropdown(labels, all.iter().position(|t| *t == now), move |i| on(all[i])).into()
 }
 
-/// A button filled with `fill` of the ink, more while hovered or pressed.
-pub fn tinted(radius: f32, fill: f32) -> theme::Button {
+/// Button tinted by `fill` (stronger on hover or press) using the theme's `radius`.
+pub fn tinted(radius: ui::Corners, fill: f32) -> theme::Button {
     let style = move |more: f32| {
         move |_: bool, t: &cosmic::Theme| {
             let ink: Color = t.cosmic().on_bg_color().into();
             let mut s = widget::button::Style::new();
-            s.border_radius = radius.into();
+            s.border_radius = radius(t.cosmic()).into();
             let fill = fill + more;
             s.background = (fill > 0.0).then_some(Background::Color(Color { a: fill, ..ink }));
             (s.text_color, s.icon_color) = (Some(ink), Some(ink));
@@ -219,10 +220,10 @@ fn segmented<'a, T: PartialEq + Copy>(labels: &[&'static str], all: &[T], now: T
     let mut row = widget::row::with_capacity(all.len()).spacing(2);
     for (label, value) in labels.iter().zip(all) {
         let chosen = *value == now;
-        let button = widget::button::custom(widget::text::body(*label)).padding([4, 12]).class(tinted(6.0, if chosen { 0.14 } else { 0.0 }));
+        let button = widget::button::custom(widget::text::body(*label)).padding([4, 12]).class(tinted(CosmicTheme::radius_s, if chosen { 0.14 } else { 0.0 }));
         row = row.push(if chosen { button } else { button.on_press(on(*value)) });
     }
-    widget::container(row).padding(2).class(ui::well(0.05, 8.0)).into()
+    widget::container(row).padding(2).class(ui::well(0.05, CosmicTheme::radius_s)).into()
 }
 
 /// A container in `ground`, or in the accent at 35% without one, rounded by `radius`.
@@ -347,7 +348,7 @@ impl Sample {
             .clip(true)
             .class(theme::Container::custom(move |t: &cosmic::Theme| widget::container::Style {
                 background: Some(Background::Color(ground)),
-                border: Border { color: Color { a: 0.12, ..t.cosmic().on_bg_color().into() }, width: 1.0, radius: 8.0.into() },
+                border: Border { color: Color { a: 0.12, ..t.cosmic().on_bg_color().into() }, width: 1.0, radius: t.cosmic().radius_s().into() },
                 ..Default::default()
             }))
             .into()
@@ -723,8 +724,8 @@ pub struct GeneralPage<'a> {
     pub login: Option<bool>,
 }
 
-/// A white symbolic icon on a colored tile.
-pub fn badge(icon: &'static str, tint: fn(&cosmic::Theme) -> Color, size: f32, radius: f32) -> Element<'static, Message> {
+/// White symbolic icon on a colored tile using the theme's `radius`.
+pub fn badge(icon: &'static str, tint: fn(&cosmic::Theme) -> Color, size: f32, radius: ui::Corners) -> Element<'static, Message> {
     let glyph = widget::icon::from_name(icon)
         .size((size * 0.66).round() as u16)
         .icon()
@@ -733,7 +734,7 @@ pub fn badge(icon: &'static str, tint: fn(&cosmic::Theme) -> Color, size: f32, r
         .center(Length::Fixed(size))
         .class(theme::Container::custom(move |t: &cosmic::Theme| widget::container::Style {
             background: Some(Background::Color(tint(t))),
-            border: Border { radius: radius.into(), ..Default::default() },
+            border: Border { radius: radius(t.cosmic()).into(), ..Default::default() },
             ..Default::default()
         }))
         .into()
@@ -935,7 +936,7 @@ pub fn notifications(s: Settings, tested: Option<&Result<(), String>>) -> Elemen
     let mut states = card();
     for (page, state) in Page::SUB.into_iter().filter_map(|p| Some((p, p.state()?))) {
         let (icon, tint) = page.look();
-        states = states.add(disclosure(settings::item::builder(page.title()).description(shows(s, state)).icon(badge(icon, tint, 28.0, 14.0)), page));
+        states = states.add(disclosure(settings::item::builder(page.title()).description(shows(s, state)).icon(badge(icon, tint, 28.0, CosmicTheme::radius_xl)), page));
     }
     let test = match tested {
         None => "Posts one notification now.".to_owned(),
@@ -1195,7 +1196,7 @@ pub fn server<'a>(config: Option<&'a BoxConfig>, now: Option<&'a Snapshot>, unix
     let id = || config.id.clone();
     let head = |said: String, action: Option<Element<'a, Message>>| {
         let (icon, tint) = Page::Server.look();
-        masthead(badge(icon, tint, 40.0, 20.0), "Rex Server".into(), said, action)
+        masthead(badge(icon, tint, 40.0, CosmicTheme::radius_xl), "Rex Server".into(), said, action)
     };
     let host = section("This Computer").add(disclosure(
         settings::item::builder("Host settings").description("Name, icon, default shell and folder for this computer."),
@@ -1288,6 +1289,14 @@ fn found(filter: &str) -> Vec<&'static grid::KeyRow> {
     grid::KEY_ROWS.iter().filter(|row| finds(row)).collect()
 }
 
+/// Shared key-chip width (at least 160 px, expanded if needed so the longest shortcut fits on one line).
+fn chip_width() -> f32 {
+    static WIDTH: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    // 14 px body text plus 10 px horizontal padding per side and 4 px slack to prevent wrapping.
+    let widest = || found("").iter().map(|r| grid::text_width(&r.keys(), 14.0)).fold(0.0, f32::max);
+    *WIDTH.get_or_init(|| (widest() + 24.0).max(160.0).ceil())
+}
+
 /// Every keyboard shortcut by group, those `filter` finds.
 pub fn shortcuts(filter: &str) -> Element<'_, Message> {
     let mut search = widget::search_input("Filter Shortcuts…", filter).on_input(|f| Message::Settings(Act::Filter(f)));
@@ -1296,8 +1305,12 @@ pub fn shortcuts(filter: &str) -> Element<'_, Message> {
     }
     let mut sections: Vec<Element<'_, Message>> =
         vec![widget::column::with_capacity(2).spacing(6).push(search).push(footnote("Search for a name or a key, such as ctrl+t, to see what it does.")).into()];
+    let width = chip_width();
     let chip = |keys: String| {
-        widget::container(widget::text::body(keys)).center_x(Length::Fixed(160.0)).padding([3, 10]).class(ui::well(0.1, 6.0))
+        widget::container(ui::one_line(widget::text::body(keys)))
+            .center_x(Length::Fixed(width))
+            .padding([3, 10])
+            .class(ui::well(0.1, CosmicTheme::radius_s))
     };
     let rows = found(filter);
     if rows.is_empty() {

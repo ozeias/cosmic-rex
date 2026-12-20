@@ -238,7 +238,7 @@ pub fn sidebar(view: View<'_>) -> Element<'_, Message> {
 
 /// A subtle 1 px line: `width` by `height`.
 pub(crate) fn rule<'a>(width: Length, height: Length) -> Element<'a, Message> {
-    widget::container(widget::space::horizontal()).width(width).height(height).class(ui::well(0.1, 0.0)).into()
+    widget::container(widget::space::horizontal()).width(width).height(height).class(ui::well(0.1, cosmic::cosmic_theme::Theme::radius_0)).into()
 }
 
 /// A small icon button for a row's tools.
