@@ -8,7 +8,7 @@ use crate::{
 };
 use rex_rune::{
     connection::{
-        ActionWindow, Command, Connection, DEFAULT_TAB_LABEL, DEFAULT_UNDO_CLOSE_SECS, HostCommand, HostConnection,
+        ActionWindow, BringUpClaim, Command, Connection, DEFAULT_TAB_LABEL, DEFAULT_UNDO_CLOSE_SECS, HostCommand, HostConnection,
         HostModel, HumanClose, LayoutDrop, NewSession, OwnMode, TRANSFER_WINDOW_MIN_API_REVISION,
         UNDO_CLOSE_MIN_API_REVISION, clipboard,
         keymap,
@@ -41,28 +41,95 @@ struct Cursor {
     told: HashMap<String, usize>,
 }
 
+/// Dimensions for a lone pane in this window, used to size it while switching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PaneGrid {
+    pub cols: u16,
+    pub rows: u16,
+    /// Cell width and height in pixels.
+    pub cell: (u16, u16),
+}
+
+/// Focus state and lone-pane size for a session or tab switch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Arrival {
+    /// Whether the window is focused, bringing the target box forward on switch.
+    pub front: bool,
+    /// Grid size for a lone pane in this window, when known.
+    pub grid: Option<PaneGrid>,
+}
+
 /// Tracks visible-pane ownership claims per window focus (matching Rex's `claim_visible`).
 #[derive(Default)]
 struct Claims {
     in_front: bool,
+    /// Incremented on each `in_front` change (matching Rex's window focus generation) so a
+    /// queued switch only claims while the core still sees the same generation.
+    generation: u64,
     epoch: u64,
     /// Panes claimed or already owned since the window last came forward.
     seen: HashSet<String>,
+    /// In-flight switch ID: holds `due` so the outgoing tab is not claimed before it is replaced.
+    switching: Option<u64>,
 }
 
 impl Claims {
-    fn set_in_front(&mut self, on: bool) {
-        if on && !self.in_front {
+    fn set_in_front(&mut self, on: bool) -> bool {
+        if on == self.in_front {
+            return false;
+        }
+        if on {
             self.seen.clear();
         }
         self.in_front = on;
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
+    fn sync(&mut self, m: &HostModel) {
+        if m.connection_epoch != self.epoch {
+            self.epoch = m.connection_epoch;
+            self.seen.clear();
+            self.switching = None;
+        }
+    }
+
+    /// Focus generation to claim under when switching to `window` (matching Rex's
+    /// `navigation_should_claim`): requires focus and no panes from that tab claimed yet in this
+    /// focus period.
+    fn on_switch(&mut self, m: &HostModel, session: &str, window: Option<&str>) -> Option<u64> {
+        self.sync(m);
+        if !self.in_front {
+            return None;
+        }
+        let tab = m.window_in(session, window).or_else(|| m.window_in(session, None));
+        let mut blocks = tab.into_iter().flat_map(|w| &w.layers).flat_map(|l| &l.blocks);
+        (!blocks.any(|b| b.block_id.as_ref().is_some_and(|id| self.seen.contains(id)))).then_some(self.generation)
+    }
+
+    /// Record panes claimed during a switch bring-up in the current focus period so `due` does
+    /// not claim them again.
+    fn opened(&mut self, m: &HostModel, claimed: Vec<BringUpClaim>) {
+        self.sync(m);
+        if !self.in_front {
+            return;
+        }
+        for claim in claimed {
+            if claim.epoch == self.epoch && claim.focus_generation.is_none_or(|g| g == self.generation) {
+                self.seen.extend(claim.blocks);
+            }
+        }
     }
 
     /// The panes of the tab on screen to take now, with their session.
     fn due(&mut self, m: &HostModel) -> Option<(String, Vec<String>)> {
-        if m.connection_epoch != self.epoch {
-            self.epoch = m.connection_epoch;
-            self.seen.clear();
+        self.sync(m);
+        if let Some(id) = self.switching {
+            // The core answers every switch, including refused or expired ones.
+            if m.navigation_result.is_none_or(|(done, _)| done < id) {
+                return None;
+            }
+            self.switching = None;
         }
         if !self.in_front || !m.connected {
             return None;
@@ -331,10 +398,25 @@ impl Host {
             h.send(HostCommand::Request { method: HumanClose::Session.method().into(), payload: json!({"session_id": session}) });
         }
     }
-    /// Mark whether this box is active in a focused window so visible panes claim size.
+    /// Mark whether this box is active in a focused window so visible panes and switches claim size.
     pub fn set_in_front(&self, on: bool) {
         if let Kind::Rex(h) = &self.0 {
             h.set_in_front(on);
+        }
+    }
+    /// Show `session`'s active tab. On a Rex server, a focused switch claims the panes it opens
+    /// and sizes a lone pane to `arrival.grid`.
+    pub fn select(&self, session: String, arrival: Arrival) {
+        match &self.0 {
+            Kind::Rex(h) => h.select(session, arrival),
+            Kind::Local(h) => h.select(session),
+        }
+    }
+    /// Show `window` in `session` (or its active tab). Uses `arrival` like [`Host::select`].
+    pub fn open(&self, session: String, window: Option<String>, arrival: Arrival) {
+        match &self.0 {
+            Kind::Rex(h) => h.open(session, window, arrival),
+            Kind::Local(h) => h.open(session, window),
         }
     }
     /// List every session's tabs ([`Session::tabs`](crate::Session::tabs)) from now on, or stop.
@@ -393,8 +475,6 @@ impl Host {
         /// This window's size for a pane it sizes. Ignored for any other.
         fn resize(&self, block: &str, cols: u16, rows: u16, cell: (u16, u16));
         fn focus(&self, block: &str);
-        fn select(&self, session: String);
-        fn open(&self, session: String, window: Option<String>);
         fn zoom(&self, session: &str, block: &str);
         /// Open a new tab starting in `block`'s directory (or the server's default when `None`).
         fn new_tab(&self, session: &str, block: Option<&str>);
@@ -564,6 +644,8 @@ impl Remote {
         let dial = DialContext::direct();
         let core =
             HostConnection::spawn_with_prompts(endpoint.clone(), session, None, None, true, theme.clone(), label, None, true, dial);
+        // Start unfocused to match `Claims` (the core defaults to focused).
+        core.set_window_focus(false, 0);
         // Fetch server version and status on connect for the Server page.
         let _ = core.commands.send(HostCommand::Identify);
         // Request server actions for the palette without declaring client actions so the server
@@ -703,6 +785,8 @@ impl Remote {
             // Queues the core hands over once. Requests from other clients are refused below.
             let performs = std::mem::take(&mut live.performs);
             let queued = std::mem::take(&mut live.client_actions);
+            // Drop claim outcomes meant for rex-rune's UI so they do not pile up between reconnects.
+            live.claim_results.clear();
             let mut prompts = self.prompts.lock().expect("prompts");
             prompts.apply(live.prompt_events.drain(..));
             let (notices, bells) = (std::mem::take(&mut live.notices), std::mem::take(&mut live.bells));
@@ -726,7 +810,7 @@ impl Remote {
             }
             snapshot.actions = actions.actions.clone();
             drop(actions);
-            let due = self.claims.lock().expect("claims").due(&live);
+            let due = self.claims(&mut live).due(&live);
             snapshot.ended = self.ended(&live, snapshot.no_tabs);
             snapshot.problem = self.problem_in(&live);
             (snapshot, live.terminals.clone(), performs, due, live.connection_epoch)
@@ -833,6 +917,15 @@ impl Remote {
         }
     }
 
+    /// Lock claims after applying any finished bring-up claims so subsequent decisions do not
+    /// duplicate them. Caller must hold the model lock first.
+    fn claims(&self, live: &mut HostModel) -> std::sync::MutexGuard<'_, Claims> {
+        let mut claims = self.claims.lock().expect("claims");
+        let opened = std::mem::take(&mut live.bring_up_claimed);
+        claims.opened(live, opened);
+        claims
+    }
+
     fn take(&self, due: Option<(String, Vec<String>)>) {
         if let Some((session, blocks)) = due {
             self.send(HostCommand::Claim { session, blocks, mode: OwnMode::Take });
@@ -840,11 +933,14 @@ impl Remote {
     }
 
     pub fn set_in_front(&self, on: bool) {
-        // The model's lock before the claims', as in `snapshot`.
+        // Lock the model before claims, matching `snapshot`.
         let due = {
-            let live = self.core.model.lock().expect("host model");
-            let mut claims = self.claims.lock().expect("claims");
-            claims.set_in_front(on);
+            let mut live = self.core.model.lock().expect("host model");
+            let mut claims = self.claims(&mut live);
+            if claims.set_in_front(on) {
+                // Matches `HostConnection::set_window_focus` under the model lock already held.
+                live.window_focus.set(on, claims.generation);
+            }
             claims.due(&live)
         };
         self.take(due);
@@ -1075,20 +1171,44 @@ impl Remote {
         self.send(HostCommand::PromptReply { epoch, call_id: call_id.to_owned(), answer });
     }
 
-    pub fn select(&self, session: String) {
-        self.send(HostCommand::Select(session));
+    /// Switch to `session` when connected, or queue it for the next connection when offline.
+    pub fn select(&self, session: String, arrival: Arrival) {
+        if self.core.model.lock().expect("host model").connected {
+            self.open(session, None, arrival);
+        } else {
+            self.send(HostCommand::Select(session));
+        }
     }
-    pub fn open(&self, session: String, window: Option<String>) {
+    /// Switch to `window` in `session` (or its active tab), claiming opened panes and sizing a lone
+    /// pane in the same round trip when focused.
+    pub fn open(&self, session: String, window: Option<String>, arrival: Arrival) {
         let id = {
             let mut n = self.navigation.lock().expect("navigation");
             *n += 1;
             *n
         };
+        let (epoch, generation) = {
+            let mut m = self.core.model.lock().expect("host model");
+            let mut claims = self.claims(&mut m);
+            // Bring the target box forward without claiming its outgoing tab while this switch runs.
+            if arrival.front && claims.set_in_front(true) {
+                m.window_focus.set(true, claims.generation);
+            }
+            claims.switching = Some(id);
+            let generation = claims.on_switch(&m, &session, window.as_deref()).filter(|_| arrival.front);
+            (m.connection_epoch, generation)
+        };
+        // Include the current epoch so switches queued across a reconnect are rejected rather than
+        // replayed. The core re-checks `focus_generation` right before claiming.
         self.send(HostCommand::Navigate {
             id,
+            epoch: Some(epoch),
             deadline: Instant::now() + Duration::from_secs(8),
             session,
             window,
+            claim: generation.is_some(),
+            focus_generation: generation,
+            size: generation.and(arrival.grid).map(|g| (g.cols, g.rows, g.cell.0, g.cell.1)),
         });
     }
     pub fn zoom(&self, session: &str, block: &str) {
@@ -1313,6 +1433,127 @@ mod tests {
                 _ => panic!("unexpected command"),
             })
             .collect()
+    }
+
+    #[test]
+    fn claim_outcomes_the_core_queues_for_its_own_ui_never_pile_up() {
+        use rex_rune::connection::{BringUpClaim, ClaimOutcome, ClaimResult};
+        let (host, _sent, _) = intercepted(None, true);
+        {
+            let mut m = host.core.model.lock().unwrap();
+            for _ in 0..3 {
+                m.claim_results.push(ClaimResult { epoch: 1, blocks: vec!["block:1".into()], outcome: ClaimOutcome::Answered });
+            }
+            let claim = BringUpClaim { epoch: 1, focus_generation: None, session: "session:a".into(), window: None, blocks: Vec::new() };
+            m.bring_up_claimed.push(claim);
+        }
+        host.snapshot();
+        let m = host.core.model.lock().unwrap();
+        assert!(m.claim_results.is_empty() && m.bring_up_claimed.is_empty());
+    }
+
+    fn second_session(host: &Remote) {
+        let view = json!({
+            "revision": 1, "session_id": "session:b", "label": "b", "active_window_id": "window:2",
+            "windows": [{"window_id": "window:2", "focused_block_id": "block:2", "layers": [{
+                "layer_id": "layer:2", "kind": "tiled", "bounds": [0.0, 0.0, 1.0, 1.0],
+                "layout": {"rect": [0.0, 0.0, 1.0, 1.0], "block_id": "block:2"},
+                "blocks": [{"block_id": "block:2", "owner": null}]}]}]
+        });
+        host.core.model.lock().unwrap().views.insert("session:b".into(), serde_json::from_value(view).unwrap());
+    }
+
+    type Switch = (String, Option<u64>, Option<(u16, u16, u16, u16)>);
+
+    fn switches(sent: &flume::Receiver<HostCommand>) -> Vec<Switch> {
+        sent.try_iter()
+            .filter_map(|c| match c {
+                HostCommand::Navigate { session, claim, focus_generation, size, .. } => {
+                    assert_eq!(claim, focus_generation.is_some(), "a claim goes with its generation");
+                    Some((session, focus_generation, size))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn claimed(sent: &flume::Receiver<HostCommand>) -> Vec<String> {
+        sent.try_iter().filter_map(|c| if let HostCommand::Claim { blocks, .. } = c { Some(blocks) } else { None }).flatten().collect()
+    }
+
+    fn finished(host: &Remote, id: u64, generation: u64, session: &str, blocks: &[&str]) {
+        let mut m = host.core.model.lock().unwrap();
+        let (epoch, blocks) = (m.connection_epoch, blocks.iter().map(|b| (*b).to_owned()).collect());
+        m.bring_up_claimed.push(BringUpClaim { epoch, focus_generation: Some(generation), session: session.into(), window: None, blocks });
+        m.selected = Some(session.into());
+        m.navigation_result = Some((id, true));
+    }
+
+    #[test]
+    fn a_switch_in_front_claims_and_sizes_the_panes_it_opens_once() {
+        let (host, sent, _) = intercepted(None, true);
+        second_session(&host);
+        let grid = PaneGrid { cols: 97, rows: 31, cell: (9, 18) };
+        let front = Arrival { front: true, grid: Some(grid) };
+        host.set_in_front(true);
+        assert_eq!(claimed(&sent), ["block:1"], "the tab on screen, as before");
+        let generation = host.claims.lock().unwrap().generation;
+        assert!(host.core.model.lock().unwrap().window_focus.matches(generation), "the core sees the same focus");
+        host.open("session:b".into(), None, front);
+        assert_eq!(switches(&sent), [("session:b".into(), Some(generation), Some((97, 31, 9, 18)))]);
+        finished(&host, 1, generation, "session:b", &["block:2"]);
+        host.set_in_front(true);
+        assert!(claimed(&sent).is_empty(), "no second claim for a pane the switch took, before a snapshot too");
+        host.snapshot();
+        assert!(claimed(&sent).is_empty() && host.core.model.lock().unwrap().bring_up_claimed.is_empty());
+        host.select("session:a".into(), front);
+        assert_eq!(switches(&sent), [("session:a".into(), None, None)], "back to a tab taken since coming forward");
+        host.core.model.lock().unwrap().selected = Some("session:a".into());
+        host.core.model.lock().unwrap().navigation_result = Some((2, true));
+        host.set_in_front(false);
+        host.set_in_front(true);
+        assert_ne!(host.claims.lock().unwrap().generation, generation);
+        assert_eq!(claimed(&sent), ["block:1"], "coming forward again takes the tab on screen");
+        finished(&host, 2, generation, "session:b", &["block:2"]);
+        host.snapshot();
+        assert_eq!(claimed(&sent), ["block:2"], "a claim from before the window last came forward counts for nothing");
+    }
+
+    #[test]
+    fn a_switch_to_another_box_takes_what_it_opens_and_not_the_tab_it_leaves() {
+        let (host, sent, _) = intercepted(None, true);
+        second_session(&host);
+        host.open("session:b".into(), None, Arrival { front: false, grid: None });
+        assert_eq!(switches(&sent), [("session:b".into(), None, None)], "an unfocused window claims nothing");
+        host.core.model.lock().unwrap().navigation_result = Some((1, true));
+        host.open("session:b".into(), None, Arrival { front: true, grid: None });
+        let generation = host.claims.lock().unwrap().generation;
+        assert!(host.core.model.lock().unwrap().window_focus.matches(generation));
+        assert_eq!(switches(&sent), [("session:b".into(), Some(generation), None)], "claimed, unsized without a grid");
+        host.set_in_front(true);
+        host.snapshot();
+        assert!(claimed(&sent).is_empty(), "the tab the switch replaces is left alone while it runs");
+        finished(&host, 2, generation, "session:b", &["block:2"]);
+        host.snapshot();
+        assert!(claimed(&sent).is_empty(), "and nothing is claimed twice once it lands");
+        host.open("session:a".into(), None, Arrival { front: true, grid: None });
+        host.core.model.lock().unwrap().selected = Some("session:a".into());
+        host.snapshot();
+        assert!(claimed(&sent).is_empty(), "an answer to an earlier switch does not end the wait");
+        host.core.model.lock().unwrap().navigation_result = Some((3, false));
+        host.snapshot();
+        assert_eq!(claimed(&sent), ["block:1"], "a refused switch ends it too");
+    }
+
+    #[test]
+    fn a_session_is_chosen_with_a_switch_online_and_kept_for_later_offline() {
+        let (host, sent, _) = intercepted(None, true);
+        second_session(&host);
+        host.select("session:b".into(), Arrival::default());
+        assert_eq!(switches(&sent), [("session:b".into(), None, None)]);
+        host.core.model.lock().unwrap().connected = false;
+        host.select("session:b".into(), Arrival::default());
+        assert!(matches!(sent.try_recv(), Ok(HostCommand::Select(s)) if s == "session:b"));
     }
 
     #[test]

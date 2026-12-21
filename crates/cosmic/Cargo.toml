@@ -21,7 +21,7 @@ zbus = "6.5"
 
 [dependencies.libcosmic]
 git = "https://github.com/pop-os/libcosmic.git"
-rev = "3df407f4374df36ef661674879ac75868f9a980f"
+rev = "b126d48f19c658ee51058606ef1d65f783c9e74d"
 default-features = false
 # single-instance: routes plain launches and rex:// links to the running window over D-Bus.
 features = ["winit", "tokio", "wayland", "wgpu", "multi-window", "xdg-portal", "single-instance"]

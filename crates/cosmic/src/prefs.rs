@@ -347,7 +347,7 @@ fn keywords(page: Page) -> &'static str {
         Page::Error => "failed status activity",
         Page::Done => "finished status activity",
         Page::Shortcuts => "keys keyboard bindings keymap hotkeys",
-        Page::Integrations => "coding agents ai skill hooks claude code codex opencode pi",
+        Page::Integrations => "coding agents ai skill hooks claude code codex opencode pi antigravity agy",
         Page::Notifications => "alerts bell desktop activity status working",
     }
 }

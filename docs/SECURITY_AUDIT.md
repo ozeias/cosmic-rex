@@ -1,6 +1,6 @@
 # Security audit
 
-December 2026, audited at rex-rune `b38f257b` (then `f0147521`, `7262bd8f`, and `51b16e1a`) and libcosmic `009fb9d4` (then `3df407f4`). Covered this repo's code, the pinned core (rex-rune, rexrs, ghostty-vt, ghostty-vt-sys), all build scripts and git dependencies, the Zig download, and CI.
+December 2026, audited at rex-rune `b38f257b` (then `f0147521`, `7262bd8f`, `51b16e1a`, and `90785659`) and libcosmic `009fb9d4` (then `3df407f4` and `b126d48f`). Covered this repo's code, the pinned core (rex-rune, rexrs, ghostty-vt, ghostty-vt-sys), all build scripts and git dependencies, the Zig download, and CI.
 
 Nothing malicious or tampered with was found, and there are no argument injection, shell injection, or host-key bypass issues. The medium bug found in the core was fixed in rex-rune `f0147521`, and all core upgrades since are reviewed below (see "Core upgrade review").
 
@@ -37,7 +37,7 @@ CI runs both tools on every push and pull request in the `deps` job of `.github/
 
 ## Accepted risks
 
-- **Unsound or unmaintained crates under libcosmic:** `lru` 0.16 (RUSTSEC-2026-0253, unsound only if a key's `Hash` or `Eq` panics), `memmap2` 0.8 (RUSTSEC-2026-0186, maps the compositor's keymap), and unmaintained `basic-toml`, `rustybuzz`, and `ttf-parser`. None parse remote input. Still present at libcosmic `3df407f4`. Revisit when upgrading libcosmic.
+- **Unsound or unmaintained crates under libcosmic:** `lru` 0.16 (RUSTSEC-2026-0253, unsound only if a key's `Hash` or `Eq` panics), `memmap2` 0.8 (RUSTSEC-2026-0186, maps the compositor's keymap), and unmaintained `basic-toml`, `rustybuzz`, and `ttf-parser`. None parse remote input. Still present at libcosmic `b126d48f`. Revisit when upgrading libcosmic.
 - **Plain `http` to 100.64.0.0/10:** This range covers both Tailscale and carrier-grade NAT, so off a tailnet traffic can cross an ISP network in cleartext. The app cannot tell them apart. Use `https://` or `ssh://` to avoid this.
 - **Interrupted "keys only" step:** If the SSH session drops between writing the config file and running `sshd -t`, the file remains on disk. Its contents are static and valid, and key login is verified beforehand.
 - **Pasting without bracketed paste:** In a local shell without bracketed paste enabled, newlines act as Enter (standard terminal behavior). Control characters are still stripped.
@@ -80,9 +80,31 @@ Upstream `libghostty-vt` has tagged `vt-1.1.0` and crates.io has `ghostty-vt` 0.
 - **SSH:** a tunnel now holds with the fixed `sh -c 'exec cat'`, so a login shell alias cannot replace `cat`. `BatchMode=yes`, `StrictHostKeyChecking=yes`, and `--` are kept.
 - **Live test:** `examples/live.rs` passes (93 checks) against `rex 1.0.1`.
 
+## Core upgrade review (rex-rune `51b16e1a` to `90785659`)
+
+12 commits, 0.23.0 to 0.23.1, reviewed before moving the pin. We still compile everything except `src/app` and `vendor/rune`, and the changed files we build are `connection.rs`, `connection/auto_close.rs`, `connection/session_close.rs`, `transport.rs`, `terminal.rs`, `terminal/graphics.rs`, and three settings files.
+
+- **Unchanged:** `build.rs`, `vendor/ghostty-vt`, `vendor/rexrs`, `src/bin`, the TLS setup, remote-control refusal, uploads, and the event draining from finding 1. Upstream `Cargo.lock` moves only `url` 2.5.9, `form_urlencoded` 1.2.3, and `serde_json` 1.0.157 (RUSTSEC-2026-0592, -0649, -0650, -0659), which our lock already had, so ours changes only the rex-rune git sources. No new crates. `cargo deny check` passes and `cargo audit` shows the same 10 allowed warnings.
+- **Pre-dialed data socket (`transport.rs`):** a switch to an unattached session dials one `/api/data` socket ahead through `socket_via` (same TLS and relay rules). It is reused only for the same endpoint within 5 s, and dropped immediately on disconnect, epoch change, or a failed switch. The data handshake and ticket check are unchanged, so nothing is granted before HELLO.
+- **Switch bring-up (`bring_up`):** pipelines `session.own_block` (only when `Navigate.claim`), theme declarations, and `data.connect` tickets for panes a switch opens. Tickets stay in memory per block, are taken once, expire at the server's `expires_in_ms`, and are cleared on disconnect. Matching rex-rune's UI, we send `claim: true` only while the window is focused and the tab has not been claimed yet in this focus period, passing our focus generation (which the core re-checks right before claiming) and, for a lone pane, this window's measured grid and cell size. Nothing else is claimed until the core answers the switch, leaving the outgoing tab alone. An unfocused window claims and sizes nothing, as before.
+- **Auto-close (`auto_close.rs`):** tracks only a session created by this connection with `NewSession.disposable` (rex-rune's `-e` launch), which we never set. Even then, the core only surfaces one close request to the UI after `session.list_blocks` confirms it is empty and never closes anything itself.
+- **Kitty images (`graphics.rs`, `terminal.rs`):** a byte scanner for chunked `ESC _ G` transmissions with control data capped at 256 bytes and no `unsafe`. It holds rendering for at most 250 ms per image and 1 s continuously, so a program can slow only its own pane.
+- **Settings:** new blur and scroll values are clamped when read. We do not read rex-rune's settings file.
+- **New queue:** every `HostCommand::Claim` (sent on focus, switches, and typing into a pane sized elsewhere) now pushes a `ClaimResult` onto `HostModel::claim_results` for the core's UI. `Remote::snapshot` clears `claim_results`, and `Remote::claims` drains `bring_up_claimed` into `Claims` (for the current epoch and focus generation, preventing duplicate claims), matching the other queues from finding 1 so they cannot grow on long-lived connections (covered by `claim_outcomes_the_core_queues_for_its_own_ui_never_pile_up` and `a_switch_in_front_claims_and_sizes_the_panes_it_opens_once`).
+- **API changes:** `HostCommand::Navigate` adds `epoch`, `claim`, `focus_generation`, and `size`. We pass the current `connection_epoch` so a queued switch is rejected after reconnect instead of replayed, along with `claim`, `focus_generation`, and `size` as above. Connected session switches use `Navigate` (matching rex-rune's visit), while offline switches still use `Select`. `Host::set_in_front` and focused cross-box switches update the core's window focus under the model lock (matching `HostConnection::set_window_focus`), and new connections start unfocused to match `Claims`. `NewSession` adds `disposable` (default `false`). `HostCommand::FocusActivityPane` is additive and unused here.
+- **Live test:** `examples/live.rs` passes (99 checks) against `rex 1.0.1`, and passes with the first-switch check (102 checks) against `rex 1.1.0-preview.1`.
+
+## libcosmic upgrade review (`3df407f4` to `b126d48f`)
+
+22 commits in 8 files, plus one iced commit (nested popup cursor). No `Cargo.toml` or build script changes and no new crates.
+
+- **Changes we build:** popovers capture presses and the cursor over their own background, single-instance activation gives up after 25 s and starts a new instance, button press-down for keyboard activation, `segmented_button` width and drag fixes, and `color_picker` alpha, presets, and recent colors. None read remote input. The applet token fix is behind the `applet` feature, which we do not enable.
+- **Moved with it:** two git dependencies that libcosmic tracks by branch. `cosmic-freedesktop-icons` moved from `ab4c57b8` to `a06777ce` (one commit: pick the closest icon size and add a flag to the cache key). `cosmic-settings-config` moved from `ce59aedb` to `966416c8`, whose two commits change only the settings daemon binary, its own config crate, and Nix packaging, none of which we compile.
+- **Checks:** `cargo deny check` passes and `cargo audit` shows the same 10 allowed warnings.
+
 ## Upstream (rex-rune, ghostty-vt), low or info
 
-Still present at `51b16e1a`. Re-check or report these when upgrading the core:
+Still present at `90785659`. Re-check or report these when upgrading the core:
 
 - The `ssh` probes (now `rex server status --json`, then the shell lookup) and remote `rex version --json` read unbounded stdout for up to 30s and 45s. A compromised remote host could send gigabytes of output.
 - `rexrs` queues incoming events without a bound while an RPC call waits (`protocol.rs`), bounded only by bandwidth times the timeout.

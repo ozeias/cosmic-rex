@@ -18,7 +18,7 @@ use cosmic::{
     },
 };
 use rex_backend::{
-    Button, CellRef, CursorShape, Frame, Key, KeyAction, Link, Mouse, PaneLink, PaneView, Pointer, Select, Size as Owner,
+    Button, CellRef, CursorShape, Frame, Key, KeyAction, Link, Mouse, PaneGrid, PaneLink, PaneView, Pointer, Select, Size as Owner,
     Underline,
 };
 use std::{
@@ -74,6 +74,11 @@ pub struct Metrics {
 }
 
 impl Metrics {
+    /// Cell size in whole pixels, matching how pane sizes are sent to the server.
+    pub fn cell_px(&self) -> (u16, u16) {
+        (self.cell.width.round() as u16, self.cell.height.round() as u16)
+    }
+
     /// The nearest size to `wanted` whose advance is a whole number of screen pixels at
     /// `scale`, so glyphs, backgrounds and underlines stay on the screen's own pixel grid
     /// however long the row is. A half-pixel advance would blur every other glyph. With a
@@ -754,6 +759,8 @@ pub enum Action {
     Scroll(String, isize),
     Wheel(String, u16, u16, i32),
     Resize(String, u16, u16),
+    /// Updated grid size for a lone pane, used to size it during a session switch.
+    Lone(PaneGrid),
     /// A header button: this pane, not whichever has the keyboard.
     Pane(String, Shortcut),
     /// A step of selecting with the pointer in this pane.
@@ -1132,6 +1139,17 @@ impl<'a, M> Grid<'a, M> {
         changed
     }
 
+    /// Grid size a lone pane would receive here, returned only when it changes.
+    fn lone(&self, state: &mut State, bounds: Rectangle) -> Option<PaneGrid> {
+        if self.hold {
+            return None;
+        }
+        let at = pane_rect(self.metrics, &self.cache.look.get(), [0.0, 0.0, 1.0, 1.0], bounds);
+        let (cols, rows) = self.metrics.grid(at.size(), self.inset());
+        let lone = PaneGrid { cols, rows, cell: self.metrics.cell_px() };
+        (state.lone.replace(lone) != Some(lone)).then_some(lone)
+    }
+
     /// Highlight the hovered pane during a file drag and return its block ID on drop.
     /// Matches by drop-zone ID rather than MIME types because smithay-clipboard sends a second Enter
     /// with empty types and other widgets (such as text inputs) have their own IDs.
@@ -1251,6 +1269,7 @@ struct Press {
 #[derive(Default)]
 struct State {
     sizes: HashMap<String, (u16, u16)>,
+    lone: Option<PaneGrid>,
     modifiers: keyboard::Modifiers,
     scroll: f32,
     /// Presses sent to the program, so a release is sent only for those.
@@ -1380,6 +1399,9 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
         let bounds = layout.bounds();
         for (block, (cols, rows)) in self.resized(state, bounds) {
             shell.publish((self.on)(Action::Resize(block, cols, rows)));
+        }
+        if let Some(lone) = self.lone(state, bounds) {
+            shell.publish((self.on)(Action::Lone(lone)));
         }
         state.corners.retain(|block, _| self.finds.iter().any(|(b, _)| b == block));
         for (block, corner) in &self.finds {
@@ -2954,6 +2976,29 @@ mod tests {
         assert_eq!(after.len(), live, "one resize for each pane once it stops");
         assert!(after.iter().all(|(block, (cols, _))| *cols < before[block].0), "to the narrower width");
         assert!(still.resized(&mut state, narrow).is_empty());
+    }
+
+    #[test]
+    fn the_grid_a_lone_pane_gets_is_reported_once_for_each_change() {
+        let mut panes = rex_backend::demo::Demo::new().panes();
+        panes.retain(|p| p.live());
+        panes.truncate(1);
+        panes[0].rect = [0.0, 0.0, 1.0, 1.0];
+        panes[0].size = Owner::Here;
+        let cache = Cache::default();
+        let m = Metrics { size: 14.0, cell: Size::new(8.0, 18.0), scale: 1.0, line: 1.0, icon: 12.0, letter: 0.0, term: TermLook::default(), weights: None };
+        let tab = Tab { keyboard: true, closing: false, closing_panes: Vec::new(), panes: 1, last: true, active: true };
+        let grid = Grid::new(panes, Identity { monogram: "AB".into(), tint: Color::BLACK }, tab, &cache, m, |a| a);
+        let (wide, narrow) = (Rectangle::new(Point::ORIGIN, Size::new(1200.0, 800.0)), Rectangle::new(Point::ORIGIN, Size::new(900.0, 800.0)));
+        let mut state = State::default();
+        let lone = grid.lone(&mut state, wide);
+        assert_eq!(lone.map(|g| (g.cols, g.rows)), grid.resized(&mut State::default(), wide).first().map(|(_, g)| *g), "the size a lone pane here gets");
+        assert_eq!(lone.map(|g| g.cell), Some((8, 18)), "in the cell it was measured in");
+        assert_eq!(grid.lone(&mut state, wide), None, "reported once");
+        let sliding = grid.hold_sizes(true);
+        assert_eq!(sliding.lone(&mut state, narrow), None, "not while the panes slide");
+        let still = sliding.hold_sizes(false);
+        assert!(still.lone(&mut state, narrow).zip(lone).is_some_and(|(now, before)| now.cols < before.cols), "and again once they stop");
     }
 
     #[test]

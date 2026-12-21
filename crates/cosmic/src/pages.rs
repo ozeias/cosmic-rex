@@ -961,7 +961,7 @@ pub fn integrations(agents: Option<&Result<Vec<AgentSkill>, String>>, naming: bo
             .toggler_maybe(naming, read.is_some().then_some(Message::AgentNaming)),
     );
     page(vec![
-        noted(coding, "Teach Claude Code, Codex, OpenCode and Pi how to use Rex."),
+        noted(coding, "Teach Claude Code, Codex, OpenCode, Pi and Antigravity how to use Rex."),
         noted(behavior, "Changes apply to new agent sessions."),
     ])
 }

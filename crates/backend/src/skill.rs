@@ -4,8 +4,9 @@ use crate::plain;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
-/// Known agents in display order (Rex ID to display name).
-const AGENTS: [(&str, &str); 4] = [("claude", "Claude Code"), ("codex", "Codex"), ("opencode", "OpenCode"), ("pi", "Pi")];
+/// Known agents in display order (Rex ID to display name). Antigravity was added in Rex 1.1.0-preview.1.
+const AGENTS: [(&str, &str); 5] =
+    [("claude", "Claude Code"), ("codex", "Codex"), ("opencode", "OpenCode"), ("pi", "Pi"), ("agy", "Antigravity")];
 /// Maximum number of agents, items, or steps read from a report.
 const LIST_MAX: usize = 32;
 /// Maximum length for sanitized paths and reasons.
@@ -314,6 +315,10 @@ mod tests {
         let unknown = r#"{"harnesses": [{"id": "x", "items": [{"kind": "skill", "state": "someday"}]}]}"#;
         assert_eq!(read_status(unknown, None).unwrap()[0].state, SkillState::Outdated, "unknown states fall back to Outdated");
         assert_eq!(read_status(r#"{"harnesses": [{"id": "x"}]}"#, None).unwrap()[0].state, SkillState::Missing);
+        let preview = r#"{"harnesses": [{"id": "agy", "detected": true, "items": [
+            {"kind": "skill", "state": "current"}, {"kind": "hook", "state": "missing"}, {"kind": "hook", "state": "unsupported"}]}]}"#;
+        let agy = &read_status(preview, None).unwrap()[0];
+        assert_eq!((agy.name.as_str(), agy.state), ("Antigravity", SkillState::Outdated), "a hook a newer Rex added is an update");
         assert!(read_status("rex: unknown command", None).is_err());
     }
 

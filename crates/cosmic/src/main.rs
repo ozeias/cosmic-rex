@@ -39,7 +39,7 @@ use futures_util::StreamExt as _;
 use grid::{Action, Cache, Grid, Identity, Metrics, Shortcut, Tab};
 use rex_backend::{
     Answer as PromptAnswer, PromptItem, PromptKind, Queued,
-    Agent, AgentState, AnswerKey, BoxConfig, Boxes, CopyOp, Host, Outcome, PaneView, Question, Reply, Snapshot, Split, KeyCheck, KeyState, Problem, HostKey, Started, TailnetMachine, Wake, Yank,
+    Agent, AgentState, AnswerKey, BoxConfig, Boxes, CopyOp, Host, Outcome, PaneGrid, PaneView, Question, Arrival, Reply, Snapshot, Split, KeyCheck, KeyState, Problem, HostKey, Started, TailnetMachine, Wake, Yank,
     demo::Demo,
 };
 use std::{
@@ -617,6 +617,8 @@ struct App {
     demo: Option<Demo>,
     cache: Cache,
     metrics: Metrics,
+    /// Last measured grid size for a lone pane in the main window.
+    lone: Option<PaneGrid>,
     /// Active terminal font size (may differ from `base_size` during a run).
     font_size: f32,
     /// Saved (or `--font-size`) font size that Default text size resets to.
@@ -773,6 +775,13 @@ impl App {
     }
     fn host(&self) -> Option<&Host> {
         self.boxes.host(self.current.as_deref()?)
+    }
+    /// Focus state and lone-pane grid for a switch. Omits the grid when panes are hidden or
+    /// sliding so switches do not send a stale size (they still claim and resize afterward).
+    fn arrival(&self) -> Arrival {
+        let shown = self.here().is_some_and(|(_, now)| !now.panes.is_empty() && !(now.connected && now.no_tabs));
+        let grid = self.lone.filter(|_| shown && self.slide_until.is_none());
+        Arrival { front: self.main_focused(), grid }
     }
     fn pane(&self, block: &str) -> Option<&PaneView> {
         self.here()?.1.panes.iter().find(|p| p.block == block)
@@ -1350,7 +1359,7 @@ impl App {
         }
         match (link.tab, self.boxes.host(id)) {
             (Some(tab), Some(host)) => {
-                host.open(link.session, Some(tab));
+                host.open(link.session, Some(tab), self.arrival());
                 self.show_box(id)
             }
             _ => self.update(Message::OpenSession(id.to_owned(), link.session)),
@@ -2494,6 +2503,7 @@ impl Application for App {
             contrast,
             settings,
             metrics: measure(base_size, 1.0, term),
+            lone: None,
             panes,
             tabs,
             reveal: toolbar::Reveal::default(),
@@ -3240,14 +3250,14 @@ impl App {
             Message::Grid(Action::Shortcut(s)) => return self.shortcut(s),
             Message::Grid(Action::Pane(block, s)) => return self.shortcut_on(s, Some(&block)),
             Message::Grid(Action::Resize(block, cols, rows)) => {
-                let cell = self.metrics.cell;
                 if let Some(demo) = &mut self.demo {
                     demo.resize(&block, cols, rows);
                 }
                 if let Some(host) = self.host() {
-                    host.resize(&block, cols, rows, (cell.width.round() as u16, cell.height.round() as u16));
+                    host.resize(&block, cols, rows, self.metrics.cell_px());
                 }
             }
+            Message::Grid(Action::Lone(grid)) => self.lone = Some(grid),
             Message::Grid(Action::CopyKey(block, key, rows)) => return self.copy_key_rows(Some(&block), key, rows),
             // Scroll copy mode's view while keeping its cursor on screen.
             Message::Grid(Action::Scroll(block, lines)) if self.copy_here(&block) => {
@@ -3336,6 +3346,7 @@ impl App {
                             .map(move |t| cosmic::Action::App(Message::Pasted(id.clone(), block.clone(), t)));
                     }
                     Action::Resize(..)
+                    | Action::Lone(..)
                     | Action::Shortcut(_)
                     | Action::Pane(..)
                     | Action::FindCorner(..)
@@ -3357,7 +3368,7 @@ impl App {
             Message::SelectBox(id) => return self.show_box(&id),
             Message::OpenSession(id, session) => {
                 if let Some(host) = self.boxes.host(&id) {
-                    host.select(session);
+                    host.select(session, self.arrival());
                 }
                 return self.show_box(&id);
             }
@@ -3365,7 +3376,7 @@ impl App {
                 if let (Some(host), Some((_, now))) = (self.host(), self.here())
                     && let Some(session) = now.session.clone()
                 {
-                    host.open(session, Some(window));
+                    host.open(session, Some(window), self.arrival());
                 }
             }
             Message::TabMenu(t) => self.menu_tab = Some(t),
@@ -3388,7 +3399,7 @@ impl App {
             Message::OpenTab(t) => {
                 self.activity = None;
                 if let Some(host) = self.boxes.host(&t.id) {
-                    host.open(t.session, Some(t.window));
+                    host.open(t.session, Some(t.window), self.arrival());
                 }
                 return self.show_box(&t.id);
             }
@@ -3398,7 +3409,7 @@ impl App {
                     return self.shortcut(Shortcut::NewTab);
                 }
                 if let Some(host) = self.boxes.host(&id) {
-                    host.select(session.clone());
+                    host.select(session.clone(), self.arrival());
                     host.new_tab(&session, None);
                 }
                 return self.show_box(&id);
