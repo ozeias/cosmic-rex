@@ -279,7 +279,8 @@ pub fn stack_width(count: usize, size: f32) -> f32 {
     if count == 0 { 0.0 } else { size + (size * STACK_STEP).round() * (count - 1) as f32 }
 }
 
-fn by_slug(slug: &str) -> Option<&'static Icon> {
+/// Look up a bundled icon by slug (such as `claude-code`).
+pub fn by_slug(slug: &str) -> Option<&'static Icon> {
     ICONS.iter().find(|icon| icon.slug == slug)
 }
 

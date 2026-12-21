@@ -4,6 +4,7 @@ use crate::{
     activity::Settings,
     contrast::Contrast,
     grid,
+    icons,
     look::{
         BoldItalic, Blink, CursorStyle, CursorThickness, Fill, FontStyle, Headers, IconColor, LINE_HEIGHT, LastTab, PaneLook, SelectionColor,
         SpacingUnit, TabLook, TermLook, ToolbarBehavior, UndoClose, Weight,
@@ -21,7 +22,10 @@ use cosmic::{
     theme,
     widget::{self, settings},
 };
-use rex_backend::{AgentState, BoxConfig, Colors, Compatibility, HostIcon, KeyCheck, KeyState, Snapshot, Swatch, Theme, ThemeSource};
+use rex_backend::{
+    AgentSkill, AgentState, BoxConfig, Colors, Compatibility, HostIcon, KeyCheck, KeyState, SkillChange, SkillState, Snapshot, Swatch, Theme,
+    ThemeSource,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -36,6 +40,7 @@ pub enum Page {
     Terminal,
     Font,
     Shortcuts,
+    Integrations,
     Notifications,
     Working,
     Blocked,
@@ -45,8 +50,17 @@ pub enum Page {
 
 impl Page {
     /// The Settings sidebar, top to bottom.
-    pub const SIDEBAR: [Self; 8] =
-        [Self::Server, Self::General, Self::Hosts, Self::Interface, Self::Themes, Self::Terminal, Self::Shortcuts, Self::Notifications];
+    pub const SIDEBAR: [Self; 9] = [
+        Self::Server,
+        Self::General,
+        Self::Hosts,
+        Self::Interface,
+        Self::Themes,
+        Self::Terminal,
+        Self::Shortcuts,
+        Self::Integrations,
+        Self::Notifications,
+    ];
     /// Pages a row on another page opens.
     pub const SUB: [Self; 8] = [Self::Appearance, Self::Tabs, Self::Panes, Self::Font, Self::Working, Self::Blocked, Self::Error, Self::Done];
 
@@ -77,6 +91,7 @@ impl Page {
             Self::Terminal => "Terminal",
             Self::Font => "Advanced Font Settings",
             Self::Shortcuts => "Shortcuts",
+            Self::Integrations => "Integrations",
             Self::Notifications => "Notifications",
             Self::Working => "Working",
             Self::Blocked => "Blocked",
@@ -105,6 +120,7 @@ impl Page {
             Self::Themes => ("applications-graphics-symbolic", |t| t.cosmic().palette.accent_pink.into()),
             Self::Terminal | Self::Font => ("utilities-terminal-symbolic", |t| t.cosmic().palette.accent_purple.into()),
             Self::Shortcuts => ("input-keyboard-symbolic", |t| t.cosmic().palette.accent_orange.into()),
+            Self::Integrations => ("application-x-addon-symbolic", |t| t.cosmic().palette.accent_pink.into()),
             Self::Notifications => ("notification-symbolic", |t| t.cosmic().palette.accent_red.into()),
             Self::Working => ("view-more-horizontal-symbolic", |t| t.cosmic().palette.accent_blue.into()),
             Self::Blocked => ("media-playback-pause-symbolic", |t| t.cosmic().palette.accent_orange.into()),
@@ -128,6 +144,7 @@ impl Page {
             Self::Terminal => "terminal",
             Self::Font => "font",
             Self::Shortcuts => "shortcuts",
+            Self::Integrations => "integrations",
             Self::Notifications => "notifications",
             Self::Working => "working",
             Self::Blocked => "blocked",
@@ -915,6 +932,95 @@ fn theme_card<'a>(name: &'a str, s: Swatch, chosen: bool, on: Message) -> Elemen
         .push(widget::button::custom(face).padding(0).class(theme::Button::Transparent).on_press(on))
         .push(ui::one_line(label.width(Length::Fill).align_x(Alignment::Center)))
         .into()
+}
+
+/// Settings > Integrations page showing local coding agent status and session naming.
+pub fn integrations(agents: Option<&Result<Vec<AgentSkill>, String>>, naming: bool) -> Element<'_, Message> {
+    let read = agents.and_then(|a| a.as_ref().ok());
+    let on = read.is_some_and(|all| all.iter().any(|a| a.has_rex));
+    let change = if on { SkillChange::Remove } else { SkillChange::Setup { agents: Vec::new(), force: false } };
+    let ask = read.is_some().then(|| Message::AskAgents(change, naming));
+    // Codex and Pi have no licensed mark here, so the footnote names them.
+    let marks = ["claude-code", "opencode"].into_iter().filter_map(icons::by_slug).fold(widget::row::with_capacity(2).spacing(10), |row, icon| {
+        row.push(icon.glyph(14.0, false, false))
+    });
+    let label = widget::column::with_capacity(3)
+        .spacing(2)
+        .width(Length::Fill)
+        .push(widget::container(marks).padding([0, 0, 4, 0]))
+        .push(widget::text::body("Integrate with available agents"))
+        .push(widget::text::caption("Installs a Rex skill and session hooks for supported agents."));
+    let switch = widget::toggler(on).width(Length::Shrink).on_toggle_maybe(ask.clone().map(|ask| move |_| ask.clone()));
+    let mut coding = section("Coding Agents").add(widget::list::button(settings::item_row(vec![label.into(), switch.into()])).on_press_maybe(ask));
+    for row in trouble(agents, naming) {
+        coding = coding.add(row);
+    }
+    let behavior = section("Agent Behavior").add(
+        settings::item::builder("Let agents name sessions")
+            .description("Agents label the session after the task they're working on.")
+            .toggler_maybe(naming, read.is_some().then_some(Message::AgentNaming)),
+    );
+    page(vec![
+        noted(coding, "Teach Claude Code, Codex, OpenCode and Pi how to use Rex."),
+        noted(behavior, "Changes apply to new agent sessions."),
+    ])
+}
+
+/// Actionable status notices (check errors, newly detected agents, outdated, foreign, or unreadable files).
+/// Each action passes explicit agent IDs so `rex` updates them even if an agent is no longer detected.
+fn trouble(agents: Option<&Result<Vec<AgentSkill>, String>>, naming: bool) -> Vec<Element<'_, Message>> {
+    let all = match agents {
+        None => return Vec::new(),
+        Some(Err(why)) => {
+            let again = widget::button::standard("Check Again").on_press(Message::ReadAgents);
+            return vec![notice("Your agents couldn't be checked", why.clone(), Some(again.into()))];
+        }
+        Some(Ok(all)) => all,
+    };
+    let on = all.iter().any(|a| a.has_rex);
+    // Ignore missing agents that are not installed on this machine.
+    let with = |state| all.iter().filter(move |a| a.state == state && (a.found || state != SkillState::Missing));
+    let names = |state| rex_backend::listed(&with(state).map(|a| a.name.clone()).collect::<Vec<_>>());
+    let setup = |state, force| Message::AskAgents(SkillChange::Setup { agents: with(state).map(|a| a.id.clone()).collect(), force }, naming);
+    let mut rows = Vec::new();
+    if on && with(SkillState::Missing).next().is_some() {
+        let set_up = widget::button::standard("Set Up…").on_press(setup(SkillState::Missing, false));
+        rows.push(notice("Not set up yet", format!("Rex isn't set up in {}.", names(SkillState::Missing)), Some(set_up.into())));
+    }
+    if with(SkillState::Outdated).next().is_some() {
+        let update = widget::button::standard("Update…").on_press(setup(SkillState::Outdated, false));
+        let why = format!("Rex's files for {} are from an older Rex, partly installed, or edited since.", names(SkillState::Outdated));
+        rows.push(notice("Update available", why, Some(update.into())));
+    }
+    if with(SkillState::Foreign).next().is_some() {
+        let mut paths: Vec<&str> = Vec::new();
+        for path in with(SkillState::Foreign).filter_map(|a| a.skill.as_deref()) {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        let whose = names(SkillState::Foreign);
+        let why = match paths.is_empty() {
+            true => format!("For {whose}. Rex didn't install it, so it is left alone."),
+            false => format!("At {}, for {whose}. Rex didn't install it, so it is left alone.", paths.join(", ")),
+        };
+        let replace = widget::button::destructive("Replace…").on_press(setup(SkillState::Foreign, true));
+        rows.push(notice("Another skill named rex", why, Some(replace.into())));
+    }
+    if with(SkillState::Unreadable).next().is_some() {
+        let why = format!("For {}. Check that you can read and write its settings.", names(SkillState::Unreadable));
+        rows.push(notice("Rex can't read some agent files", why, None));
+    }
+    rows
+}
+
+/// Status notice row (not a setting, so omitted from Search Settings).
+fn notice<'a>(title: &'static str, why: String, action: Option<Element<'a, Message>>) -> Element<'a, Message> {
+    let item = settings::item::builder(title).description(why);
+    match action {
+        Some(action) => item.control(action).into(),
+        None => item.control(widget::space::horizontal().width(0)).into(),
+    }
 }
 
 pub fn notifications(s: Settings, tested: Option<&Result<(), String>>) -> Element<'_, Message> {

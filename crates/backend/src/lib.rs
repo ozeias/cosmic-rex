@@ -19,6 +19,7 @@ mod model;
 mod predict;
 mod session_link;
 mod setup;
+mod skill;
 mod tailnet;
 mod theme;
 
@@ -38,6 +39,7 @@ pub use session_link::SessionLink;
 pub use setup::{
     HostKey, Problem, Started, install_program, scan_host_key, start_local_server, start_preview, start_server, trust_host_key,
 };
+pub use skill::{AgentSkill, SkillChange, SkillState, SkillStep, listed, skill_change, skill_status};
 pub use tailnet::{TailnetMachine, tailnet};
 pub use theme::{Chrome, Colors, Library, Source as ThemeSource, Swatch, Theme, ghostty_choice, ground};
 pub use model::{

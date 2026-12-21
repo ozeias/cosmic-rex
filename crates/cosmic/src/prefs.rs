@@ -314,6 +314,8 @@ const ROWS: &[Row] = {
         row(Font, "Advanced Font Settings", "Character spacing", "spacing unit points percent tracking"),
         row(Font, "Advanced Font Settings", "Ligatures", "Joins sequences such as -> into one symbol."),
         row(Font, "Advanced Font Settings", "Render bold and italic", "styles"),
+        row(Integrations, "Coding Agents", "Integrate with available agents", "Installs a Rex skill and session hooks for supported agents."),
+        row(Integrations, "Agent Behavior", "Let agents name sessions", "Agents label the session after the task they're working on."),
         row(Notifications, "Program Activity", "Show activity in tabs", "progress"),
         row(Notifications, "Program Activity", "Show system notifications", "desktop"),
         row(Notifications, "System Notifications", "Terminal notifications", "OSC 9 OSC 777 programs"),
@@ -345,6 +347,7 @@ fn keywords(page: Page) -> &'static str {
         Page::Error => "failed status activity",
         Page::Done => "finished status activity",
         Page::Shortcuts => "keys keyboard bindings keymap hotkeys",
+        Page::Integrations => "coding agents ai skill hooks claude code codex opencode pi",
         Page::Notifications => "alerts bell desktop activity status working",
     }
 }

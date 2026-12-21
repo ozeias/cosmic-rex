@@ -98,6 +98,7 @@ const TERM_KEY: &str = "terminal_look";
 const TABS_KEY: &str = "tab_look";
 const FOLDED_KEY: &str = "sidebar_folded";
 const ACTIVITY_KEY: &str = "activity_list";
+const AGENT_NAMING_KEY: &str = "agent_session_naming";
 const NOT_LIVE: &str = "Files can be uploaded only to a live terminal.";
 /// Fixed drag ID for the pane drop zone so libcosmic does not regenerate it on each view
 /// (above libcosmic's sequential target IDs and below its internal drag IDs past `u64::MAX`).
@@ -402,6 +403,15 @@ enum Message {
     CopyEnd(FindKey, u64),
     Notifications(activity::Settings),
     TestNotification,
+    ReadAgents,
+    AgentsRead(u64, Result<Vec<rex_backend::AgentSkill>, String>),
+    /// Preview and confirm a `rex skill` change with the given session-naming choice.
+    AskAgents(rex_backend::SkillChange, bool),
+    AgentsPreviewed(u64, Result<Vec<rex_backend::SkillStep>, String>),
+    ChangeAgents,
+    /// Result of a confirmed `rex skill` change, with the applied naming choice for setups.
+    AgentsChanged(u64, Option<bool>, Result<Vec<rex_backend::SkillStep>, String>),
+    AgentNaming(bool),
     Notified(notify::Event),
     WindowFocus(cosmic::iced::window::Id, bool),
     WindowOpened(cosmic::iced::window::Id),
@@ -543,6 +553,8 @@ enum Dialog {
     Start { config: BoxConfig, number: u64, preview: Result<String, String>, running: bool, result: Option<Result<Started, String>> },
     /// Words about a step that couldn't run.
     Said { title: String, body: String },
+    /// Preview and confirmation dialog for `rex skill` setup or removal.
+    Agents { change: rex_backend::SkillChange, naming: bool, number: u64, steps: Option<Result<Vec<rex_backend::SkillStep>, String>>, running: bool },
     /// Turns off password login on the box, so it asks, and stays inert until `armed`.
     KeysOnly { config: BoxConfig, number: u64, armed: bool },
 }
@@ -631,6 +643,12 @@ struct App {
     notifier: (flume::Sender<notify::Command>, flume::Receiver<notify::Command>),
     notified: std::collections::HashSet<notify::Target>,
     tested: Option<Result<(), String>>,
+    /// Latest `rex skill status` result, or `None` while loading.
+    agents: Option<Result<Vec<rex_backend::AgentSkill>, String>>,
+    /// Sequence number for `rex skill status` requests to ignore stale replies.
+    agents_asked: u64,
+    /// Saved "Let agents name sessions" setting passed to `rex skill setup`.
+    agent_naming: bool,
     focus: Vec<cosmic::iced::window::Id>,
     contrast: contrast::Contrast,
     /// Persisted settings handle (None in demo mode so screenshots stay deterministic).
@@ -1915,7 +1933,7 @@ impl App {
                     return Task::none();
                 }
                 if self.dialog.is_some() {
-                    self.dialog = None;
+                    self.dismiss();
                     return Task::none();
                 }
                 if !nav.searching() {
@@ -1974,10 +1992,39 @@ impl App {
                 self.themes.ghostty = rex_backend::ghostty_choice();
                 self.read_themes()
             }
+            Stop::Page(pages::Page::Integrations) => {
+                self.agents = None;
+                self.read_agents()
+            }
             Stop::Host(id, _) => self.draft_host(id, None),
             Stop::Page(_) => Task::none(),
         };
         Task::batch([top, read])
+    }
+
+    /// Query local agent integration status (or load demo data in demo mode).
+    fn read_agents(&mut self) -> Task<Message> {
+        if self.demo.is_some() {
+            self.agents = Some(Ok(rex_backend::demo::agent_skills()));
+            return Task::none();
+        }
+        self.agents_asked += 1;
+        let n = self.agents_asked;
+        Task::perform(rex_backend::skill_status(), move |r| cosmic::Action::App(Message::AgentsRead(n, r)))
+    }
+
+    /// Close the open dialog unless a `rex skill` change is currently running.
+    fn dismiss(&mut self) {
+        if !matches!(self.dialog, Some(Dialog::Agents { running: true, .. })) {
+            self.dialog = None;
+        }
+    }
+
+    fn set_agent_naming(&mut self, on: bool) {
+        if self.agent_naming != on {
+            self.agent_naming = on;
+            self.save("the agent naming choice", |s| s.set(AGENT_NAMING_KEY, on));
+        }
     }
 
     /// The page Settings shows for `stop`, and its title.
@@ -2014,6 +2061,7 @@ impl App {
             Page::Tabs => pages::tabs(self.tabs),
             Page::Panes => pages::panes(self.panes),
             Page::Themes => pages::themes(&self.themes),
+            Page::Integrations => pages::integrations(self.agents.as_ref(), self.agent_naming),
             Page::Notifications => pages::notifications(self.notifications, self.tested.as_ref()),
             Page::Working | Page::Blocked | Page::Error | Page::Done => pages::state(self.notifications, page.state().unwrap_or_default()),
             Page::Terminal => pages::terminal(self.terminal_page()),
@@ -2429,6 +2477,7 @@ impl Application for App {
         let known: Vec<&str> = configs.iter().map(|c| c.id.as_str()).collect();
         let activity_options = load::<activity_list::Options>(config, ACTIVITY_KEY).unwrap_or_default().normalize(&known);
         let all_fonts = load(config, ALL_FONTS_KEY).unwrap_or(false);
+        let agent_naming = load(config, AGENT_NAMING_KEY).unwrap_or(false);
         let font = load::<String>(config, FONT_KEY).filter(|f| f.len() <= FAMILY_MAX).unwrap_or_default();
         let saved = |key| load::<f32>(config, key);
         let saved_size = saved_points(saved(FONT_POINTS_KEY), saved(FONT_PIXELS_KEY));
@@ -2469,6 +2518,9 @@ impl Application for App {
             notifier: flume::unbounded(),
             notified: std::collections::HashSet::new(),
             tested: None,
+            agents: None,
+            agents_asked: 0,
+            agent_naming,
             focus: core.main_window_id().into_iter().collect(),
             demo: args.demo.then(|| match () {
                 _ if args.links => Demo::links(),
@@ -2548,7 +2600,10 @@ impl Application for App {
         if let Some(id) = app.core.main_window_id() {
             task = Task::batch([task, cosmic::iced::window::scale_factor(id).map(|f| cosmic::Action::App(Message::Scale(f)))]);
         }
-        if app.args.ask
+        if app.args.ask && app.args.page.as_deref() == Some(pages::Page::Integrations.key()) {
+            let setup = rex_backend::SkillChange::Setup { agents: Vec::new(), force: false };
+            task = Task::batch([task, app.update(Message::AskAgents(setup, app.agent_naming))]);
+        } else if app.args.ask
             && let Some((id, agent)) = app.inbox().first().map(|(c, _, a)| (c.id.clone(), (*a).clone()))
         {
             task = Task::batch([task, app.update(Message::Ask(id, Box::new(agent)))]);
@@ -2972,6 +3027,51 @@ impl App {
                     Some(_) => dialog.primary_action(widget::button::standard("Done").on_press(Message::CancelDialog)),
                 };
                 dialog.into()
+            }
+            Dialog::Agents { change, naming, steps, running, .. } => {
+                use rex_backend::SkillChange;
+                let renaming = *naming != self.agent_naming;
+                let title = match change {
+                    SkillChange::Remove => "Remove Rex from your agents?",
+                    SkillChange::Setup { force: true, .. } => "Replace the other rex skill?",
+                    SkillChange::Setup { .. } if renaming && *naming => "Let agents name sessions?",
+                    SkillChange::Setup { .. } if renaming => "Stop agents naming sessions?",
+                    SkillChange::Setup { .. } => "Set up Rex for your agents?",
+                };
+                let body = match steps {
+                    None => "Checking what would change…".to_owned(),
+                    Some(Err(why)) => why.clone(),
+                    Some(Ok(steps)) => {
+                        let lines: Vec<String> = steps.iter().filter(|s| s.changes()).map(|s| format!("• {}", s.words())).collect();
+                        let list = if lines.is_empty() { "Nothing needs to change.".to_owned() } else { lines.join("\n") };
+                        let after = match change {
+                            SkillChange::Remove => "Only files and hooks that Rex installed are removed.",
+                            SkillChange::Setup { .. } => {
+                                "Rex leaves the rest of each settings file as it was. Some agents ask you to approve a new hook before they run it."
+                            }
+                        };
+                        format!("{list}\n\n{after}")
+                    }
+                };
+                let (go, going) = match change {
+                    SkillChange::Remove => ("Remove", "Removing…"),
+                    SkillChange::Setup { force: true, .. } => ("Replace", "Replacing…"),
+                    SkillChange::Setup { .. } if renaming => ("Apply", "Applying…"),
+                    SkillChange::Setup { .. } => ("Set Up", "Setting up…"),
+                };
+                let label = if *running { going } else { go };
+                let button = match change {
+                    SkillChange::Setup { force: false, .. } => widget::button::suggested(label),
+                    _ => widget::button::destructive(label),
+                };
+                let ready = matches!(steps, Some(Ok(_))) && !running;
+                // Keep the dialog open while rex runs so a second change cannot start concurrently.
+                widget::dialog()
+                    .title(title)
+                    .body(body)
+                    .primary_action(button.on_press_maybe(ready.then_some(Message::ChangeAgents)))
+                    .secondary_action(widget::button::standard("Cancel").on_press_maybe((!running).then_some(Message::CancelDialog)))
+                    .into()
             }
             Dialog::Said { title, body } => widget::dialog()
                 .title(title.as_str())
@@ -3514,7 +3614,7 @@ impl App {
             Message::Escape(free) => {
                 if self.dialog.is_some() {
                     if free {
-                        self.dialog = None;
+                        self.dismiss();
                     }
                 } else if self.switcher.is_some() || self.activity.is_some() || self.palette.is_some() || (free && self.reveal.held) {
                     return self.update(Message::CloseMenu);
@@ -3688,6 +3788,74 @@ impl App {
             Message::TestNotification => {
                 self.tested = None;
                 let _ = self.notifier.0.send(notify::Command::Test);
+            }
+            Message::ReadAgents => {
+                self.agents = None;
+                return self.read_agents();
+            }
+            Message::AgentsRead(n, read) => {
+                if n == self.agents_asked {
+                    self.agents = Some(read);
+                }
+            }
+            Message::AskAgents(change, naming) => {
+                self.sheets += 1;
+                let n = self.sheets;
+                self.dialog = Some(Dialog::Agents { change: change.clone(), naming, number: n, steps: None, running: false });
+                if self.demo.is_some() {
+                    return self.update(Message::AgentsPreviewed(n, Ok(rex_backend::demo::skill_steps(&change))));
+                }
+                return Task::perform(rex_backend::skill_change(change, naming, true), move |r| cosmic::Action::App(Message::AgentsPreviewed(n, r)));
+            }
+            Message::AgentsPreviewed(n, read) => {
+                if let Some(Dialog::Agents { number, steps, .. }) = &mut self.dialog
+                    && *number == n
+                {
+                    *steps = Some(read);
+                }
+            }
+            Message::ChangeAgents => {
+                let Some(Dialog::Agents { change, naming, number, steps: Some(Ok(_)), running: running @ false }) = &mut self.dialog else {
+                    return Task::none();
+                };
+                *running = true;
+                let naming = matches!(change, rex_backend::SkillChange::Setup { .. }).then_some(*naming);
+                let (n, change) = (*number, change.clone());
+                if self.demo.is_some() {
+                    return self.update(Message::AgentsChanged(n, naming, Ok(Vec::new())));
+                }
+                return Task::perform(rex_backend::skill_change(change, naming.unwrap_or(self.agent_naming), false), move |r| {
+                    cosmic::Action::App(Message::AgentsChanged(n, naming, r))
+                });
+            }
+            Message::AgentsChanged(n, naming, done) => {
+                let shown = matches!(&self.dialog, Some(Dialog::Agents { number, .. }) if *number == n);
+                match done {
+                    Ok(_) => {
+                        if let Some(naming) = naming {
+                            self.set_agent_naming(naming);
+                        }
+                        if shown {
+                            self.dialog = None;
+                        }
+                    }
+                    Err(why) => {
+                        if let Some(Dialog::Agents { running, steps, .. }) = self.dialog.as_mut().filter(|_| shown) {
+                            (*running, *steps) = (false, Some(Err(why)));
+                        }
+                    }
+                }
+                return self.read_agents();
+            }
+            Message::AgentNaming(on) => {
+                // Require a known status so installed agents are not left out of sync with the saved flag.
+                let Some(Ok(agents)) = &self.agents else { return Task::none() };
+                let set_up: Vec<String> = agents.iter().filter(|a| a.has_rex).map(|a| a.id.clone()).collect();
+                if set_up.is_empty() {
+                    self.set_agent_naming(on);
+                } else {
+                    return self.update(Message::AskAgents(rex_backend::SkillChange::Setup { agents: set_up, force: false }, on));
+                }
             }
             Message::Notified(notify::Event::Tested(result)) => self.tested = Some(result),
             Message::Notified(notify::Event::Clicked(target, token)) => {
@@ -4247,7 +4415,7 @@ impl App {
                     Err(e) => *error = Some(e),
                 }
             }
-            Message::CancelDialog => self.dialog = None,
+            Message::CancelDialog => self.dismiss(),
             Message::AskRemove(id) => {
                 self.dialog = self.boxes.config(&id).cloned().map(Dialog::Remove);
             }

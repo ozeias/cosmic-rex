@@ -491,6 +491,36 @@ pub fn asked() -> crate::Asked {
     crate::Asked { prompt: std::sync::Arc::new(prompt), rejected: None }
 }
 
+/// Demo agent status with Rex installed and an outdated Codex hook.
+pub fn agent_skills() -> Vec<crate::AgentSkill> {
+    let report = r#"{"harnesses": [
+        {"id": "claude", "detected": true, "items": [{"kind": "skill", "state": "current"}, {"kind": "hook", "state": "current"}]},
+        {"id": "codex", "detected": true, "items": [{"kind": "skill", "state": "current"}, {"kind": "hook", "state": "outdated"}]},
+        {"id": "opencode", "detected": true, "items": [{"kind": "skill", "state": "current"}, {"kind": "hook", "state": "unsupported"}]},
+        {"id": "pi", "detected": false, "items": [{"kind": "skill", "state": "missing"}, {"kind": "hook", "state": "unsupported"}]}]}"#;
+    crate::skill::read_status(report, None).unwrap_or_default()
+}
+
+/// Demo dry-run steps for `change`.
+pub fn skill_steps(change: &crate::SkillChange) -> Vec<crate::SkillStep> {
+    let report = match change {
+        crate::SkillChange::Remove => {
+            r#"{"steps": [
+            {"harnesses": ["claude"], "kind": "skill", "path": "~/.claude/skills/rex", "change": "removed"},
+            {"harnesses": ["codex", "opencode", "pi"], "kind": "skill", "path": "~/.agents/skills/rex", "change": "removed"},
+            {"harnesses": ["claude"], "kind": "hook", "path": "~/.claude/settings.json", "change": "removed"},
+            {"harnesses": ["codex"], "kind": "hook", "path": "~/.codex/hooks.json", "change": "removed"}]}"#
+        }
+        crate::SkillChange::Setup { .. } => {
+            r#"{"steps": [
+            {"harnesses": ["claude"], "kind": "skill", "path": "~/.claude/skills/rex", "change": "unchanged"},
+            {"harnesses": ["codex"], "kind": "hook", "path": "~/.codex/hooks.json", "change": "updated"},
+            {"harnesses": ["opencode"], "kind": "hook", "change": "skipped", "reason": "OpenCode has no command hooks"}]}"#
+        }
+    };
+    crate::skill::read_steps(report, None).unwrap_or_default()
+}
+
 /// An invented question to look at.
 pub fn question(agent: &crate::Agent) -> crate::Question {
     let screen = [
