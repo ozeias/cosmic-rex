@@ -46,6 +46,7 @@ const CARGO: &str = "$ cargo test --workspace\r\n\
 
 pub struct Demo {
     sources: Vec<Source>,
+    zoomed: bool,
     ticks: u64,
     build: Duration,
 }
@@ -225,7 +226,17 @@ impl Demo {
     }
 
     fn of(sources: Vec<Source>) -> Self {
-        Self { sources, ticks: 0, build: Duration::ZERO }
+        Self { sources, zoomed: false, ticks: 0, build: Duration::ZERO }
+    }
+
+    /// Show only the first pane zoomed to fill the window.
+    pub fn zoomed(mut self) -> Self {
+        self.sources.truncate(1);
+        for s in &mut self.sources {
+            s.rect = [0.0, 0.0, 1.0, 1.0];
+        }
+        self.zoomed = true;
+        self
     }
 
     /// The pane the stress test writes to: the busy one, or with none the last.
@@ -305,7 +316,7 @@ impl Demo {
                 size: s.look.size,
                 link: s.look.link,
                 guess: String::new(),
-                zoomed: false,
+                zoomed: self.zoomed,
                 state: s.look.state,
                 copy_ended: s.copy.ended_epoch(),
                 program: crate::Program { name: s.look.title.split(' ').next().map(str::to_owned), ..Default::default() },

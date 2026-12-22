@@ -46,7 +46,14 @@ const REVEAL_AFTER: Duration = Duration::from_millis(90);
 const HIDE_AFTER: Duration = Duration::from_millis(220);
 /// One header button, and the order they sit in.
 const BUTTON: f32 = 26.0;
+/// Header title font size.
+const TITLE: f32 = 14.0;
 const BUTTONS: [Shortcut; 4] = [Shortcut::SplitRight, Shortcut::SplitDown, Shortcut::Zoom, Shortcut::ClosePane];
+/// Floating Restore and Close pill shown on a zoomed pane without a header.
+const PILL: [Shortcut; 2] = [Shortcut::Zoom, Shortcut::ClosePane];
+const PILL_PAD: f32 = 3.0;
+const PILL_MARGIN: f32 = 8.0;
+const ZOOMED: &str = "Zoomed";
 pub const SHINE: Duration = Duration::from_millis(450);
 /// How long a pane may be down before it is drawn as paused. Panes coming into view, as when a
 /// tab closes and the next one shows, connect within this, and so never flash as paused.
@@ -956,6 +963,53 @@ fn inset(look: &PaneLook) -> Inset {
     Inset { x, top: y + if look.header() { HEADER } else { 0.0 }, bottom: y }
 }
 
+/// Computed layout of a pane header from left to right.
+struct HeaderRow {
+    icon: Option<Rectangle>,
+    /// Copy-mode badge bounds and max text width.
+    badge: Option<(Rectangle, f32)>,
+    title: f32,
+    room: f32,
+    /// Clickable Zoomed chip that restores the pane.
+    chip: Option<Rectangle>,
+}
+
+/// Hovered control target, keeping the Zoomed chip separate from the Restore button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hit {
+    Chip,
+    Button(Shortcut),
+}
+
+impl Hit {
+    fn shortcut(self) -> Shortcut {
+        match self {
+            Hit::Chip => Shortcut::Zoom,
+            Hit::Button(s) => s,
+        }
+    }
+}
+
+/// Interactive overlay controls for a pane, shared by drawing and pointer hit-testing.
+#[derive(Default)]
+struct Controls {
+    header: Option<HeaderRow>,
+    /// Header band or zoomed pill region where pointer presses never reach the terminal.
+    cover: Option<Rectangle>,
+    buttons: Vec<(Rectangle, Shortcut)>,
+}
+
+impl Controls {
+    fn covers(&self, p: Point) -> bool {
+        self.cover.is_some_and(|c| c.contains(p))
+    }
+
+    fn hit(&self, p: Point) -> Option<Hit> {
+        let chip = self.header.as_ref().and_then(|h| h.chip).filter(|c| c.contains(p)).map(|_| Hit::Chip);
+        chip.or_else(|| self.buttons.iter().find(|(b, _)| b.contains(p)).map(|(_, s)| Hit::Button(*s)))
+    }
+}
+
 fn pane_rect(metrics: Metrics, look: &PaneLook, at: [f64; 4], b: Rectangle) -> Rectangle {
     let [x, y, w, h] = at.map(|v| v as f32);
     // Half the gap on inner edges only, so outer edges line up with the rest of the window.
@@ -1121,6 +1175,71 @@ impl<'a, M> Grid<'a, M> {
         self.buttons(rect).first().map_or(rect.x + rect.width - 8.0, |(b, _)| b.x - 4.0)
     }
 
+    /// Active header or, when hidden on a zoomed pane, the top-right Restore and Close pill.
+    fn controls(&self, state: &State, pane: &PaneView, rect: Rectangle, now: Instant) -> Controls {
+        if self.header_shown(state, &pane.block, now) {
+            return Controls {
+                header: Some(self.header_row(pane, rect)),
+                cover: Some(Rectangle { height: HEADER.min(rect.height), ..rect }),
+                buttons: self.buttons(rect),
+            };
+        }
+        let (width, height) = (PILL.len() as f32 * BUTTON + 2.0 * PILL_PAD, BUTTON + 2.0 * PILL_PAD);
+        if !pane.zoomed || rect.width < width + 2.0 * PILL_MARGIN || rect.height < height + 2.0 * PILL_MARGIN {
+            return Controls::default();
+        }
+        let pill = Rectangle { x: rect.x + rect.width - PILL_MARGIN - width, y: rect.y + PILL_MARGIN, width, height };
+        let button = |i: usize| Rectangle { x: pill.x + PILL_PAD + i as f32 * BUTTON, y: pill.y + PILL_PAD, width: BUTTON, height: BUTTON };
+        Controls { header: None, cover: Some(pill), buttons: PILL.iter().enumerate().map(|(i, s)| (button(i), *s)).collect() }
+    }
+
+    /// Controls relevant to a pointer at `p`, skipping header layout when below the header.
+    fn controls_at(&self, state: &State, pane: &PaneView, rect: Rectangle, p: Point, now: Instant) -> Controls {
+        if p.y >= rect.y + HEADER && self.header_shown(state, &pane.block, now) {
+            return Controls::default();
+        }
+        self.controls(state, pane, rect, now)
+    }
+
+    /// Whether `p` reveals or holds an On hover header. Excludes the zoomed pill so aiming at it
+    /// does not swap the pill out before a click.
+    fn band(&self, state: &State, pane: &PaneView, rect: Rectangle, p: Point, now: Instant) -> bool {
+        let controls = || self.controls_at(state, pane, rect, p, now);
+        p.y < rect.y + REVEAL && (self.header_shown(state, &pane.block, now) || !controls().covers(p))
+    }
+
+    fn header_row(&self, pane: &PaneView, rect: Rectangle) -> HeaderRow {
+        let busy = pane.state != rex_backend::AgentState::Idle;
+        let end = self.header_end(rect) - if busy { 22.0 } else { 0.0 };
+        let mut title = rect.x + 42.0;
+        // Show the pane's program icon before its title when there is enough room.
+        let icon = (self.cache.icons.get().0 > 0 && end - title > 23.0 + 60.0)
+            .then(|| Rectangle { x: title, y: rect.y + HEADER / 2.0 - 7.5, width: 15.0, height: 15.0 });
+        title += if icon.is_some() { 23.0 } else { 0.0 };
+        let badge = self.copy.as_ref().filter(|(b, _)| *b == pane.block).and_then(|(_, word)| {
+            let (room, wanted) = ((end - title - 60.0).max(0.0), text_width(word, 11.0) + 16.0);
+            let width = wanted.min(room);
+            // Avoid truncating the copy-mode badge unless the header is too narrow.
+            let cut = if wanted <= room { word.chars().count() as f32 * 11.0 } else { width - 12.0 };
+            // Too narrow for a letter: no badge, and the title keeps its place.
+            (width >= BADGE_MIN).then(|| (Rectangle { x: title, y: rect.y + 8.0, width, height: HEADER - 16.0 }, cut.max(0.0)))
+        });
+        title += badge.map_or(0.0, |(b, _)| b.width + 8.0);
+        let room = (end - title - 8.0).max(0.0);
+        let (mut row, spill) = (HeaderRow { icon, badge, title, room, chip: None }, 2.0 * TITLE);
+        if pane.zoomed {
+            let width = text_width(ZOOMED, 11.0) + 14.0;
+            // `label` lets wide glyphs run past its width by `spill`, so place the chip after that.
+            let left = room - width - 8.0 - spill;
+            if left >= 40.0 {
+                let name = text_width(&rex_backend::plain(&pane.title, letters(left, TITLE)), TITLE).min(left + spill);
+                row.room = left;
+                row.chip = Some(Rectangle { x: title + name + 8.0, y: rect.y + 8.0, width, height: HEADER - 16.0 });
+            }
+        }
+        row
+    }
+
     /// Computes new grid sizes for panes this client owns. Unowned panes are dropped from
     /// `state.sizes` so a pane is resized as soon as it becomes ours.
     fn resized(&self, state: &mut State, bounds: Rectangle) -> Vec<(String, (u16, u16))> {
@@ -1202,7 +1321,7 @@ impl<'a, M> Grid<'a, M> {
 
     /// Return the cell and link under `p`, ignoring pane padding and headers.
     fn link_cell(&self, state: &State, pane: &PaneView, rect: Rectangle, p: Point, now: Instant) -> Option<((u16, u16), Link)> {
-        if self.header_shown(state, &pane.block, now) && p.y < rect.y + HEADER {
+        if self.controls_at(state, pane, rect, p, now).covers(p) {
             return None;
         }
         let at = self.pointer(pane, rect, p)?;
@@ -1282,7 +1401,7 @@ struct State {
     /// Since when each pane on screen has not been live.
     down_since: HashMap<String, Instant>,
     /// The pane under the pointer and the header button, if any, as last drawn.
-    hover: Option<(String, Option<Shortcut>)>,
+    hover: Option<(String, Option<Hit>)>,
     /// Last corner requested per pane's find bar so moves fire once.
     corners: HashMap<String, find::Corner>,
     reveal: Option<Reveal>,
@@ -1509,8 +1628,8 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
                 let Some(p) = cursor.position_over(bounds) else { return };
                 let Some(pane) = self.at(p, bounds) else { return };
                 let rect = self.rect(pane, bounds);
-                let header = self.header_shown(state, &pane.block, now);
-                if let Some((_, s)) = self.buttons(rect).into_iter().find(|(b, _)| header && b.contains(p)) {
+                let controls = self.controls_at(state, pane, rect, p, now);
+                if let Some(s) = controls.hit(p).map(Hit::shortcut) {
                     if self.can(pane, s) {
                         shell.publish((self.on)(Action::Pane(pane.block.clone(), s)));
                     }
@@ -1521,7 +1640,7 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
                     shell.publish((self.on)(Action::Focus(pane.block.clone())));
                 }
                 shell.capture_event();
-                let Some(at) = self.pointer(pane, rect, p).filter(|_| !header || p.y >= rect.y + HEADER) else { return };
+                let Some(at) = self.pointer(pane, rect, p).filter(|_| !controls.covers(p)) else { return };
                 let block = pane.block.clone();
                 // Ctrl+click opens links even in mouse-tracking apps (in copy mode, clicking just exits copy mode).
                 state.pressed_link = None;
@@ -1553,7 +1672,7 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
                 let look = self.cache.look.get();
                 let over = cursor.position_over(bounds).and_then(|p| Some((p, self.at(p, bounds)?)));
                 if look.headers == Headers::OnHover {
-                    let band = over.filter(|(p, pane)| p.y < self.rect(pane, bounds).y + REVEAL).map(|(_, pane)| pane.block.as_str());
+                    let band = over.filter(|(p, pane)| self.band(state, pane, self.rect(pane, bounds), *p, now)).map(|(_, pane)| pane.block.as_str());
                     self.reveal_to(state, band, now, shell);
                 }
                 self.hover_link(state, over.map(|(p, _)| p), bounds, now, shell);
@@ -1567,11 +1686,7 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
                     }
                 }
                 // Nothing else redraws this widget as the pointer goes from button to button.
-                let hover = over.map(|(p, pane)| {
-                    let shown = self.header_shown(state, &pane.block, now);
-                    let button = self.buttons(self.rect(pane, bounds)).into_iter().find(|(b, _)| shown && b.contains(p));
-                    (pane.block.clone(), button.map(|(_, s)| s))
-                });
+                let hover = over.map(|(p, pane)| (pane.block.clone(), self.controls_at(state, pane, self.rect(pane, bounds), p, now).hit(p)));
                 if hover != state.hover {
                     state.hover = hover;
                     shell.request_redraw();
@@ -1632,8 +1747,8 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
                 let Some(p) = cursor.position_over(bounds) else { return };
                 let Some(pane) = self.at(p, bounds) else { return };
                 let rect = self.rect(pane, bounds);
-                let header = self.header_shown(state, &pane.block, now);
-                let Some(at) = self.pointer(pane, rect, p).filter(|_| !header || p.y >= rect.y + HEADER) else { return };
+                let controls = self.controls_at(state, pane, rect, p, now);
+                let Some(at) = self.pointer(pane, rect, p).filter(|_| !controls.covers(p)) else { return };
                 if !self.tab.keyboard {
                     return;
                 }
@@ -1690,11 +1805,11 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
             let Some(pane) = self.at(p, bounds) else { return mouse::Interaction::None };
             let rect = self.rect(pane, bounds);
             let state = tree.state.downcast_ref::<State>();
-            let header = self.header_shown(state, &pane.block, Instant::now());
+            let controls = self.controls_at(state, pane, rect, p, Instant::now());
             let link = state.link.as_ref().is_some_and(|h| h.block == pane.block);
-            if (header && self.buttons(rect).iter().any(|(b, _)| b.contains(p))) || link {
+            if controls.hit(p).is_some() || link {
                 mouse::Interaction::Pointer
-            } else if (header && p.y < rect.y + HEADER) || Self::reports(pane, state.modifiers) {
+            } else if controls.covers(p) || Self::reports(pane, state.modifiers) {
                 mouse::Interaction::None
             } else {
                 mouse::Interaction::Text
@@ -1721,7 +1836,6 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
         let now = Instant::now();
         let cursor_on = self.blinking().is_none_or(|i| blink_on(state.blink.unwrap_or(now), now, i));
         let look = self.cache.look.get();
-        let floats = !look.header();
         for pane in &self.panes {
             let rect = self.rect(pane, bounds);
             if look.compact {
@@ -1738,10 +1852,10 @@ impl<M> Widget<M, Theme, Renderer> for Grid<'_, M> {
             let hover = over.as_ref().filter(|(b, _)| *b == pane.block).map(|(_, s)| *s);
             let down = state.down_since.get(&pane.block).map_or(Duration::ZERO, Instant::elapsed);
             let notice = notice(pane.link, down);
-            let floating = floats && self.header_shown(state, &pane.block, now);
+            let controls = self.controls(state, pane, rect, now);
             let link = state.link.as_ref().filter(|h| h.block == pane.block).map(|h| &h.link);
             // A layer per pane keeps a wider server-sized grid from spilling into neighbours.
-            renderer.with_layer(clip, |r| self.draw_pane(r, pane, rect, clip, theme, hover, notice, floating, cursor_on, link));
+            renderer.with_layer(clip, |r| self.draw_pane(r, pane, rect, clip, theme, hover, notice, &controls, cursor_on, link));
             if state.drop.as_ref() == Some(&pane.block) {
                 let c = theme.cosmic();
                 let radius = if look.compact { [0.0; 4] } else { c.radius_m() };
@@ -1868,10 +1982,9 @@ impl<M> Grid<'_, M> {
         clip: Rectangle,
         theme: &Theme,
         // Over this pane, and over which of its buttons.
-        hover: Option<Option<Shortcut>>,
+        hover: Option<Option<Hit>>,
         notice: Option<&str>,
-        // Its On hover header is out, over the top of the terminal.
-        floating: bool,
+        controls: &Controls,
         // A blinking cursor is in its shown half.
         cursor_on: bool,
         link: Option<&Link>,
@@ -1889,8 +2002,10 @@ impl<M> Grid<'_, M> {
         rounded(r, rect, surface, radius);
         let on = Color { a: if pane.focused { 1.0 } else { 0.62 }, ..ink };
         let header = if look.header() { HEADER } else { 0.0 };
-        if look.header() {
-            self.draw_header(r, pane, rect, clip, theme, hover, (ground, ink), None);
+        // Draw On hover headers later so they float over the terminal.
+        let (fixed, floating) = if look.header() { (controls.header.as_ref(), None) } else { (None, controls.header.as_ref()) };
+        if let Some(row) = fixed {
+            self.draw_header(r, pane, rect, clip, theme, hover, (ground, ink), (row, &controls.buttons), None);
         }
         let body = Rectangle { y: rect.y + header, height: (rect.height - header).max(0.0), ..rect };
         let outline = |r: &mut Renderer| {
@@ -1955,8 +2070,8 @@ impl<M> Grid<'_, M> {
                         clip,
                     );
                 }
-                if floating {
-                    self.draw_header(r, pane, rect, clip, theme, hover, (ground, ink), Some(radius));
+                if let Some(row) = floating {
+                    self.draw_header(r, pane, rect, clip, theme, hover, (ground, ink), (row, &controls.buttons), Some(radius));
                 } else if let (Some(word), false) = (copying, look.header()) {
                     // Show copy-mode badge at top of pane when headers are hidden.
                     let width = (text_width(word, 11.0) + 16.0).min((body.width - 16.0).max(0.0));
@@ -1965,6 +2080,13 @@ impl<M> Grid<'_, M> {
                         rounded(r, bounds, accent, c.radius_xl());
                         label(r, word, bounds.x + 8.0, bounds.center_y(), width - 12.0, 11.0, c.on_accent_color().into(), clip);
                     }
+                }
+                if let (None, Some(pill)) = (&controls.header, controls.cover) {
+                    let mix = |g: f32, i: f32| g + (i - g) * 0.16;
+                    let plate = Color::from_rgb(mix(ground.r, ink.r), mix(ground.g, ink.g), mix(ground.b, ink.b));
+                    let border = Border { color: Color { a: 0.2, ..ink }, width: 1.0, radius: (pill.height / 2.0).into() };
+                    r.fill_quad(renderer::Quad { bounds: pill, border, ..Default::default() }, Background::Color(plate));
+                    self.draw_buttons(r, pane, &controls.buttons, hover, ink, [BUTTON / 2.0; 4], clip);
                 }
                 outline(r);
             });
@@ -2191,8 +2313,9 @@ impl<M> Grid<'_, M> {
         rect: Rectangle,
         clip: Rectangle,
         theme: &Theme,
-        hover: Option<Option<Shortcut>>,
+        hover: Option<Option<Hit>>,
         (ground, ink): (Color, Color),
+        (row, buttons): (&HeaderRow, &[(Rectangle, Shortcut)]),
         floating: Option<[f32; 4]>,
     ) {
         let c = theme.cosmic();
@@ -2207,49 +2330,51 @@ impl<M> Grid<'_, M> {
         let chip = Rectangle { x: rect.x + 10.0, y: rect.y + 8.0, width: 22.0, height: 18.0 };
         rounded(r, chip, self.identity.tint, c.radius_xs());
         label(r, &self.identity.monogram, chip.x + 3.0, middle, 20.0, 11.0, Color::WHITE, clip);
-        let busy = pane.state != rex_backend::AgentState::Idle;
-        let last = self.header_end(rect);
-        let end = last - if busy { 22.0 } else { 0.0 };
-        let mut title = rect.x + 42.0;
-        // Show the pane's program icon before its title when there is enough room.
-        let (icons, color) = self.cache.icons.get();
-        if icons > 0 && end - title > 23.0 + 60.0 {
+        if let Some(at) = row.icon {
             use cosmic::iced::advanced::svg::Renderer as _;
             let icon = crate::icons::of(&pane.program);
             // Every pane here is on screen, with the focused one's icon first, tinted for the
             // header's own ground (which follows terminal colors rather than the desktop theme).
-            let tint = if color.colors(true, pane.focused) { icon.tint(lightness(ground) < lightness(ink)) } else { on };
-            let at = Rectangle { x: title, y: middle - 7.5, width: 15.0, height: 15.0 };
+            let tint = if self.cache.icons.get().1.colors(true, pane.focused) { icon.tint(lightness(ground) < lightness(ink)) } else { on };
             r.draw_svg(svg::Svg::new(icon.glyph_handle().clone()).color(tint), at, clip);
-            title += 23.0;
         }
-        if let Some((_, word)) = self.copy.as_ref().filter(|(b, _)| *b == pane.block) {
-            let (room, wanted) = ((end - title - 60.0).max(0.0), text_width(word, 11.0) + 16.0);
-            let width = wanted.min(room);
-            // Too narrow for a letter: no badge, and the title keeps its place.
-            if width >= BADGE_MIN {
-                let bounds = Rectangle { x: title, y: rect.y + 8.0, width, height: HEADER - 16.0 };
-                rounded(r, bounds, accent, c.radius_xl());
-                // Avoid truncating the copy-mode badge unless the header is too narrow.
-                let cut = if wanted <= room { word.chars().count() as f32 * 11.0 } else { width - 12.0 };
-                label(r, word, bounds.x + 8.0, middle, cut.max(0.0), 11.0, c.on_accent_color().into(), clip);
-                title += width + 8.0;
-            }
+        if let (Some((bounds, cut)), Some((_, word))) = (row.badge, &self.copy) {
+            rounded(r, bounds, accent, c.radius_xl());
+            label(r, word, bounds.x + 8.0, middle, cut, 11.0, c.on_accent_color().into(), clip);
         }
-        label(r, &pane.title, title, middle, (end - title - 8.0).max(0.0), 14.0, on, clip);
-        if busy {
+        label(r, &pane.title, row.title, middle, row.room, TITLE, on, clip);
+        if let Some(chip) = row.chip {
+            let lit = hover == Some(Some(Hit::Chip));
+            rounded(r, chip, Color { a: if lit { 0.22 } else { 0.12 }, ..ink }, c.radius_xs());
+            label(r, ZOOMED, chip.x + 7.0, middle, chip.width, 11.0, ink, clip);
+        }
+        if pane.state != rex_backend::AgentState::Idle {
             let color = crate::ui::color(pane.state, theme);
-            label(r, crate::ui::shape(pane.state), last - 18.0, middle, 18.0, 12.0, color, clip);
+            label(r, crate::ui::shape(pane.state), self.header_end(rect) - 18.0, middle, 18.0, 12.0, color, clip);
         }
         // Quiet until wanted: the buttons show on the pane with the keyboard or under the pointer.
         if hover.is_some() || pane.focused || floating.is_some() {
-            for (b, s) in self.buttons(rect) {
-                let can = self.can(pane, s);
-                if can && hover == Some(Some(s)) {
-                    rounded(r, b, Color { a: 0.1, ..ink }, c.radius_s());
-                }
-                glyph(r, b, s, pane.zoomed, Color { a: if can { 0.8 } else { 0.3 }, ..ink }, clip);
+            self.draw_buttons(r, pane, buttons, hover, ink, c.radius_s(), clip);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_buttons(
+        &self,
+        r: &mut Renderer,
+        pane: &PaneView,
+        buttons: &[(Rectangle, Shortcut)],
+        hover: Option<Option<Hit>>,
+        ink: Color,
+        radius: [f32; 4],
+        clip: Rectangle,
+    ) {
+        for &(b, s) in buttons {
+            let can = self.can(pane, s);
+            if can && hover == Some(Some(Hit::Button(s))) {
+                rounded(r, b, Color { a: 0.1, ..ink }, radius);
             }
+            glyph(r, b, s, pane.zoomed, Color { a: if can { 0.8 } else { 0.3 }, ..ink }, clip);
         }
     }
 }
@@ -2282,13 +2407,18 @@ fn lightness(color: Color) -> f32 {
     crate::contrast::luminance(u32::from_be_bytes([0, r, g, b]))
 }
 
+/// Approximate character count of `size` that fits in `width`.
+fn letters(width: f32, size: f32) -> usize {
+    (width / (size * 0.56)).max(0.0) as usize
+}
+
 /// One line of header text, centred on `middle` and cut to `width`: the renderer wraps rather
 /// than ellipsizes, whatever it is asked.
 #[allow(clippy::too_many_arguments)]
 fn label(r: &mut Renderer, text: &str, x: f32, middle: f32, width: f32, size: f32, color: Color, clip: Rectangle) {
     use cosmic::iced::advanced::text::{self, Renderer as _};
     // Room for no letter draws none: one would spill out of a narrow badge or header.
-    let fit = (width / (size * 0.56)).max(0.0) as usize;
+    let fit = letters(width, size);
     if fit == 0 {
         return;
     }
@@ -2999,6 +3129,53 @@ mod tests {
         assert_eq!(sliding.lone(&mut state, narrow), None, "not while the panes slide");
         let still = sliding.hold_sizes(false);
         assert!(still.lone(&mut state, narrow).zip(lone).is_some_and(|(now, before)| now.cols < before.cols), "and again once they stop");
+    }
+
+    #[test]
+    fn a_zoomed_pane_says_so_in_a_pill_or_beside_its_name() {
+        let zoomed = rex_backend::demo::Demo::new().zoomed().panes();
+        let mut plain = zoomed.clone();
+        plain[0].zoomed = false;
+        let cache = Cache::default();
+        let m = Metrics { size: 14.0, cell: Size::new(8.0, 18.0), scale: 1.0, line: 1.0, icon: 12.0, letter: 0.0, term: TermLook::default(), weights: None };
+        let tab = Tab { keyboard: true, closing: false, closing_panes: Vec::new(), panes: 2, last: false, active: true };
+        let grid = |panes| Grid::new(panes, Identity { monogram: "AB".into(), tint: Color::BLACK }, tab.clone(), &cache, m, |a| a);
+        let (zoomed, plain) = (grid(zoomed), grid(plain));
+        let rect = Rectangle { x: 100.0, y: 50.0, width: 800.0, height: 600.0 };
+        let (mut state, now) = (State::default(), Instant::now());
+
+        cache.look.set(PaneLook { headers: Headers::OnHover, ..PaneLook::default() });
+        let pill = zoomed.controls(&state, &zoomed.panes[0], rect, now);
+        let cover = pill.cover.expect("a pill");
+        assert!(cover.x > rect.center_x() && cover.x + cover.width < rect.x + rect.width && cover.y > rect.y, "in the top-right corner");
+        assert_eq!(pill.buttons.iter().map(|(b, _)| pill.hit(b.center())).collect::<Vec<_>>(), [Some(Hit::Button(Shortcut::Zoom)), Some(Hit::Button(Shortcut::ClosePane))]);
+        let edge = Point::new(cover.x + 1.0, cover.center_y());
+        assert!(pill.covers(edge) && pill.hit(edge).is_none(), "its rim does nothing, and keeps the press from the terminal");
+        assert!(!pill.covers(Point::new(cover.x - 1.0, cover.center_y())));
+        assert!(plain.controls(&state, &plain.panes[0], rect, now).cover.is_none(), "a pane that is not zoomed has none");
+        let tiny = Rectangle { width: 60.0, ..rect };
+        assert!(zoomed.controls(&state, &zoomed.panes[0], tiny, now).cover.is_none(), "nor one with no room");
+
+        let band = |state: &State, p: Point| zoomed.band(state, &zoomed.panes[0], rect, p, now + REVEAL_AFTER);
+        let (on_pill, beside) = (pill.buttons[0].0.center(), Point::new(cover.x - 20.0, cover.center_y()));
+        assert!(!band(&state, on_pill) && band(&state, beside), "aiming at the pill does not swap it for the header");
+
+        state.reveal = reveal(None, Some(&zoomed.panes[0].block), now);
+        let out = zoomed.controls(&state, &zoomed.panes[0], rect, now + REVEAL_AFTER);
+        assert!(out.header.is_some() && out.buttons.len() == BUTTONS.len(), "an On hover header takes the pill's place");
+        assert!(band(&state, on_pill), "and stays out with the pointer where the pill was");
+
+        cache.look.set(PaneLook::default());
+        let header = zoomed.controls(&state, &zoomed.panes[0], rect, now);
+        let chip = header.header.as_ref().and_then(|h| h.chip).expect("a chip");
+        assert_eq!(header.hit(chip.center()), Some(Hit::Chip), "lit apart from the Restore button");
+        assert_eq!(Hit::Chip.shortcut(), Shortcut::Zoom);
+        let below = zoomed.controls_at(&state, &zoomed.panes[0], rect, Point::new(rect.center_x(), rect.y + HEADER), now);
+        assert!(below.header.is_none() && below.cover.is_none(), "no header is laid out for a pointer over the terminal");
+        assert!(chip.x + chip.width < header.buttons[0].0.x, "clear of the buttons");
+        assert!(plain.controls(&state, &plain.panes[0], rect, now).header.is_some_and(|h| h.chip.is_none()));
+        let narrow = zoomed.controls(&state, &zoomed.panes[0], Rectangle { width: 200.0, ..rect }, now);
+        assert!(narrow.header.is_some_and(|h| h.chip.is_none()), "the name comes first in a narrow header");
     }
 
     #[test]

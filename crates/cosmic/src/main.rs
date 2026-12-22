@@ -199,6 +199,9 @@ struct Args {
     /// With --demo: Compact panes, edge to edge
     #[arg(long, requires = "demo")]
     compact: bool,
+    /// With --demo: zoom the first pane to fill the window
+    #[arg(long, requires = "demo")]
+    zoom: bool,
     /// With --demo: pane headers auto, always, hover or hidden
     #[arg(long, requires = "demo", value_parser = ["auto", "always", "hover", "hidden"])]
     headers: Option<String>,
@@ -2532,11 +2535,14 @@ impl Application for App {
             agents_asked: 0,
             agent_naming,
             focus: core.main_window_id().into_iter().collect(),
-            demo: args.demo.then(|| match () {
-                _ if args.links => Demo::links(),
-                _ if args.glyphs => Demo::glyphs(),
-                _ if args.url => Demo::urls(),
-                _ => Demo::new(),
+            demo: args.demo.then(|| {
+                let demo = match () {
+                    _ if args.links => Demo::links(),
+                    _ if args.glyphs => Demo::glyphs(),
+                    _ if args.url => Demo::urls(),
+                    _ => Demo::new(),
+                };
+                if args.zoom { demo.zoomed() } else { demo }
             }),
             nav: nav_bar::Model::default(),
             boxes,
